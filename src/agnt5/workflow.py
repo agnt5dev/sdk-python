@@ -8,6 +8,7 @@ import inspect
 import json
 import time
 import uuid
+import warnings
 from contextvars import ContextVar
 from typing import (
     TYPE_CHECKING,
@@ -2541,7 +2542,13 @@ def workflow(
         chat: Enable chat mode for multi-turn conversation workflows (default: False)
         cron: Cron expression for scheduled execution (e.g., "0 9 * * *" for daily at 9am)
         webhook: Enable webhook triggering for this workflow (default: False)
-        webhook_secret: Optional secret for HMAC-SHA256 signature verification
+        webhook_secret: Deprecated and ignored; emits ``FutureWarning``, which Python shows by default.
+            The value is never sent to AGNT5 or served in the manifest. Store
+            the signing secret on a webhook integration and subscribe with
+            ``triggers=[webhook(source, event=...)]``.
+
+            .. deprecated:: 0.17.0
+                Removed in 0.18.0.
         triggers: Typed trigger declarations such as event("user.created")
 
     Example (standard workflow):
@@ -2594,11 +2601,12 @@ def workflow(
             return {"status": "sent", "report_id": report["id"]}
 
     Example (webhook workflow):
-        @workflow(name="on_payment", webhook=True, webhook_secret="your_secret_key")
-        async def on_payment(ctx: WorkflowContext, webhook_data: dict) -> dict:
-            # Triggered by webhook POST /v1/webhooks/on_payment
-            # webhook_data contains: payload, headers, source_ip, timestamp
-            payment = webhook_data["payload"]
+        # The signing secret lives on a "standard" webhook integration in
+        # AGNT5; the gateway verifies each delivery before it starts a run.
+        @workflow(name="on_payment", triggers=[webhook("standard", event="payment.succeeded")])
+        async def on_payment(ctx: WorkflowContext, event: dict, **_) -> dict:
+            # The verified delivery's raw body is at event["data"]["body"].
+            payment = json.loads(event["data"]["body"])
 
             if payment.get("status") == "succeeded":
                 await ctx.step(fulfill_order, order_id=payment["order_id"])
@@ -2607,6 +2615,23 @@ def workflow(
 
             return {"status": "skipped", "reason": "payment not successful"}
     """
+    if webhook_secret:
+        # Warn here, not inside decorator(), so stacklevel=2 lands on the
+        # user's @workflow(...) line. The value is dropped, never stored.
+        # FutureWarning rather than DeprecationWarning: Python hides the latter
+        # outside __main__, and this warning carries the advice to rotate a
+        # secret that was public, so users must see it.
+        warnings.warn(
+            "workflow(webhook_secret=...) is deprecated and ignored: the secret is no "
+            "longer sent with the workflow, because component metadata is public. "
+            "Store the signing secret on a webhook integration in AGNT5 and "
+            'subscribe with triggers=[webhook("<source>", event="<event>")]; the '
+            "gateway verifies each delivery against the integration's secret. "
+            "webhook_secret will be removed in 0.18.0. Rotate any secret you passed here: "
+            "change it where the sender signs deliveries, then on the AGNT5 integration.",
+            FutureWarning,
+            stacklevel=2,
+        )
 
     def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
         # Get workflow name
@@ -2649,11 +2674,13 @@ def workflow(
         if cron:
             metadata["cron"] = cron
 
-        # Add webhook metadata if webhook is enabled
+        # Add webhook metadata if webhook is enabled. The signing secret is
+        # never added: component metadata is sent at registration and served
+        # by the unauthenticated serverless manifest, so a secret here would be
+        # public. The gateway verifies deliveries against the integration's
+        # stored secret instead.
         if webhook:
             metadata["webhook"] = "true"
-            if webhook_secret:
-                metadata["webhook_secret"] = webhook_secret
 
         # Register workflow
         config = WorkflowConfig(

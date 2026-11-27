@@ -6,6 +6,7 @@ import hmac
 import io
 import json
 import time
+import warnings
 from typing import Any, cast
 
 import pytest
@@ -573,6 +574,90 @@ async def test_serverless_budget_suspension_and_checkpoint_resume() -> None:
     assert completed["status"] == "completed"
     assert completed["output"] == {"summary": "summary:AGNT5", "fetch_count": 1}
     assert fetch_count == 1
+
+
+WEBHOOK_SECRET_VALUE = "whsec_do_not_publish_me"
+
+
+def _declare_webhook_workflow_with_secret_value():
+    # The deprecation warning has its own test; these tests check the payloads.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FutureWarning)
+
+        @workflow(name="on_payment", webhook=True, webhook_secret=WEBHOOK_SECRET_VALUE)
+        async def on_payment(ctx, payload: dict) -> dict:
+            return payload
+
+    return on_payment
+
+
+@pytest.mark.asyncio
+async def test_serverless_manifest_never_serves_the_webhook_secret() -> None:
+    # The manifest is served without authentication, so anything in it is
+    # public. A signing secret there lets anyone forge webhook deliveries.
+    _declare_webhook_workflow_with_secret_value()
+    app = serve(allow_unsigned=True, service_name="python-workerless", service_version="test")
+
+    status, body, _headers = await call_asgi(app, "GET", "/.well-known/agnt5")
+
+    assert status == 200
+    assert WEBHOOK_SECRET_VALUE not in json.dumps(body)
+    [component] = [c for c in body["components"] if c["name"] == "on_payment"]
+    assert "webhook_secret" not in component.get("metadata", {})
+    assert component["metadata"]["webhook"] == "true"
+
+
+def test_worker_registration_never_sends_the_webhook_secret() -> None:
+    from agnt5.worker._core import Worker
+
+    on_payment = _declare_webhook_workflow_with_secret_value()
+    worker = Worker(service_name="payments", workflows=[on_payment])
+
+    [component] = [c for c in worker._discover_components() if c.name == "on_payment"]
+    metadata = dict(component.metadata)
+
+    assert "webhook_secret" not in metadata
+    assert WEBHOOK_SECRET_VALUE not in json.dumps(metadata)
+    assert metadata["webhook"] == "true"
+
+
+def test_workflow_webhook_secret_is_kept_out_of_component_metadata() -> None:
+    on_payment = _declare_webhook_workflow_with_secret_value()
+
+    assert "webhook_secret" not in on_payment._agnt5_config.metadata
+
+
+def test_webhook_secret_warning_names_the_integration_and_trigger_to_use() -> None:
+    with pytest.warns(FutureWarning) as record:
+
+        @workflow(webhook=True, webhook_secret=WEBHOOK_SECRET_VALUE)
+        async def on_payment(ctx, payload: dict) -> dict:
+            return payload
+
+    [warning] = [w for w in record if "webhook_secret" in str(w.message)]
+    message = str(warning.message)
+    assert WEBHOOK_SECRET_VALUE not in message
+    assert "integration" in message
+    assert "webhook(" in message
+    # Points at the user's decorator line, not at SDK internals.
+    assert warning.filename == __file__
+
+
+@pytest.mark.asyncio
+async def test_a_webhook_trigger_subscribes_a_workflow_to_verified_deliveries() -> None:
+    # The gateway verifies each delivery against the signing secret stored on
+    # the integration; the workflow names only the source and the event.
+    from agnt5 import webhook
+
+    @workflow(triggers=[webhook("standard", event="payment.succeeded")])
+    async def on_payment(ctx, payload: dict) -> dict:
+        return payload
+
+    app = serve(allow_unsigned=True, service_name="python-workerless", service_version="test")
+    _status, body, _headers = await call_asgi(app, "GET", "/.well-known/agnt5")
+
+    [component] = [c for c in body["components"] if c["name"] == "on_payment"]
+    assert [t["event_name"] for t in component["triggers"]] == ["standard.payment.succeeded"]
 
 
 async def call_asgi(
