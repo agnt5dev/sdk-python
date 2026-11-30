@@ -91,6 +91,18 @@ def test_extract_schema_basic():
     assert set(input_schema["required"]) == {"name", "age"}
 
 
+def test_extract_schema_omits_a_renamed_context_parameter():
+    """The context the tool receives first is never a model-facing input."""
+
+    def renamed(context: Context, query: str) -> str:
+        return query
+
+    input_schema = _extract_schema_from_function(renamed)["input_schema"]
+
+    assert list(input_schema["properties"]) == ["query"]
+    assert input_schema["required"] == ["query"]
+
+
 def test_extract_schema_with_defaults():
     """Test schema extraction with default parameters."""
     def func_with_defaults(ctx: Context, query: str, limit: int = 10) -> list:

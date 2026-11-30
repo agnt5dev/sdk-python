@@ -23,6 +23,8 @@ from typing import (
     get_type_hints,
 )
 
+from ._context_param import context_parameter_name
+
 try:
     from pydantic import BaseModel
     PYDANTIC_AVAILABLE = True
@@ -265,12 +267,14 @@ def extract_function_schemas(func: Callable[..., Any]) -> Tuple[Optional[Dict[st
         hints = get_type_hints(func, include_extras=True)
         sig = inspect.signature(func)
 
-        # Build input schema from parameters (excluding 'ctx')
+        # Build input schema from parameters, leaving out the context the
+        # handler receives first.
         input_properties = {}
         required_params = []
+        context_param = context_parameter_name(func)
 
         for param_name, param in sig.parameters.items():
-            if param_name == "ctx":
+            if param_name == context_param:
                 continue
 
             # Get type hint for this parameter

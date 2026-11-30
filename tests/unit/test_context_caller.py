@@ -141,7 +141,7 @@ async def test_a_dispatched_function_sees_the_caller_from_dispatch_metadata(quie
 
     request = _request(MCP_METADATA)
     await _Executor()._execute_function(
-        SimpleNamespace(name="lookup_order", handler=handler, retries=None, timeout_ms=None),
+        SimpleNamespace(name="lookup_order", handler=handler, retries=None, timeout_ms=None, needs_context=True),
         request.input_data,
         request,
     )

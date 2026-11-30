@@ -105,7 +105,8 @@ Register the workflow with a worker; `@step` handlers are workflow-local and
 are not standalone components. Invoke them through `ctx.step(...)`.
 Direct calls and execution without durable activation
 support raise an error rather than running without durability. A first
-parameter named `ctx` receives a `StepContext`; it can be omitted when unused.
+parameter named `ctx`, `context` or `_ctx`, or annotated with a context type,
+receives a `StepContext`; it can be omitted when unused.
 Sync handlers run in an executor thread.
 
 Use explicit keys for parallel or repeated work. Completed steps replay their

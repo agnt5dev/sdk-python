@@ -6,7 +6,7 @@ The SDK executes functions once and reports results; the platform orchestrates r
 
 import asyncio
 from types import SimpleNamespace
-from typing import Annotated
+from typing import Annotated, Optional
 
 import pytest
 from pydantic import Field
@@ -249,6 +249,7 @@ class TestFunctionDecorator:
             SimpleNamespace(
                 name="push_function",
                 handler=failing_handler,
+                needs_context=True,
                 retries=None,
                 timeout_ms=None,
             ),
@@ -311,6 +312,7 @@ class TestFunctionDecorator:
             SimpleNamespace(
                 name="pull_function",
                 handler=handler,
+                needs_context=True,
                 retries=None,
                 timeout_ms=None,
             ),
@@ -386,6 +388,7 @@ class TestFunctionDecorator:
             SimpleNamespace(
                 name="pull_stream",
                 handler=handler,
+                needs_context=True,
                 retries=None,
                 timeout_ms=None,
             ),
@@ -1031,6 +1034,88 @@ class TestFunctionsWithoutContext:
 
         assert response.success, response.error_message
         assert deserialize(response.output_data) == "ada"
+
+    @pytest.mark.asyncio
+    async def test_worker_passes_context_to_untyped_parameter_named_context(self) -> None:
+        @function
+        async def named_context(context, x: int) -> int:
+            assert isinstance(context, FunctionContext)
+            return x + 1
+
+        assert FunctionRegistry.get("named_context").needs_context is True
+        response = await _run_through_worker("named_context", {"x": 1})
+
+        assert response.success, response.error_message
+        assert deserialize(response.output_data) == 2
+
+    @pytest.mark.asyncio
+    async def test_worker_passes_context_to_optional_context_parameter(self) -> None:
+        @function
+        async def optional_context(c: Optional[FunctionContext], x: int) -> int:
+            assert isinstance(c, FunctionContext)
+            return x + 1
+
+        assert FunctionRegistry.get("optional_context").needs_context is True
+        response = await _run_through_worker("optional_context", {"x": 1})
+
+        assert response.success, response.error_message
+        assert deserialize(response.output_data) == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "annotation", ["FunctionContext", "agnt5.FunctionContext", "Optional[FunctionContext]"]
+    )
+    async def test_worker_passes_context_to_type_checking_only_annotation(
+        self, annotation: str
+    ) -> None:
+        # Postponed annotations naming a type imported only for type checking
+        # cannot be resolved at runtime.
+        source = (
+            "from __future__ import annotations\n"
+            "from typing import TYPE_CHECKING, Optional\n"
+            "from agnt5 import function\n"
+            "if TYPE_CHECKING:\n"
+            "    import agnt5\n"
+            "    from agnt5 import FunctionContext\n"
+            "@function(name='checked_only')\n"
+            f"async def checked_only(c: {annotation}, x: int) -> int:\n"
+            "    return x + 1 if c.run_id == 'run-checked_only' else -1\n"
+        )
+        exec(compile(source, "<type-checking-handler>", "exec"), {})
+
+        assert FunctionRegistry.get("checked_only").needs_context is True
+        response = await _run_through_worker("checked_only", {"x": 1})
+
+        assert response.success, response.error_message
+        assert deserialize(response.output_data) == 2
+
+    @pytest.mark.asyncio
+    async def test_parameter_named_context_with_a_data_type_is_input(self) -> None:
+        @function
+        async def summarize(context: str) -> str:
+            return context[:5]
+
+        assert FunctionRegistry.get("summarize").needs_context is False
+        assert "context" in FunctionRegistry.get("summarize").input_schema["properties"]
+        response = await _run_through_worker("summarize", {"context": "hello world"})
+
+        assert response.success, response.error_message
+        assert deserialize(response.output_data) == "hello"
+        assert await summarize("hello world") == "hello"
+
+    @pytest.mark.parametrize("first", ["_ctx: FunctionContext", "context", "ctx"])
+    def test_input_schema_omits_the_context_parameter(self, first: str) -> None:
+        source = (
+            "from agnt5 import FunctionContext, function\n"
+            "@function(name='schema_probe')\n"
+            f"async def schema_probe({first}, name: str) -> str:\n"
+            "    return name\n"
+        )
+        exec(compile(source, "<schema-probe>", "exec"), {})
+
+        schema = FunctionRegistry.get("schema_probe").input_schema
+        assert list(schema["properties"]) == ["name"]
+        assert schema.get("required", []) == ["name"]
 
     @pytest.mark.asyncio
     async def test_direct_call_runs_handler_without_context(self) -> None:

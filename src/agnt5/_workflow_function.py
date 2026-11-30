@@ -29,7 +29,7 @@ async def call_workflow_function(
         function_context._attempt = activation.attempt - 1 if activation else attempt
         call_kwargs = dict(kwargs)
         # A handler written without `ctx` gets its inputs only.
-        context_args = (function_context,) if getattr(config, "needs_context", True) else ()
+        context_args = (function_context,) if config.needs_context else ()
         try:
             if not args and "input" in call_kwargs:
                 value = call_kwargs.pop("input")

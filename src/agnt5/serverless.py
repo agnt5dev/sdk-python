@@ -16,6 +16,7 @@ from urllib.parse import urlencode
 
 import httpx
 
+from ._context_param import takes_context
 from ._ids import generate_cid
 from ._serialization import deserialize, serialize
 from .agent import AgentContext, AgentRegistry
@@ -941,7 +942,7 @@ async def _invoke_component(
             config.handler,
             function_ctx,
             input_value,
-            wants_ctx=getattr(config, "needs_context", None),
+            wants_ctx=config.needs_context,
         )
     if component.component_type == "tool":
         arguments = input_value if isinstance(input_value, dict) else {}
@@ -1030,10 +1031,10 @@ async def _call_handler(
 
 def _handler_wants_context(handler: Callable[..., Any]) -> bool:
     try:
-        parameters = list(inspect.signature(handler).parameters.values())
+        inspect.signature(handler)
     except (TypeError, ValueError):
         return True
-    return bool(parameters and parameters[0].name == "ctx")
+    return takes_context(handler)
 
 
 def _agent_session_id(input_value: Any, metadata: dict[str, str], run_id: str) -> str:

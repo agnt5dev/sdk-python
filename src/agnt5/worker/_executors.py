@@ -13,6 +13,7 @@ import secrets
 import time
 from typing import TYPE_CHECKING, Any, Callable, Coroutine, Dict
 
+from .._context_param import takes_context
 from .._ids import generate_cid
 from .._serialization import deserialize, serialize
 from .._telemetry import setup_module_logger
@@ -612,7 +613,7 @@ class ExecutorMixin:
             # Execute function with error handling for proper event emission
             try:
                 # A handler written without `ctx` gets its inputs only.
-                call_args = (ctx,) if getattr(config, "needs_context", True) else ()
+                call_args = (ctx,) if config.needs_context else ()
                 result = (
                     config.handler(*call_args, **input_dict)
                     if isinstance(input_dict, dict) and input_dict
@@ -1664,11 +1665,7 @@ class ExecutorMixin:
             # Execute scorer with error handling
             try:
                 # Scorer handlers can take (ctx, request) or just (request)
-                sig = inspect.signature(config.handler)
-                params = list(sig.parameters.values())
-                needs_context = bool(params) and params[0].name == "ctx"
-
-                if needs_context:
+                if takes_context(config.handler):
                     result = await config.handler(ctx, scorer_request)
                 else:
                     result = await config.handler(scorer_request)
