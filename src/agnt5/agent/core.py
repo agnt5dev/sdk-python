@@ -153,6 +153,25 @@ class _StreamedLMResponse:
     citations: List[Citation] = field(default_factory=list)
 
 
+def _child_result(result: AgentResult) -> Dict[str, Any]:
+    """A delegated agent's result as its caller and durable record see it.
+
+    Citations are kept in journal form, and left out when there are none so
+    records without sources stay as they were.
+    """
+    child: Dict[str, Any] = {"output": result.output, "tool_calls": result.tool_calls}
+    if result.citations:
+        child["citations"] = [citation.to_dict() for citation in result.citations]
+    return child
+
+
+def _handoff_citations(citations: List[Citation], handoff_result: Dict[str, Any]) -> List[Citation]:
+    """This run's citations followed by the ones the handoff target cited."""
+    merged = list(citations)
+    add_unique_citations(merged, citations_from_dicts(handoff_result.get("citations")))
+    return merged
+
+
 class Agent:
     """Autonomous LLM-driven agent with tool orchestration.
 
@@ -582,6 +601,8 @@ class Agent:
                 "to_agent": target_agent.name,
                 "output": result["output"],
                 "tool_calls": result["tool_calls"],
+                # The target's sources back the answer the handoff returns.
+                "citations": result.get("citations") or [],
             }
 
         return ToolRegistry.get(handoff.tool_name)
@@ -600,7 +621,7 @@ class Agent:
         activation_client = getattr(ctx, "_activation_client", None)
         if metadata.get("durable_activation_v1") != "true" or activation_client is None:
             result = await self.run(message, context=ctx, history=history)
-            return {"output": result.output, "tool_calls": result.tool_calls}
+            return _child_result(result)
 
         stable_key = ctx.allocate_activation_key("child", self.name)
         request = child_activation_request_from_context(
@@ -643,7 +664,7 @@ class Agent:
                 ctx._activation_managed_agent = previous_managed
                 if original_parent is not None:
                     ctx.restore_parent(original_parent)
-            return {"output": result.output, "tool_calls": result.tool_calls}
+            return _child_result(result)
 
         try:
             result, _receipt = await activation_client.run(
@@ -1399,7 +1420,7 @@ class Agent:
                                             output=result["output"],
                                             tool_calls=all_tool_calls + result.get("tool_calls", []),
                                             context=context,
-                                            citations=all_citations,
+                                            citations=_handoff_citations(all_citations, result),
                                             handoff_to=result["to_agent"],
                                             handoff_metadata=result,
                                         )
@@ -2792,7 +2813,7 @@ class Agent:
                                     output=result["output"],
                                     tool_calls=all_tool_calls + result.get("tool_calls", []),
                                     context=context,
-                                    citations=all_citations,
+                                    citations=_handoff_citations(all_citations, result),
                                     handoff_to=result["to_agent"],
                                     handoff_metadata=result,
                                 )

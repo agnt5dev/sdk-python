@@ -6,12 +6,17 @@ to the caller: a single call, a stream, a replayed call, and an agent run,
 including one continued after a pause.
 """
 
+import json
 from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
 from agnt5 import Agent
-from agnt5.agent import AgentRegistry
+from agnt5._serialization import serialize
+from agnt5.agent import AgentContext, AgentRegistry, AgentResult, handoff
+from agnt5.agent.events import AgentCompleted
 from agnt5.lm import (
     Citation,
     GenerateRequest,
@@ -28,6 +33,7 @@ from agnt5.lm.events import (
     LMContentBlockStarted,
 )
 from agnt5.tool import ToolRegistry, tool
+from agnt5.worker._executors import ExecutorMixin
 from agnt5.workflow import WorkflowContext, WorkflowEntity
 
 CRM = Citation(url="https://example.com/crm", title="CRM guide", cited_text="Built for firms.")
@@ -245,3 +251,158 @@ async def test_agent_paused_before_citations_were_kept_resumes_without_them():
 
     assert result.output == "Firms like it."
     assert result.citations == []
+
+
+# Hosted agents: the worker records and returns the agent's result itself.
+
+
+class _PayloadWorker:
+    """Records each emitted event's type and payload."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple[str, Any]] = []
+
+    def _record(self, event_type, data):
+        if isinstance(data, (bytes, bytearray)) and data:
+            data = json.loads(data)
+        self.events.append((event_type, data))
+
+    def emit_event_sync(self, *, event_type: str, **kwargs) -> None:
+        self._record(event_type, kwargs.get("event_data"))
+
+    async def emit_event_async(self, *, event_type: str, **kwargs) -> None:
+        self._record(event_type, kwargs.get("event_data"))
+
+    async def emit_event_batch_async(self, events) -> None:
+        for event in events:
+            self._record(event[1], event[2])
+
+    def queue_event(self, *, event_type: str, **kwargs) -> None:
+        self._record(event_type, kwargs.get("event_data"))
+
+    def output_of(self, event_type: str) -> Any:
+        payloads = [data for kind, data in self.events if kind == event_type]
+        assert payloads, f"no {event_type} event in {[kind for kind, _ in self.events]}"
+        data = payloads[-1]
+        return data.get("output_data", data) if isinstance(data, dict) else data
+
+
+class _HostedExecutor(ExecutorMixin):
+    def __init__(self, worker) -> None:
+        self._entity_state_adapter = object()
+        self._checkpoint_client = None
+        self._rust_worker = worker
+        self.service_name = "test"
+
+
+def _hosted_request():
+    return SimpleNamespace(
+        invocation_id="run-cited-agent",
+        input_data=serialize({"message": "Which CRM?"}),
+        runtime_context=None,
+        metadata={},
+        session_id="",
+        user_id="",
+        attempt=0,
+        is_streaming=True,
+        component_name="researcher",
+    )
+
+
+class _StreamingHostedAgent:
+    name = "researcher"
+
+    def __init__(self, citations):
+        self.citations = citations
+
+    async def stream(self, message, context):
+        output = {"output": "Firms like it.", "tool_calls": []}
+        if self.citations:
+            output["citations"] = [citation.to_dict() for citation in self.citations]
+        yield AgentCompleted(
+            name=self.name,
+            correlation_id="agent-1",
+            parent_correlation_id="run-1",
+            output_data=output,
+        )
+
+
+class _NonStreamingHostedAgent:
+    name = "researcher"
+
+    def stream(self, message, context):
+        async def finish():
+            return AgentResult(
+                output="Firms like it.", tool_calls=[], context=context, citations=[CRM, REVIEW]
+            )
+
+        return finish()
+
+
+@pytest.mark.asyncio
+async def test_hosted_streaming_agent_records_and_returns_citations():
+    worker = _PayloadWorker()
+
+    await _HostedExecutor(worker)._execute_agent(
+        _StreamingHostedAgent([CRM, REVIEW]), b"", _hosted_request()
+    )
+
+    expected = [CRM.to_dict(), REVIEW.to_dict()]
+    assert worker.output_of("agent.completed")["citations"] == expected
+    assert worker.output_of("run.completed")["citations"] == expected
+
+
+@pytest.mark.asyncio
+async def test_hosted_agent_without_citations_records_the_same_result_as_before():
+    worker = _PayloadWorker()
+
+    await _HostedExecutor(worker)._execute_agent(_StreamingHostedAgent([]), b"", _hosted_request())
+
+    assert worker.output_of("run.completed") == {"output": "Firms like it.", "tool_calls": []}
+
+
+@pytest.mark.asyncio
+async def test_hosted_non_streaming_agent_records_and_returns_citations():
+    worker = _PayloadWorker()
+
+    await _HostedExecutor(worker)._execute_agent(_NonStreamingHostedAgent(), b"", _hosted_request())
+
+    assert worker.output_of("run.completed")["citations"] == [CRM.to_dict(), REVIEW.to_dict()]
+
+
+# Handoffs: the target's answer is what the run returns, so its sources must be too.
+
+
+@pytest.mark.asyncio
+async def test_handoff_result_carries_the_target_agents_citations():
+    target = Agent(name="target", model=StreamingModel([REVIEW]), instructions="Answer.")
+    source = Agent(
+        name="source",
+        model=TurnModel(
+            [
+                GenerateResponse(
+                    text="",
+                    tool_calls=[
+                        {
+                            "id": "call-1",
+                            "name": "transfer_to_target",
+                            "arguments": '{"message": "Which CRM?"}',
+                        }
+                    ],
+                    usage=_usage(),
+                    citations=[CRM],
+                )
+            ]
+        ),
+        instructions="Route.",
+        handoffs=[handoff(target, "Transfer to target")],
+    )
+    ctx = AgentContext(run_id="run-handoff-citations", agent_name="source")
+    ctx.emit = lambda event: None
+    ctx._emit_checkpoint_async = AsyncMock()
+
+    result = await source.run("Which CRM?", context=ctx)
+
+    assert result.handoff_to == "target"
+    assert result.output == "Firms like it."
+    assert result.citations == [CRM, REVIEW]
