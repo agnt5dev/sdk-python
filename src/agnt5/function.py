@@ -124,6 +124,37 @@ class FunctionRegistry:
         _FUNCTION_REGISTRY.clear()
 
 
+_CONTEXT_TYPE_NAMES = frozenset({"Context", "FunctionContext", "WorkflowContext", "AgentContext"})
+
+
+def _takes_context(func: Callable[..., Any], params: list[inspect.Parameter]) -> bool:
+    """Whether a handler's first parameter is the function context.
+
+    A first parameter named `ctx` is the context. So is one annotated with a
+    context type under another name, such as `_ctx: FunctionContext`, which the
+    worker has always passed the context to.
+    """
+    if not params:
+        return False
+    first = params[0]
+    if first.kind not in (first.POSITIONAL_ONLY, first.POSITIONAL_OR_KEYWORD):
+        return False
+    if first.name == "ctx":
+        return True
+    annotation = first.annotation
+    if isinstance(annotation, str):
+        # Postponed annotations: resolve when possible, else go by the name.
+        try:
+            import typing
+
+            annotation = typing.get_type_hints(func).get(first.name, annotation)
+        except Exception:
+            pass
+    if isinstance(annotation, str):
+        return annotation.strip("'\"").rsplit(".", 1)[-1] in _CONTEXT_TYPE_NAMES
+    return isinstance(annotation, type) and issubclass(annotation, Context)
+
+
 def function(
     _func: Optional[Callable[..., Any]] = None,
     *,
@@ -157,7 +188,7 @@ def function(
         func_name = name or func.__name__
         sig = inspect.signature(func)
         params = list(sig.parameters.values())
-        needs_context = bool(params) and params[0].name == "ctx"
+        needs_context = _takes_context(func, params)
 
         # Async generators should NOT be wrapped - they need to be returned as-is
         if inspect.iscoroutinefunction(func) or inspect.isasyncgenfunction(func):
@@ -185,6 +216,7 @@ def function(
             input_schema=input_schema,
             output_schema=output_schema,
             metadata=metadata,
+            needs_context=needs_context,
         )
         FunctionRegistry.register(config)
 

@@ -641,6 +641,47 @@ async def test_workflow_type_safe_task_call():
 
 
 @pytest.mark.asyncio
+async def test_workflow_steps_call_functions_written_without_ctx():
+    """A @function without a ctx parameter runs as a step, however it is called."""
+
+    @function(retries=5, backoff="exponential")
+    async def shout(data: str) -> str:
+        return data.upper()
+
+    @function
+    def add(a: int, b: int) -> int:
+        return a + b
+
+    @function
+    async def ping() -> str:
+        return "pong"
+
+    @workflow
+    async def no_ctx_steps(ctx: WorkflowContext) -> list:
+        return [
+            await ctx.step(shout, "positional"),
+            await ctx.step(shout, input="input"),
+            await ctx.step(shout, data="keyword"),
+            await ctx.step(add, a=2, b=3),
+            await ctx.step(ping),
+            await ctx.step("shout", input="by-name"),
+        ]
+
+    @with_entity_context
+    async def run_test():
+        assert await no_ctx_steps() == [
+            "POSITIONAL",
+            "INPUT",
+            "KEYWORD",
+            5,
+            "pong",
+            "BY-NAME",
+        ]
+
+    await run_test()
+
+
+@pytest.mark.asyncio
 async def test_workflow_step_function_propagates_trace_metadata_to_agent_memoization():
     """Stepped @function contexts must keep routing metadata for nested agent caches."""
     trace_metadata = {

@@ -611,10 +611,12 @@ class ExecutorMixin:
 
             # Execute function with error handling for proper event emission
             try:
+                # A handler written without `ctx` gets its inputs only.
+                call_args = (ctx,) if getattr(config, "needs_context", True) else ()
                 result = (
-                    config.handler(ctx, **input_dict)
+                    config.handler(*call_args, **input_dict)
                     if isinstance(input_dict, dict) and input_dict
-                    else config.handler(ctx)
+                    else config.handler(*call_args)
                 )
 
                 # Handle coroutine with optional timeout

@@ -937,7 +937,12 @@ async def _invoke_component(
     config = component.config
     if component.component_type == "function":
         function_ctx = _WorkerlessFunctionContext(ctx)
-        return await _call_handler(config.handler, function_ctx, input_value)
+        return await _call_handler(
+            config.handler,
+            function_ctx,
+            input_value,
+            wants_ctx=getattr(config, "needs_context", None),
+        )
     if component.component_type == "tool":
         arguments = input_value if isinstance(input_value, dict) else {}
         return await config.invoke(_WorkerlessFunctionContext(ctx), **arguments)
@@ -998,8 +1003,15 @@ async def _invoke_agent(agent: Any, ctx: WorkerlessContext, input_value: Any) ->
     return output
 
 
-async def _call_handler(handler: Callable[..., Any], ctx: Any, input_value: Any) -> Any:
-    wants_ctx = _handler_wants_context(handler)
+async def _call_handler(
+    handler: Callable[..., Any],
+    ctx: Any,
+    input_value: Any,
+    wants_ctx: bool | None = None,
+) -> Any:
+    # A @function records whether it takes ctx; other handlers are inspected.
+    if wants_ctx is None:
+        wants_ctx = _handler_wants_context(handler)
     if isinstance(input_value, dict):
         result = handler(ctx, **input_value) if wants_ctx else handler(**input_value)
     elif input_value is None:

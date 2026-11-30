@@ -913,3 +913,129 @@ class TestSchemaExtraction:
         assert config is not None
         assert config.output_schema is not None
         assert config.output_schema["type"] == "object"
+
+
+class _RecordingRustWorker:
+    """Stands in for the native worker and keeps every event it is given."""
+
+    def __init__(self) -> None:
+        self.batches = []
+        self.events = []
+
+    async def emit_event_batch_async(self, batch_tuples):
+        self.batches.append(batch_tuples)
+
+    async def emit_event_async(
+        self,
+        run_id,
+        event_type,
+        event_data,
+        sequence_number,
+        metadata,
+        source_timestamp_ns,
+        timeout_ms,
+    ):
+        self.events.append((event_type, event_data, metadata))
+
+
+class _FakeExecutor(ExecutorMixin):
+    def __init__(self) -> None:
+        self._rust_worker = _RecordingRustWorker()
+
+
+async def _run_through_worker(component_name: str, input_value: dict):
+    """Dispatch a registered function the way the worker does on a pull."""
+    request = SimpleNamespace(
+        invocation_id=f"run-{component_name}",
+        input_data=serialize(input_value),
+        attempt=0,
+        runtime_context=None,
+        metadata={"dispatch_mode": "pull", "lease_id": "lease-1"},
+        component_name=component_name,
+        component_type="function",
+    )
+    return await _FakeExecutor()._execute_function(
+        FunctionRegistry.get(component_name), request.input_data, request
+    )
+
+
+class TestFunctionsWithoutContext:
+    """A @function may leave out ctx; every caller must respect that."""
+
+    def test_config_records_whether_handler_takes_context(self) -> None:
+        @function
+        async def with_ctx(ctx: FunctionContext, data: str) -> str:
+            return data
+
+        @function
+        async def without_ctx(data: str) -> str:
+            return data
+
+        assert FunctionRegistry.get("with_ctx").needs_context is True
+        assert FunctionRegistry.get("without_ctx").needs_context is False
+
+    @pytest.mark.asyncio
+    async def test_worker_runs_async_handler_without_context(self) -> None:
+        @function(retries=5, backoff="exponential")
+        async def shout(data: str) -> str:
+            return data.upper()
+
+        response = await _run_through_worker("shout", {"data": "hi"})
+
+        assert response.success, response.error_message
+        assert deserialize(response.output_data) == "HI"
+
+    @pytest.mark.asyncio
+    async def test_worker_runs_sync_handler_without_context(self) -> None:
+        @function
+        def add(a: int, b: int) -> int:
+            return a + b
+
+        response = await _run_through_worker("add", {"a": 2, "b": 3})
+
+        assert response.success, response.error_message
+        assert deserialize(response.output_data) == 5
+
+    @pytest.mark.asyncio
+    async def test_worker_runs_handler_without_context_or_input(self) -> None:
+        @function
+        async def ping() -> str:
+            return "pong"
+
+        response = await _run_through_worker("ping", {})
+
+        assert response.success, response.error_message
+        assert deserialize(response.output_data) == "pong"
+
+    @pytest.mark.asyncio
+    async def test_worker_still_passes_context_when_handler_takes_it(self) -> None:
+        @function
+        async def who(ctx: FunctionContext, name: str) -> str:
+            assert isinstance(ctx, FunctionContext)
+            return f"{ctx.run_id}:{name}"
+
+        response = await _run_through_worker("who", {"name": "ada"})
+
+        assert response.success, response.error_message
+        assert deserialize(response.output_data) == "run-who:ada"
+
+    @pytest.mark.asyncio
+    async def test_worker_passes_context_to_a_renamed_typed_context_parameter(self) -> None:
+        @function
+        async def renamed(_ctx: FunctionContext, name: str) -> str:
+            assert isinstance(_ctx, FunctionContext)
+            return name
+
+        assert FunctionRegistry.get("renamed").needs_context is True
+        response = await _run_through_worker("renamed", {"name": "ada"})
+
+        assert response.success, response.error_message
+        assert deserialize(response.output_data) == "ada"
+
+    @pytest.mark.asyncio
+    async def test_direct_call_runs_handler_without_context(self) -> None:
+        @function
+        async def double(x: int) -> int:
+            return x * 2
+
+        assert await double(4) == 8

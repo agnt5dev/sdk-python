@@ -28,12 +28,14 @@ async def call_workflow_function(
         activation = current_activation()
         function_context._attempt = activation.attempt - 1 if activation else attempt
         call_kwargs = dict(kwargs)
+        # A handler written without `ctx` gets its inputs only.
+        context_args = (function_context,) if getattr(config, "needs_context", True) else ()
         try:
             if not args and "input" in call_kwargs:
                 value = call_kwargs.pop("input")
-                result = config.handler(function_context, value, **call_kwargs)
+                result = config.handler(*context_args, value, **call_kwargs)
             else:
-                result = config.handler(function_context, *args, **call_kwargs)
+                result = config.handler(*context_args, *args, **call_kwargs)
             if inspect.isasyncgen(result):
                 return await context._consume_streaming_result(result, step_name)
             if inspect.isawaitable(result):
