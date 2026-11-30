@@ -17,6 +17,7 @@ from typing import (
     Dict,
     Iterator,
     List,
+    NoReturn,
     Optional,
     Sequence,
     TypeVar,
@@ -38,8 +39,15 @@ logger = setup_module_logger(__name__)
 
 T = TypeVar("T")
 _STEP_ARGUMENT_UNSET = object()
-# WorkflowContext methods removed without a replacement method; see __getattr__.
-_REMOVED_BATCH_METHODS = frozenset({"batch", "map"})
+
+
+def _removed_batch_method(name: str) -> AttributeError:
+    return AttributeError(
+        f"WorkflowContext.{name}() was removed: ctx.{name}() never worked. "
+        "Run each item as its own step with a stable key and await them together: "
+        'results = await asyncio.gather(*(ctx.step(fn, **item, key=f"item-{i}") '
+        "for i, item in enumerate(items))), or pass the same steps to ctx.parallel(...)."
+    )
 
 
 class _TaskLocalStepEventStack:
@@ -943,16 +951,16 @@ class WorkflowContext(Context):
         results = await asyncio.gather(*values)
         return dict(zip(keys, results))
 
-    def __getattr__(self, name: str) -> Any:
-        # batch() and map() were removed because they never worked. Say what
-        # replaces them instead of a bare "no attribute" error.
-        if name in _REMOVED_BATCH_METHODS:
-            raise AttributeError(
-                f"WorkflowContext.{name}() was removed: ctx.{name}() never worked. "
-                "Run each item as its own step and await them together: "
-                "results = await asyncio.gather(*(ctx.step(fn, item) for item in items))"
-            )
-        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+    # batch() and map() were removed because they never worked. They stay as
+    # methods that raise, so a call names the replacement rather than failing
+    # with a bare "no attribute" error.
+    def batch(self, *args: Any, **kwargs: Any) -> NoReturn:
+        """Removed. Run each item with ``ctx.step`` and gather the steps."""
+        raise _removed_batch_method("batch")
+
+    def map(self, *args: Any, **kwargs: Any) -> NoReturn:
+        """Removed. Run each item with ``ctx.step`` and gather the steps."""
+        raise _removed_batch_method("map")
 
     async def _step_checkpoint(
         self,
