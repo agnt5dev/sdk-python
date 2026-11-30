@@ -193,6 +193,49 @@ class TokenUsage:
     cache_creation_tokens: int = 0
 
 
+@dataclass(frozen=True)
+class Citation:
+    """A source the model cited, such as a page found by built-in web search.
+
+    Attributes:
+        url: The source's URL. For Gemini this is a Google redirect to the page.
+        title: The source's title, or for Gemini usually its domain.
+        cited_text: The passage the provider quoted from the source, when it
+            sends one.
+    """
+
+    url: str
+    title: Optional[str] = None
+    cited_text: Optional[str] = None
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "Citation":
+        return cls(
+            url=str(data.get("url", "")),
+            title=data.get("title"),
+            cited_text=data.get("cited_text"),
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"url": self.url, "title": self.title, "cited_text": self.cited_text}
+
+
+def citations_from_dicts(items: Any) -> List[Citation]:
+    """Builds citations from the dicts the native layer and journal carry."""
+    if not items:
+        return []
+    return [
+        Citation.from_dict(item) for item in items if isinstance(item, dict) and item.get("url")
+    ]
+
+
+def add_unique_citations(target: List[Citation], citations: List[Citation]) -> None:
+    """Appends citations not already in ``target``, keeping their order."""
+    for citation in citations:
+        if citation not in target:
+            target.append(citation)
+
+
 @dataclass
 class GenerateResponse:
     """Response from LLM generation."""
@@ -202,6 +245,8 @@ class GenerateResponse:
     finish_reason: Optional[str] = None
     tool_calls: Optional[List[Dict[str, Any]]] = None
     response_id: Optional[str] = None
+    # Sources the provider cited; empty when it cited none.
+    citations: List[Citation] = field(default_factory=list)
     _rust_response: Optional[Any] = field(default=None, repr=False)
     # Structured-output binding (set by LMClient.generate). Never serialized:
     # replay re-derives the parsed value from `text`.
@@ -221,6 +266,7 @@ class GenerateResponse:
             finish_reason=data.get("finish_reason"),
             tool_calls=data.get("tool_calls"),
             response_id=data.get("response_id"),
+            citations=citations_from_dicts(data.get("citations")),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -240,6 +286,9 @@ class GenerateResponse:
             result["tool_calls"] = self.tool_calls
         if self.response_id:
             result["response_id"] = self.response_id
+        # Kept in the cached result so a replayed call still has its sources.
+        if self.citations:
+            result["citations"] = [citation.to_dict() for citation in self.citations]
         return result
 
     @property

@@ -11,7 +11,7 @@ import inspect
 import json
 import secrets
 import time
-from typing import TYPE_CHECKING, Any, Callable, Coroutine
+from typing import TYPE_CHECKING, Any, Callable, Coroutine, Dict
 
 from .._ids import generate_cid
 from .._serialization import deserialize, serialize
@@ -24,6 +24,19 @@ if TYPE_CHECKING:
     from .._core import PyExecuteComponentResponse
 
 logger = setup_module_logger(__name__)
+
+
+def _agent_output(output: Any, tool_calls: Any, citations: Any) -> Dict[str, Any]:
+    """An agent's result as hosted runs record and return it.
+
+    ``citations`` are the sources the model cited, as ``{url, title,
+    cited_text}`` dicts. The key is left out when there are none, so results
+    without sources are recorded exactly as before.
+    """
+    result: Dict[str, Any] = {"output": output, "tool_calls": tool_calls}
+    if citations:
+        result["citations"] = list(citations)
+    return result
 
 
 def _trace_id_from_request(request: Any) -> str:
@@ -1235,6 +1248,7 @@ class ExecutorMixin:
                     sequence = 0
                     final_output = None
                     final_tool_calls = []
+                    final_citations = []
                     handoff_to = None
 
                     async for event in result:
@@ -1249,6 +1263,7 @@ class ExecutorMixin:
                                     ):
                                         final_output = event.output_data.get("output", "")
                                         final_tool_calls = event.output_data.get("tool_calls", [])
+                                        final_citations = event.output_data.get("citations") or []
                                         handoff_to = event.output_data.get("handoff_to")
                                 continue
 
@@ -1300,13 +1315,13 @@ class ExecutorMixin:
                         correlation_id=agent_correlation_id,
                         parent_correlation_id=run_correlation_id,
                         component_type=ComponentType.AGENT,
-                        output_data={"output": final_output, "tool_calls": final_tool_calls},
+                        output_data=_agent_output(final_output, final_tool_calls, final_citations),
                         duration_ms=duration_ms,
                     )
                     await ctx.emit_async(agent_completed_event)
 
                     # Emit run.completed
-                    final_result = {"output": final_output, "tool_calls": final_tool_calls}
+                    final_result = _agent_output(final_output, final_tool_calls, final_citations)
                     if handoff_to:
                         final_result["handoff_to"] = handoff_to
 
@@ -1361,10 +1376,11 @@ class ExecutorMixin:
                     correlation_id=agent_correlation_id,
                     parent_correlation_id=run_correlation_id,
                     component_type=ComponentType.AGENT,
-                    output_data={
-                        "output": agent_result.output,
-                        "tool_calls": agent_result.tool_calls,
-                    },
+                    output_data=_agent_output(
+                        agent_result.output,
+                        agent_result.tool_calls,
+                        [c.to_dict() for c in agent_result.citations],
+                    ),
                     duration_ms=duration_ms,
                 )
                 logger.debug(
@@ -1379,10 +1395,11 @@ class ExecutorMixin:
                     correlation_id=run_correlation_id,
                     parent_correlation_id=ctx.parent_correlation_id,
                     component_type=ComponentType.RUN,
-                    output_data={
-                        "output": agent_result.output,
-                        "tool_calls": agent_result.tool_calls,
-                    },
+                    output_data=_agent_output(
+                        agent_result.output,
+                        agent_result.tool_calls,
+                        [c.to_dict() for c in agent_result.citations],
+                    ),
                 )
                 logger.debug(
                     f"[_execute_agent] Emitting run.completed event: "
@@ -1391,10 +1408,11 @@ class ExecutorMixin:
                 pull_response = _pull_terminal_response(
                     req,
                     success=True,
-                    output_data={
-                        "output": agent_result.output,
-                        "tool_calls": agent_result.tool_calls,
-                    },
+                    output_data=_agent_output(
+                        agent_result.output,
+                        agent_result.tool_calls,
+                        [c.to_dict() for c in agent_result.citations],
+                    ),
                 )
                 if pull_response is None:
                     await ctx.emit_async(run_completed_event)

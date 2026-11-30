@@ -5,12 +5,12 @@ use std::sync::{Arc, Mutex};
 use agnt5_sdk_core::error::{Result as SdkResult, SdkError};
 use agnt5_sdk_core::lm::{
     AnthropicProvider, AzureOpenAiProvider, BasetenProvider, BedrockProvider, BuiltInTool,
-    ContentBlockType, DeepSeekProvider, FireworksProvider, GenerateRequest, GenerateResponse,
-    GenerationConfig, GoogleProvider, GroqProvider, HuggingFaceProvider, JsonSchemaFormat,
-    LanguageModel, LeptonProvider, Message, MessageRole, MistralProvider, Modality,
-    MoonshotProvider, OllamaProvider, OpenAiProvider, OpenRouterProvider, PromptCacheConfig,
-    ReasoningEffort, ResponseFormat, StreamChunk, StreamHandle, StreamRequest, TogetherProvider,
-    TokenUsage, ToolCall, ToolChoice, ToolDefinition, XaiProvider,
+    Citation, ContentBlockType, DeepSeekProvider, FireworksProvider, GenerateRequest,
+    GenerateResponse, GenerationConfig, GoogleProvider, GroqProvider, HuggingFaceProvider,
+    JsonSchemaFormat, LanguageModel, LeptonProvider, Message, MessageRole, MistralProvider,
+    Modality, MoonshotProvider, OllamaProvider, OpenAiProvider, OpenRouterProvider,
+    PromptCacheConfig, ReasoningEffort, ResponseFormat, StreamChunk, StreamHandle, StreamRequest,
+    TogetherProvider, TokenUsage, ToolCall, ToolChoice, ToolDefinition, XaiProvider,
 };
 use futures::StreamExt;
 use opentelemetry::Context as OtelContext;
@@ -1299,9 +1299,11 @@ fn apply_response_options(
             "low" => ReasoningEffort::Low,
             "medium" => ReasoningEffort::Medium,
             "high" => ReasoningEffort::High,
-            other => return Err(PyValueError::new_err(format!(
+            other => {
+                return Err(PyValueError::new_err(format!(
                 "Unknown reasoning_effort: {other} (expected none, minimal, low, medium or high)"
-            ))),
+            )))
+            }
         });
     }
     if let Some(raw) = get_optional_string(kwargs, "modalities")? {
@@ -1508,6 +1510,27 @@ impl PyResponse {
             .map(|value| json_to_py(py, value))
             .transpose()
     }
+
+    /// Sources the provider cited, as a list of dicts with `url`, `title`
+    /// and `cited_text`.
+    #[getter]
+    fn citations(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        citations_to_py(py, &self.inner.citations)
+    }
+}
+
+/// Converts core citations to plain dicts. The Python layer turns them into
+/// `Citation` objects and writes the same dicts into journaled events.
+fn citations_to_py(py: Python<'_>, citations: &[Citation]) -> PyResult<Py<PyAny>> {
+    let py_list = PyList::empty(py);
+    for citation in citations {
+        let dict = PyDict::new(py);
+        dict.set_item("url", &citation.url)?;
+        dict.set_item("title", &citation.title)?;
+        dict.set_item("cited_text", &citation.cited_text)?;
+        py_list.append(dict)?;
+    }
+    Ok(py_list.into())
 }
 
 /// Wrapper for streaming chunks.
@@ -1541,6 +1564,8 @@ pub struct PyStreamChunk {
     raw: Option<Value>,
     /// Tool calls (for completed chunks)
     tool_calls: Option<Vec<ToolCall>>,
+    /// Cited sources (for completed chunks)
+    citations: Vec<Citation>,
 }
 
 impl PyStreamChunk {
@@ -1557,6 +1582,7 @@ impl PyStreamChunk {
             object: None,
             raw: None,
             tool_calls: None,
+            citations: Vec::new(),
         }
     }
 
@@ -1573,6 +1599,7 @@ impl PyStreamChunk {
             object: None,
             raw: None,
             tool_calls: None,
+            citations: Vec::new(),
         }
     }
 
@@ -1589,6 +1616,7 @@ impl PyStreamChunk {
             object: None,
             raw: None,
             tool_calls: None,
+            citations: Vec::new(),
         }
     }
 
@@ -1605,6 +1633,7 @@ impl PyStreamChunk {
             object: response.object,
             raw: response.raw,
             tool_calls: response.tool_calls,
+            citations: response.citations,
         }
     }
 }
@@ -1711,6 +1740,12 @@ impl PyStreamChunk {
             py_list.append(dict)?;
         }
         Ok(Some(py_list.into()))
+    }
+
+    /// Cited sources (for completed chunks; empty otherwise)
+    #[getter]
+    fn citations(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        citations_to_py(py, &self.citations)
     }
 
     /// Check if this is a thinking block
