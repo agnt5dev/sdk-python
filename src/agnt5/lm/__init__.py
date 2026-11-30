@@ -31,6 +31,7 @@ from .events import (
 from .types import (
     BUILT_IN_TOOL_PROVIDER_NAMES,
     BuiltInTool,
+    Citation,
     GenerateRequest,
     GenerateResponse,
     GenerationConfig,
@@ -94,6 +95,7 @@ __all__ = [
     "BUILT_IN_TOOL_PROVIDER_NAMES",
     "BuiltInTool",
     "built_in_tool_names",
+    "Citation",
     "GenerateRequest",
     "GenerateResponse",
     "GenerationConfig",

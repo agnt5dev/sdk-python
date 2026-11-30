@@ -7,6 +7,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.16.2] - 2026-11-30
+
+### Added
+
+- `GenerateResponse.citations` and `AgentResult.citations` list the sources a model cited, as `agnt5.lm.Citation(url, title, cited_text)`, through sdk-core 0.3.15. With `BuiltInTool.WEB_SEARCH`, Claude's citations and Gemini's grounding sources now reach `lm.generate`, `lm.stream` and `Agent`. An agent collects them across every model turn of a run, in order and without repeats, and keeps them across a pause. A cached or replayed call keeps its citations. Gemini's `url` is a `vertexaisearch.cloud.google.com` redirect, with the source's domain as `title`. Other providers return an empty list for now.
+
+### Fixed
+
+- `raw` on a native Anthropic or Gemini response is the provider's response body unchanged, through sdk-core 0.3.15, so it holds the web search results and Gemini's search queries.
+- Report the worker's CPU and memory use to the runtime, through sdk-core 0.3.15, so the runtime stops adding runs to a worker close to its memory limit.
+
 ## [0.16.1] - 2026-11-21
 
 ### Security

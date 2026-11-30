@@ -39,10 +39,12 @@ from .events import (
     LMStarted,
 )
 from .types import (
+    Citation,
     GenerateRequest,
     GenerateResponse,
     Message,
     TokenUsage,
+    citations_from_dicts,
 )
 
 logger = logging.getLogger(__name__)
@@ -66,6 +68,14 @@ except ImportError:
     RustLanguageModel = None  # type: ignore
     RustLanguageModelConfig = None  # type: ignore
     RustResponse = None  # type: ignore
+
+
+def _citation_dicts(citations: Any) -> List[Dict[str, Any]]:
+    """Journal form of citations from a GenerateResponse or a native chunk."""
+    return [
+        citation.to_dict() if isinstance(citation, Citation) else dict(citation)
+        for citation in citations or []
+    ]
 
 
 def _model_recovery_policy(value: str | None) -> ActivationRecoveryPolicy:
@@ -544,6 +554,7 @@ class LMClient(LanguageModel):
                     latency_ms = (end_time_ns - start_time_ns) // 1_000_000
                     usage = chunk.usage
                     tool_calls = getattr(chunk, "tool_calls", None)
+                    citations = list(getattr(chunk, "citations", None) or [])
                     if emit_lifecycle:
                         await self._emit_completed(
                             current_ctx, model, chunk, latency_ms, end_time_ns, correlation_id
@@ -562,6 +573,7 @@ class LMClient(LanguageModel):
                         output_data={
                             "text": chunk.text,
                             "tool_calls": tool_calls,
+                            "citations": citations,
                             "model": chunk.model,
                             "timestamp": time.time_ns() // 1_000_000,
                         },
@@ -672,6 +684,7 @@ class LMClient(LanguageModel):
                 output_data={
                     "text": replayed.text,
                     "tool_calls": replayed.tool_calls,
+                    "citations": [citation.to_dict() for citation in replayed.citations],
                     "model": model,
                     "replayed": True,
                 },
@@ -715,6 +728,7 @@ class LMClient(LanguageModel):
                             ),
                             finish_reason=event.finish_reason,
                             tool_calls=output.get("tool_calls") or None,
+                            citations=citations_from_dicts(output.get("citations")),
                         )
                         continue
                     if isinstance(event, LMFailed):
@@ -944,6 +958,7 @@ class LMClient(LanguageModel):
             finish_reason=finish_reason,
             tool_calls=tool_calls,
             response_id=response_id,
+            citations=citations_from_dicts(getattr(rust_response, "citations", None)),
             _rust_response=rust_response,
         )
 
@@ -996,6 +1011,7 @@ class LMClient(LanguageModel):
             output_data={
                 "output": output_text,
                 "tool_calls": getattr(response, "tool_calls", None),
+                "citations": _citation_dicts(getattr(response, "citations", None)),
             },
             duration_ms=latency_ms,
             metadata={

@@ -5,7 +5,7 @@ import json
 import logging
 import secrets
 import time as _time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, AsyncGenerator, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -41,6 +41,7 @@ from ..events import Event
 from ..exceptions import ToolCannotPauseError, WaitingForUserInputException
 from ..lm import (
     BuiltInTool,
+    Citation,
     GenerateRequest,
     GenerateResponse,
     LanguageModel,
@@ -56,6 +57,7 @@ from ..lm.events import (
     LMContentBlockStarted,
 )
 from ..lm.model_caps import rejects_sampling_params
+from ..lm.types import add_unique_citations, citations_from_dicts
 from ..tool import Tool, ToolRegistry, require_agent_can_pause
 from .agents_md import AgentsMdSource, load_agents_md, render_guidance
 from .context import AgentContext
@@ -148,6 +150,7 @@ class _StreamedLMResponse:
     text: str
     tool_calls: List[Dict[str, Any]]
     usage: Optional[Dict[str, int]] = None
+    citations: List[Citation] = field(default_factory=list)
 
 
 class Agent:
@@ -1145,6 +1148,8 @@ class Agent:
                 },
             ) as span:
                 all_tool_calls: List[Dict[str, Any]] = []
+                # Sources cited across every model turn of this run.
+                all_citations: List[Citation] = []
                 import time as _time
 
                 # Render system prompt
@@ -1204,6 +1209,7 @@ class Agent:
                         if isinstance(item, _StreamedLMResponse):
                             response_text = item.text
                             response_tool_calls = item.tool_calls
+                            add_unique_citations(all_citations, item.citations)
                             sequence = seq
                         else:
                             # Yield LM event
@@ -1393,6 +1399,7 @@ class Agent:
                                             output=result["output"],
                                             tool_calls=all_tool_calls + result.get("tool_calls", []),
                                             context=context,
+                                            citations=all_citations,
                                             handoff_to=result["to_agent"],
                                             handoff_metadata=result,
                                         )
@@ -1494,6 +1501,7 @@ class Agent:
                                             "tool_call_index": response_tool_calls.index(tool_call),
                                         },
                                         "all_tool_calls": all_tool_calls,
+                                        "all_citations": [c.to_dict() for c in all_citations],
                                         "model_config": self._model_config_snapshot(),
                                     },
                                 ) from e
@@ -1604,6 +1612,7 @@ class Agent:
                             output=response_text,
                             tool_calls=all_tool_calls,
                             context=context,
+                            citations=all_citations,
                         )
                         agent_result = await self._run_after_agent_callback(
                             context,
@@ -1644,6 +1653,7 @@ class Agent:
                     output=final_output,
                     tool_calls=all_tool_calls,
                     context=context,
+                    citations=all_citations,
                 )
                 agent_result = await self._run_after_agent_callback(
                     context,
@@ -1714,6 +1724,7 @@ class Agent:
         collected_text = ""
         usage_dict = None
         tool_calls = []
+        citations: List[Citation] = []
 
         # Tool streaming is opt-in because older/custom LanguageModel
         # implementations may not include complete tool calls in LMCompleted.
@@ -1783,6 +1794,8 @@ class Agent:
 
             collected_text = response.text
             tool_calls = response.tool_calls or []
+            # A custom LanguageModel may return a response without citations.
+            citations = list(getattr(response, "citations", None) or [])
             if response.usage:
                 usage_dict = {
                     "input_tokens": getattr(response.usage, 'input_tokens', getattr(response.usage, 'prompt_tokens', 0)),
@@ -1802,6 +1815,11 @@ class Agent:
                         collected_text = output_data.get("text", "") if isinstance(output_data, dict) else ""
                         tool_calls = (
                             output_data.get("tool_calls") or []
+                            if isinstance(output_data, dict)
+                            else []
+                        )
+                        citations = (
+                            citations_from_dicts(output_data.get("citations"))
                             if isinstance(output_data, dict)
                             else []
                         )
@@ -1834,6 +1852,11 @@ class Agent:
                             if isinstance(output_data, dict)
                             else []
                         )
+                        citations = (
+                            citations_from_dicts(output_data.get("citations"))
+                            if isinstance(output_data, dict)
+                            else []
+                        )
                         usage_dict = {
                             "input_tokens": event.input_tokens,
                             "output_tokens": event.output_tokens,
@@ -1853,6 +1876,7 @@ class Agent:
             text=collected_text,
             tool_calls=tool_calls,
             usage=usage_dict,
+            citations=citations,
         ), sequence)
 
     async def stream(
@@ -1940,7 +1964,11 @@ class Agent:
                     iterations=len(result.tool_calls) // 2 + 1 if result.tool_calls else 1,
                     tool_calls_count=len(result.tool_calls) if result.tool_calls else 0,
                     handoff_to=result.handoff_to,
-                    output_data={"output": result.output, "tool_calls": result.tool_calls},
+                    output_data={
+                        "output": result.output,
+                        "tool_calls": result.tool_calls,
+                        "citations": [c.to_dict() for c in result.citations],
+                    },
                 )
 
         except Exception as e:
@@ -1991,6 +2019,7 @@ class Agent:
                     output=output_data.get("output", ""),
                     tool_calls=output_data.get("tool_calls", []),
                     context=context,
+                    citations=citations_from_dicts(output_data.get("citations")),
                     handoff_to=event.handoff_to,
                 )
             elif isinstance(event, AgentFailed):
@@ -2598,6 +2627,8 @@ class Agent:
         ]
         iteration = agent_context["iteration"]
         all_tool_calls = agent_context["all_tool_calls"]
+        # Saved by runs that paused before citations were kept: default to none.
+        all_citations = citations_from_dicts(agent_context.get("all_citations"))
 
         # 2. Restore partial tool results for current iteration
         tool_results = agent_context["tool_results"]
@@ -2632,6 +2663,7 @@ class Agent:
             messages=messages,
             iteration=iteration + 1,  # Next iteration
             all_tool_calls=all_tool_calls,
+            all_citations=all_citations,
         )
 
     async def _continue_execution_from_iteration(
@@ -2640,6 +2672,7 @@ class Agent:
         messages: List[Message],
         iteration: int,
         all_tool_calls: List[Dict],
+        all_citations: Optional[List[Citation]] = None,
     ) -> AgentResult:
         """
         Continue agent execution from a specific iteration.
@@ -2653,10 +2686,12 @@ class Agent:
             messages: Conversation history
             iteration: Starting iteration number
             all_tool_calls: Accumulated tool calls
+            all_citations: Sources cited by earlier model turns of this run
 
         Returns:
             AgentResult with output and tool calls
         """
+        all_citations = list(all_citations or [])
         # Generate correlation_id for pairing agent.started ↔ agent.completed/failed
         agent_correlation_id = generate_cid()
 
@@ -2692,6 +2727,8 @@ class Agent:
                 messages=messages,
                 tool_definitions=tool_defs,
             )
+
+            add_unique_citations(all_citations, list(getattr(response, "citations", None) or []))
 
             # Add assistant response to messages
             messages.append(Message.assistant(response.text))
@@ -2755,6 +2792,7 @@ class Agent:
                                     output=result["output"],
                                     tool_calls=all_tool_calls + result.get("tool_calls", []),
                                     context=context,
+                                    citations=all_citations,
                                     handoff_to=result["to_agent"],
                                     handoff_metadata=result,
                                 )
@@ -2798,6 +2836,7 @@ class Agent:
                                     "tool_call_index": response.tool_calls.index(tool_call),
                                 },
                                 "all_tool_calls": all_tool_calls,
+                                "all_citations": [c.to_dict() for c in all_citations],
                                 "model_config": self._model_config_snapshot(),
                             },
                         ) from e
@@ -2858,6 +2897,7 @@ class Agent:
                     output=response.text,
                     tool_calls=all_tool_calls,
                     context=context,
+                    citations=all_citations,
                 )
 
             iteration += 1
@@ -2889,4 +2929,5 @@ class Agent:
             output=final_output,
             tool_calls=all_tool_calls,
             context=context,
+            citations=all_citations,
         )
