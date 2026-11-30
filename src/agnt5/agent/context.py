@@ -1,7 +1,6 @@
 """Agent execution context with conversation state management."""
 
 import logging
-import os
 import time
 import warnings
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
@@ -15,8 +14,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Gateway URL for session history API (defaults to localhost dev server)
-DEFAULT_GATEWAY_URL = "http://localhost:34181"
 
 
 class AgentContext(Context):
@@ -428,37 +425,22 @@ class AgentContext(Context):
 
     async def get_conversation_history(self) -> List[Message]:
         """
-        Retrieve conversation history, preferring runs-based history from the platform.
+        Retrieve conversation history.
 
-        Load order (as of runs-first architecture):
-        1. For workflow mode: Load from workflow entity state (shared state)
-        2. For standalone mode:
-           a. Try loading from runs via gateway API (/v1/sessions/{id}/history)
-           b. Fall back to entity storage for legacy sessions (with deprecation warning)
+        In a workflow it comes from the workflow's state; otherwise from the
+        AgentSession entity.
 
         Returns:
             List of Message objects from conversation history
+
+        Raises:
+            StateLoadError: If the history could not be read.
         """
         if getattr(self, "_session_history_managed", False):
             return []
         if self._storage_mode == "workflow":
             return await self._load_from_workflow_state()
-        else:
-            # Try runs-based API first (runs-first architecture)
-            messages = await self._load_from_runs_api()
-            if messages:
-                return messages
-
-            # Fall back to entity storage for legacy sessions
-            legacy_messages = await self._load_from_entity_storage()
-            if legacy_messages:
-                warnings.warn(
-                    "Loading conversation history from entity storage is deprecated. "
-                    "New sessions use runs-based history. Consider migrating this session.",
-                    DeprecationWarning,
-                    stacklevel=2
-                )
-            return legacy_messages
+        return await self._load_from_entity_storage()
 
     async def _load_from_workflow_state(self) -> List[Message]:
         """Load conversation history from workflow entity state."""
@@ -468,78 +450,6 @@ class AgentContext(Context):
 
         # Convert dict representations back to Message objects
         return self._convert_dicts_to_messages(messages_data)
-
-    async def _load_from_runs_api(self) -> List[Message]:
-        """
-        Load conversation history from runs via gateway API.
-
-        This is the new runs-first architecture where conversation history
-        is derived from runs (each run = one conversation turn) rather than
-        stored in entity state.
-
-        Returns:
-            List of Message objects, or empty list if no runs found or API fails
-        """
-        import httpx
-
-        gateway_url = os.environ.get("AGNT5_GATEWAY_URL", DEFAULT_GATEWAY_URL)
-
-        try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                url = f"{gateway_url}/v1/sessions/{self._session_id}/history"
-
-                response = await client.get(url)
-
-                if response.status_code == 404:
-                    # Session not found - this might be a new session or legacy session
-                    logger.debug(f"Session {self._session_id} not found in runs API")
-                    return []
-
-                if response.status_code != 200:
-                    logger.warning(
-                        f"Failed to load session history from runs API: "
-                        f"status={response.status_code}"
-                    )
-                    return []
-
-                data = response.json()
-                messages_data = data.get("messages", [])
-
-                if not messages_data:
-                    return []
-
-                # Convert API response to Message objects
-                messages = []
-                for msg in messages_data:
-                    role = msg.get("role", "user")
-                    content = msg.get("content", "")
-
-                    # Content might be JSON-encoded if it was stored as structured data
-                    if isinstance(content, dict):
-                        # Extract text content if it's a structured message
-                        content = content.get("text", content.get("message", str(content)))
-
-                    if role == "user":
-                        messages.append(Message.user(content))
-                    elif role == "assistant":
-                        messages.append(Message.assistant(content))
-                    else:
-                        # Handle other roles (system, etc.)
-                        from ..lm import MessageRole
-                        msg_role = MessageRole(role) if role in ("user", "assistant", "system") else MessageRole.USER
-                        messages.append(Message(role=msg_role, content=content))
-
-                logger.debug(
-                    f"Loaded {len(messages)} messages from runs API for session {self._session_id}"
-                )
-                return messages
-
-        except httpx.HTTPError as e:
-            logger.debug(f"HTTP error loading from runs API: {e}")
-            return []
-        except Exception as e:
-            logger.debug(f"Error loading from runs API: {e}")
-            return []
 
     async def _load_from_entity_storage(self) -> List[Message]:
         """Load conversation history from AgentSession entity (standalone mode)."""

@@ -9,16 +9,21 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
-- Export `StateLoadError` and `StateConflictError` from `agnt5`. Both subclass `RuntimeError`, which earlier releases raised for the same failures, and set `retryable = True`.
+- Export `StateLoadError` and `StateConflictError` from `agnt5`. Both subclass `RuntimeError`, which earlier releases raised for the same failures.
 
 ### Deprecated
 
 - `workflow(webhook_secret=...)` is ignored and raises a `FutureWarning`, which Python shows by default; it will be removed in 0.18.0. To receive verified webhooks, store the signing secret on a webhook integration in AGNT5 and subscribe the workflow with `triggers=[webhook("<source>", event="<event>")]`. The gateway checks each delivery's signature against the integration's secret before it starts a run.
 
+### Removed
+
+- Agents no longer read session history from the gateway's `/v1/sessions/{id}/history`, which no AGNT5 service serves; any failure there was treated as no history. History comes from the AgentSession entity, or in a workflow from its state.
+
 ### Fixed
 
-- A failed read of session, user or run state (`ctx.state`, `ctx.session.state`, `ctx.user.state`), KV memory or working memory now raises `StateLoadError` instead of returning an empty map. The next write used to save that empty map over the stored state and erase every other key. The read is safe to retry, and the stored state is unchanged. Conversation and agent-session history reads raise it too, instead of returning no messages.
-- A save of that state or memory is now checked against the version it was read at, not the version current at save time. When another writer saved in between, the save raises `StateConflictError` and their change is kept; the next access reloads the state, so retrying the write applies it on top. Before, the second writer silently overwrote the first.
+- A failed read of stored state now raises `StateLoadError` instead of returning an empty map, so nothing saves that empty map over the stored state and erases its other keys. This covers `ctx.state`, `ctx.session.state` and `ctx.user.state`, KV and working memory, conversation history and agent session history, and a resumed workflow whose dispatched `workflow_state` or durable-sleep continuation cannot be decoded. The stored state is unchanged and the read is safe to retry.
+- After any failed save of `ctx.state`, session or user state, KV memory or working memory, the next access reloads the stored state, so a later write cannot save the change that failed.
+- `ctx.state`, session and user state, KV memory and working memory save against the version they read, so a save made after another writer's raises `StateConflictError` instead of overwriting it; the next access reloads. Every other write, including workflow `ctx.state`, agent session history and `ctx.conversation`, is still last-writer-wins, as before; that is tracked separately.
 
 ### Security
 

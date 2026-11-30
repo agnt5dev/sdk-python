@@ -171,14 +171,16 @@ class WorkingMemory:
                 scope=self._scope.value,
                 scope_id=self._scope_id,
             )
-        except StateConflictError:
-            # Drop the stale copy so the next access reloads what is stored
-            # now and the caller can reapply its change on top of it.
+        except Exception as e:
+            # Drop the copy whatever the failure. After a conflict it is stale;
+            # after any other failure it holds a change the caller was told
+            # was not saved, which a later write must not persist. The next
+            # access reloads what is stored.
             self._cache = None
             self._cache_loaded = False
             self._version = None
-            raise
-        except Exception as e:
+            if isinstance(e, StateConflictError):
+                raise
             logger.error(
                 f"Failed to save working memory ({self._scope.value}:{self._scope_id[:8]}...): {e}"
             )

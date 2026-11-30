@@ -28,6 +28,8 @@ class FakeEntityCore:
         # Number of upcoming loads that time out; a timeout is usually brief,
         # so the load right after it succeeds.
         self.failing_loads = 0
+        # Number of upcoming saves that fail for a reason other than a conflict.
+        self.failing_saves = 0
         self.invalidated = []
 
     def put(self, entity_type, entity_key, scope, scope_id, state):
@@ -48,6 +50,9 @@ class FakeEntityCore:
     async def py_save_state(
         self, entity_type, entity_key, state_json, expected_version, scope, scope_id, route=""
     ):
+        if self.failing_saves:
+            self.failing_saves -= 1
+            raise RuntimeError("Operation timed out")
         key = (entity_type, entity_key, scope, scope_id)
         _, current = self.store.get(key, (b"", 0))
         if current != expected_version:
@@ -102,7 +107,6 @@ async def test_adapter_load_state_raises_when_the_load_fails(core, adapter):
     with pytest.raises(StateLoadError) as excinfo:
         await adapter.load_state("state", "kv", scope=SCOPE, scope_id=SCOPE_ID)
 
-    assert excinfo.value.retryable is True
     assert isinstance(excinfo.value, RuntimeError)
 
 
@@ -166,3 +170,91 @@ async def test_successive_writes_from_one_writer_track_their_own_version(core, a
     await state.delete("a")
 
     assert core.get("state", "kv", SCOPE, SCOPE_ID) == {"b": 2}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("store_name", list(STORES))
+async def test_failed_save_is_not_persisted_by_a_later_write(store_name, core, adapter):
+    factory, (entity_type, entity_key), write = STORES[store_name]
+    core.put(entity_type, entity_key, SCOPE, SCOPE_ID, {"a": 1})
+    store = factory(adapter)
+
+    core.failing_saves = 1
+    with pytest.raises(RuntimeError):
+        await write(store, "failed", 1)
+
+    # The caller was told "failed" was not saved; an unrelated write must not save it.
+    await write(store, "b", 2)
+    assert core.get(entity_type, entity_key, SCOPE, SCOPE_ID) == {"a": 1, "b": 2}
+
+
+@pytest.mark.asyncio
+async def test_failed_native_conversation_read_raises(core, adapter):
+    from agnt5.memory.conversation import ConversationAccessor
+
+    async def list_messages_fails(*args, **kwargs):
+        raise RuntimeError("Operation timed out")
+
+    core.py_list_messages = list_messages_fails
+    conversation = ConversationAccessor(adapter, session_id="sess-1")
+
+    with pytest.raises(StateLoadError):
+        await conversation.get_messages()
+
+
+@pytest.mark.asyncio
+async def test_failed_agent_history_read_raises(core, adapter):
+    from agnt5.agent import AgentContext
+
+    ctx = AgentContext(
+        run_id="run-1", agent_name="assistant", session_id="sess-1", state_manager=adapter
+    )
+    core.failing_loads = 1
+
+    with pytest.raises(StateLoadError):
+        await ctx.get_conversation_history()
+
+
+@pytest.mark.asyncio
+async def test_standalone_history_comes_from_entity_storage_without_the_network(
+    core, adapter, monkeypatch
+):
+    import httpx
+
+    from agnt5.agent import AgentContext
+
+    def no_network(*args, **kwargs):
+        raise AssertionError("history must not be read over HTTP")
+
+    monkeypatch.setattr(httpx, "AsyncClient", no_network)
+    core.put(
+        "AgentSession",
+        "agent:assistant:sess-1",
+        "session",
+        "sess-1",
+        {"messages": [{"role": "user", "content": "stored"}]},
+    )
+    ctx = AgentContext(
+        run_id="run-1", agent_name="assistant", session_id="sess-1", state_manager=adapter
+    )
+
+    history = await ctx.get_conversation_history()
+    assert [m.content for m in history] == ["stored"]
+
+
+@pytest.mark.parametrize("raw", ["{not json", "[1, 2]"])
+def test_malformed_dispatched_workflow_state_raises(raw):
+    from agnt5.worker._executors import _parse_workflow_state
+
+    with pytest.raises(StateLoadError):
+        _parse_workflow_state(raw)
+
+
+def test_malformed_durable_sleep_continuation_raises():
+    from types import SimpleNamespace
+
+    from agnt5.worker._executors import _workflow_dispatch_metadata
+
+    request = SimpleNamespace(metadata={"continuation_b64": "!!not base64 json!!"})
+    with pytest.raises(StateLoadError):
+        _workflow_dispatch_metadata(request)

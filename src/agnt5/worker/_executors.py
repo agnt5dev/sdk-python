@@ -187,9 +187,33 @@ def _workflow_dispatch_metadata(request: Any) -> dict[str, str]:
             continuation.get("workflow_correlation_id"), str
         ):
             metadata["workflow_correlation_id"] = continuation["workflow_correlation_id"]
-    except (ValueError, TypeError, json.JSONDecodeError):
-        logger.warning("Ignoring malformed durable sleep continuation")
+    except (ValueError, TypeError, json.JSONDecodeError) as e:
+        # The continuation carries the run's completed steps and state. A run
+        # resumed without them would start from empty state and save it over
+        # what is stored, so an unreadable one fails the dispatch.
+        from ..exceptions import StateLoadError
+
+        raise StateLoadError(f"Durable sleep continuation is malformed: {e}") from e
     return metadata
+
+
+def _parse_workflow_state(raw: str) -> dict:
+    """Decode the workflow state a resumed run was dispatched with.
+
+    A run that carried on with an empty map here would save it over the
+    stored state, so an unreadable one fails the dispatch instead.
+    """
+    from ..exceptions import StateLoadError
+
+    try:
+        state = json.loads(raw)
+    except (json.JSONDecodeError, TypeError) as e:
+        raise StateLoadError(f"Dispatched workflow_state is not valid JSON: {e}") from e
+    if not isinstance(state, dict):
+        raise StateLoadError(
+            f"Dispatched workflow_state must be a JSON object, got {type(state).__name__}"
+        )
+    return state
 
 
 def _pausable_tool_context(executor: Any, tool: Any, input_dict: dict, request: Any) -> Any:
@@ -1796,9 +1820,10 @@ class ExecutorMixin:
         span_token = None
         session_id = None
         start_time_ns = time.time_ns()
-        dispatch_metadata = _workflow_dispatch_metadata(request)
+        dispatch_metadata: dict[str, str] = {}
 
         try:
+            dispatch_metadata = _workflow_dispatch_metadata(request)
             # Parse input data
             input_dict = json.loads(input_data.decode("utf-8")) if input_data else {}
             input_dict = _ensure_input_dict(input_dict)
@@ -1843,11 +1868,8 @@ class ExecutorMixin:
                 if "workflow_state" in dispatch_metadata:
                     workflow_state_json = dispatch_metadata["workflow_state"]
                     if workflow_state_json:
-                        try:
-                            initial_state = json.loads(workflow_state_json)
-                            logger.debug(f"Loaded workflow state: {len(initial_state)} keys")
-                        except json.JSONDecodeError:
-                            logger.warning("Failed to parse workflow_state from metadata")
+                        initial_state = _parse_workflow_state(workflow_state_json)
+                        logger.debug(f"Loaded workflow state: {len(initial_state)} keys")
 
                 # Check for user response (resume after pause)
                 if "user_response" in dispatch_metadata:

@@ -158,8 +158,6 @@ class StateLoadError(StateError, RuntimeError):
     releases raised ``RuntimeError`` for the same failure.
     """
 
-    retryable = True
-
     def __init__(
         self,
         message: str,
@@ -184,8 +182,6 @@ class StateConflictError(StateError, RuntimeError):
     subclasses ``RuntimeError`` because earlier releases raised
     ``RuntimeError`` for a version conflict.
     """
-
-    retryable = True
 
     def __init__(
         self,

@@ -18,6 +18,7 @@ import logging
 import time
 from typing import Any, Dict, List, Optional
 
+from ..exceptions import StateLoadError
 from .types import ConversationMessage
 
 logger = logging.getLogger(__name__)
@@ -227,8 +228,15 @@ class ConversationAccessor:
 
             return messages
         except Exception as e:
-            logger.warning(f"Native list_messages failed, falling back to CF_STATE: {e}")
-            return await self._get_messages_fallback(limit)
+            # Messages added natively are not in CF_STATE, so falling back
+            # there would return an empty history as if the read had worked.
+            raise StateLoadError(
+                f"Failed to list messages for conversation {self._session_id}: {e}",
+                entity_type=self._ENTITY_TYPE,
+                entity_key=self._entity_key,
+                scope="session",
+                scope_id=self._session_id,
+            ) from e
 
     async def _get_messages_fallback(self, limit: int) -> List[ConversationMessage]:
         """Get via CF_STATE (standalone/testing mode)."""
