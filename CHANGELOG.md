@@ -7,13 +7,22 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
-### Security
+### Added
 
-- Stop publishing a workflow's webhook signing secret. `@workflow(webhook=True, webhook_secret="...")` put the secret in the workflow's component metadata, which the worker sent at registration and the serverless endpoint served to anyone from `GET /.well-known/agnt5`. Nothing in AGNT5 verified deliveries with it. The SDK now drops the value and never sends it. **Rotate any secret you passed as `webhook_secret`**: treat it as public, change it where the sender signs deliveries, then update the webhook integration in AGNT5.
+- Export `StateLoadError` and `StateConflictError` from `agnt5`. Both subclass `RuntimeError`, which earlier releases raised for the same failures, and set `retryable = True`.
 
 ### Deprecated
 
 - `workflow(webhook_secret=...)` is ignored and raises a `FutureWarning`, which Python shows by default; it will be removed in 0.18.0. To receive verified webhooks, store the signing secret on a webhook integration in AGNT5 and subscribe the workflow with `triggers=[webhook("<source>", event="<event>")]`. The gateway checks each delivery's signature against the integration's secret before it starts a run.
+
+### Fixed
+
+- A failed read of session, user or run state (`ctx.state`, `ctx.session.state`, `ctx.user.state`), KV memory or working memory now raises `StateLoadError` instead of returning an empty map. The next write used to save that empty map over the stored state and erase every other key. The read is safe to retry, and the stored state is unchanged. Conversation and agent-session history reads raise it too, instead of returning no messages.
+- A save of that state or memory is now checked against the version it was read at, not the version current at save time. When another writer saved in between, the save raises `StateConflictError` and their change is kept; the next access reloads the state, so retrying the write applies it on top. Before, the second writer silently overwrote the first.
+
+### Security
+
+- Stop publishing a workflow's webhook signing secret. `@workflow(webhook=True, webhook_secret="...")` put the secret in the workflow's component metadata, which the worker sent at registration and the serverless endpoint served to anyone from `GET /.well-known/agnt5`. Nothing in AGNT5 verified deliveries with it. The SDK now drops the value and never sends it. **Rotate any secret you passed as `webhook_secret`**: treat it as public, change it where the sender signs deliveries, then update the webhook integration in AGNT5.
 
 ## [0.17.0] - 2026-12-05
 

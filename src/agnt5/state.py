@@ -22,6 +22,7 @@ import logging
 from typing import Any, Dict, Optional
 
 from ._state_adapter import StateAdapter as EntityStateAdapter
+from .exceptions import StateConflictError
 
 logger = logging.getLogger(__name__)
 
@@ -52,15 +53,20 @@ class StateManager:
         # In-memory cache of state (loaded lazily)
         self._cache: Optional[Dict[str, Any]] = None
         self._cache_loaded = False
+        # Version of the stored state the cache was read at. Saves are
+        # checked against it, so a write made by someone else after our read
+        # is refused rather than overwritten.
+        self._version: Optional[int] = None
 
     async def _ensure_loaded(self) -> None:
         """Lazy-load state from platform on first access."""
         if self._cache_loaded:
             return
 
-        # Load state from platform
         # Use entity_type="state", entity_key="kv" for all state
-        state = await self._state_adapter.load_state(
+        # A failed read raises StateLoadError. Carrying on with an empty map
+        # here would erase every stored key on the next save.
+        state, version = await self._state_adapter.load_with_version(
             entity_type="state",
             entity_key="kv",
             scope=self._scope,
@@ -68,6 +74,7 @@ class StateManager:
         )
 
         self._cache = state if state else {}
+        self._version = version
         self._cache_loaded = True
 
     async def get(self, key: str, default: Any = None) -> Any:
@@ -154,26 +161,34 @@ class StateManager:
 
     async def _save(self) -> None:
         """Save state to platform with optimistic locking."""
-        # Load current version
-        current_state, current_version = await self._state_adapter.load_with_version(
-            entity_type="state",
-            entity_key="kv",
-            scope=self._scope,
-            scope_id=self._scope_id,
-        )
-
-        # Save with version check
-        # Note: This may fail with version conflict if another worker modified state
-        # In practice, state is typically worker-local so conflicts are rare
-        try:
-            await self._state_adapter.save_state(
+        expected_version = self._version
+        if expected_version is None:
+            # Nothing was read before this write (a whole-document replace),
+            # so there is no earlier read for another writer to invalidate.
+            _, expected_version = await self._state_adapter.load_with_version(
                 entity_type="state",
                 entity_key="kv",
-                state=self._cache,  # type: ignore
-                expected_version=current_version,
                 scope=self._scope,
                 scope_id=self._scope_id,
             )
+
+        # Raises StateConflictError if another writer saved since our read.
+        try:
+            self._version = await self._state_adapter.save_state(
+                entity_type="state",
+                entity_key="kv",
+                state=self._cache,  # type: ignore
+                expected_version=expected_version,
+                scope=self._scope,
+                scope_id=self._scope_id,
+            )
+        except StateConflictError:
+            # Drop the stale copy so the next access reloads what is stored
+            # now and the caller can reapply its change on top of it.
+            self._cache = None
+            self._cache_loaded = False
+            self._version = None
+            raise
         except Exception as e:
             logger.error(f"Failed to save state for {self._scope}:{self._scope_id[:8]}...: {e}")
             raise

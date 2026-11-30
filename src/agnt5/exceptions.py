@@ -149,6 +149,62 @@ class StateError(AGNT5Error):
     pass
 
 
+class StateLoadError(StateError, RuntimeError):
+    """Stored state or memory could not be read.
+
+    Raised instead of returning an empty value, so the caller never writes an
+    empty map over state it failed to read. The stored state is unchanged, and
+    the read is safe to retry. It subclasses ``RuntimeError`` because earlier
+    releases raised ``RuntimeError`` for the same failure.
+    """
+
+    retryable = True
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        entity_type: str = "",
+        entity_key: str = "",
+        scope: str = "",
+        scope_id: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.entity_type = entity_type
+        self.entity_key = entity_key
+        self.scope = scope
+        self.scope_id = scope_id
+
+
+class StateConflictError(StateError, RuntimeError):
+    """Another writer changed the stored state after this one read it.
+
+    The save was refused, so the other writer's changes are kept. Read the
+    state again and reapply the change; the next access reloads it. It
+    subclasses ``RuntimeError`` because earlier releases raised
+    ``RuntimeError`` for a version conflict.
+    """
+
+    retryable = True
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        entity_type: str = "",
+        entity_key: str = "",
+        scope: str = "",
+        scope_id: str = "",
+        expected_version: int = 0,
+    ) -> None:
+        super().__init__(message)
+        self.entity_type = entity_type
+        self.entity_key = entity_key
+        self.scope = scope
+        self.scope_id = scope_id
+        self.expected_version = expected_version
+
+
 class CheckpointError(AGNT5Error):
     """Raised when checkpoint operations fail."""
 

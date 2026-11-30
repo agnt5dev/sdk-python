@@ -30,6 +30,7 @@ except ImportError:
     HAS_PYDANTIC = False
 
 from ._telemetry import setup_module_logger
+from .exceptions import StateConflictError, StateLoadError
 
 logger = setup_module_logger(__name__)
 
@@ -148,6 +149,15 @@ def _compute_state_hash(state: Any, state_type: Optional[Type]) -> str:
     return hashlib.md5(json_str.encode()).hexdigest()
 
 
+def _is_version_conflict(error: BaseException) -> bool:
+    """Whether a save failed because the stored version moved.
+
+    The Rust core passes the runtime's refusal through as a plain error
+    string, "Platform error: version conflict: expected N, current M".
+    """
+    return isinstance(error, StateConflictError) or "version conflict" in str(error).lower()
+
+
 # ============================================================================
 # Context Variable for State Adapter
 # ============================================================================
@@ -245,28 +255,15 @@ class StateAdapter:
             scope_id: Scope identifier (session_id, run_id, user_id) - empty for global
 
         Returns:
-            State dictionary (empty dict if not found)
+            State dictionary (empty dict only when nothing is stored)
+
+        Raises:
+            StateLoadError: If the state could not be read. A caller that wants
+                to modify the state must not carry on with an empty map: saving
+                it would erase everything stored.
         """
-        if not self._rust_core:
-            # Standalone mode - return from in-memory storage
-            state_key = self._scoped_state_key(entity_type, entity_key, scope, scope_id)
-            return self._standalone_states.get(state_key, {}).copy()
-
-        try:
-            # Rust checks cache first, loads from platform if needed
-            state_json_bytes, version = await self._rust_core.py_get_cached_or_load(
-                entity_type, entity_key, scope, scope_id, _state_request_route_ctx.get()
-            )
-
-            # Convert bytes to dict
-            if state_json_bytes:
-                state_json = state_json_bytes.decode('utf-8') if isinstance(state_json_bytes, bytes) else state_json_bytes
-                return json.loads(state_json)
-            else:
-                return {}
-        except Exception as e:
-            logger.warning(f"Failed to load state for {entity_type}:{entity_key}: {e}")
-            return {}
+        state, _ = await self.load_with_version(entity_type, entity_key, scope, scope_id)
+        return state
 
     async def save_state(
         self,
@@ -294,7 +291,9 @@ class StateAdapter:
             New version number after save
 
         Raises:
-            RuntimeError: If version conflict or platform error
+            StateConflictError: If the stored version is no longer expected_version
+                (another writer saved first). Nothing is written.
+            RuntimeError: On any other platform error
         """
         if not self._rust_core:
             # Standalone mode - store in memory with version tracking
@@ -303,8 +302,13 @@ class StateAdapter:
 
             # Optimistic locking check (even in standalone mode for consistency)
             if current_version != expected_version:
-                raise RuntimeError(
-                    f"Version conflict: expected {expected_version}, got {current_version}"
+                raise StateConflictError(
+                    f"Version conflict: expected {expected_version}, got {current_version}",
+                    entity_type=entity_type,
+                    entity_key=entity_key,
+                    scope=scope,
+                    scope_id=scope_id,
+                    expected_version=expected_version,
                 )
 
             # Store state and increment version
@@ -316,16 +320,33 @@ class StateAdapter:
         # Convert dict to JSON bytes
         state_json = json.dumps(state).encode('utf-8')
 
-        # Rust handles optimistic locking and platform save
-        new_version = await self._rust_core.py_save_state(
-            entity_type,
-            entity_key,
-            state_json,
-            expected_version,
-            scope,
-            scope_id,
-            _state_request_route_ctx.get(),
-        )
+        # The runtime refuses the write unless the stored version still equals
+        # expected_version, so a writer that read before someone else wrote
+        # cannot overwrite their change.
+        try:
+            new_version = await self._rust_core.py_save_state(
+                entity_type,
+                entity_key,
+                state_json,
+                expected_version,
+                scope,
+                scope_id,
+                _state_request_route_ctx.get(),
+            )
+        except Exception as e:
+            if not _is_version_conflict(e):
+                raise
+            # The core keeps serving its cached copy after another worker
+            # writes, so drop it; the retry must read what is stored now.
+            await self.invalidate_cache(entity_type, entity_key, scope, scope_id)
+            raise StateConflictError(
+                f"State for {entity_type}:{entity_key} changed after it was read: {e}",
+                entity_type=entity_type,
+                entity_key=entity_key,
+                scope=scope,
+                scope_id=scope_id,
+                expected_version=expected_version,
+            ) from e
 
         return new_version
 
@@ -371,20 +392,32 @@ class StateAdapter:
             return state, version
         except Exception as e:
             logger.error(f"Failed to load state with version for {entity_type}:{entity_key}: {e}")
-            raise RuntimeError(
-                f"Failed to load durable state for {entity_type}:{entity_key}: {e}"
+            raise StateLoadError(
+                f"Failed to load durable state for {entity_type}:{entity_key}: {e}",
+                entity_type=entity_type,
+                entity_key=entity_key,
+                scope=scope,
+                scope_id=scope_id,
             ) from e
 
-    async def invalidate_cache(self, entity_type: str, entity_key: str) -> None:
+    async def invalidate_cache(
+        self,
+        entity_type: str,
+        entity_key: str,
+        scope: str = "global",
+        scope_id: str = "",
+    ) -> None:
         """
         Invalidate cache entry for specific entity.
 
         Args:
             entity_type: Type of entity
             entity_key: Unique key for entity instance
+            scope: Entity scope ("global", "session", "run", "user")
+            scope_id: Scope identifier - empty for global
         """
         if self._rust_core:
-            await self._rust_core.py_invalidate_cache(entity_type, entity_key)
+            await self._rust_core.py_invalidate_cache(entity_type, entity_key, scope, scope_id)
 
     async def clear_cache(self) -> None:
         """Clear entire cache (useful for testing)."""

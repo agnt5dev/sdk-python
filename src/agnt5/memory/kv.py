@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, List, Optional
 
+from ..exceptions import StateConflictError
 from .types import MemoryScope
 
 logger = logging.getLogger(__name__)
@@ -58,13 +59,19 @@ class KVMemory:
         # Lazy-loaded cache
         self._cache: Optional[Dict[str, Any]] = None
         self._cache_loaded = False
+        # Version of the stored state the cache was read at. Saves are
+        # checked against it, so a write made by someone else after our read
+        # is refused rather than overwritten.
+        self._version: Optional[int] = None
 
     async def _ensure_loaded(self) -> None:
         """Lazy-load state from runtime on first access."""
         if self._cache_loaded:
             return
 
-        state = await self._state_adapter.load_state(
+        # A failed read raises StateLoadError. Carrying on with an empty map
+        # here would erase every stored key on the next save.
+        state, version = await self._state_adapter.load_with_version(
             entity_type=self.ENTITY_TYPE,
             entity_key=self.ENTITY_KEY,
             scope=self._scope.value,
@@ -72,6 +79,7 @@ class KVMemory:
         )
 
         self._cache = state if state else {}
+        self._version = version
         self._cache_loaded = True
 
     async def get(self, key: str, default: Any = None) -> Any:
@@ -148,22 +156,33 @@ class KVMemory:
 
     async def _save(self) -> None:
         """Persist current cache to runtime with optimistic locking."""
-        _, current_version = await self._state_adapter.load_with_version(
-            entity_type=self.ENTITY_TYPE,
-            entity_key=self.ENTITY_KEY,
-            scope=self._scope.value,
-            scope_id=self._scope_id,
-        )
-
-        try:
-            await self._state_adapter.save_state(
+        expected_version = self._version
+        if expected_version is None:
+            # Nothing was read before this write (a whole-document replace),
+            # so there is no earlier read for another writer to invalidate.
+            _, expected_version = await self._state_adapter.load_with_version(
                 entity_type=self.ENTITY_TYPE,
                 entity_key=self.ENTITY_KEY,
-                state=self._cache,
-                expected_version=current_version,
                 scope=self._scope.value,
                 scope_id=self._scope_id,
             )
+
+        try:
+            self._version = await self._state_adapter.save_state(
+                entity_type=self.ENTITY_TYPE,
+                entity_key=self.ENTITY_KEY,
+                state=self._cache,
+                expected_version=expected_version,
+                scope=self._scope.value,
+                scope_id=self._scope_id,
+            )
+        except StateConflictError:
+            # Drop the stale copy so the next access reloads what is stored
+            # now and the caller can reapply its change on top of it.
+            self._cache = None
+            self._cache_loaded = False
+            self._version = None
+            raise
         except Exception as e:
             logger.error(
                 f"Failed to save KV memory ({self._scope.value}:{self._scope_id[:8]}...): {e}"
