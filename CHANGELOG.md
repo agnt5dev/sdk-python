@@ -18,6 +18,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Removed
 
 - Agents no longer read session history from the gateway's `/v1/sessions/{id}/history`, which no AGNT5 service serves; any failure there was treated as no history. History comes from the AgentSession entity, or in a workflow from its state.
+- **Breaking:** remove `WorkflowContext.batch()` and `WorkflowContext.map()`. Both always failed with `ImportError`, so no working code calls them. Calling either now raises an `AttributeError` that names the replacement: run each item as its own step and await them together, `results = await asyncio.gather(*(ctx.step(fn, item) for item in items))`. `Client.batch()` and the `agnt5.batch` types are unchanged.
 
 ### Fixed
 

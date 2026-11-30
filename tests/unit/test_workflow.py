@@ -682,6 +682,53 @@ async def test_workflow_steps_call_functions_written_without_ctx():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["batch", "map"])
+async def test_removed_batch_and_map_point_to_step_with_gather(method: str):
+    """ctx.batch() and ctx.map() are gone; calling them says what to use instead."""
+
+    @function
+    async def double(x: int) -> int:
+        return x * 2
+
+    @workflow
+    async def fan_out(ctx: WorkflowContext) -> str:
+        assert not hasattr(ctx, method)
+        with pytest.raises(AttributeError) as caught:
+            await getattr(ctx, method)(double, [{"x": 1}, {"x": 2}])
+        assert not isinstance(caught.value, ImportError)
+        return str(caught.value)
+
+    @with_entity_context
+    async def run_test():
+        message = await fan_out()
+        assert f"ctx.{method}()" in message
+        assert "removed" in message
+        assert "ctx.step" in message
+        assert "asyncio.gather" in message
+
+    await run_test()
+
+
+@pytest.mark.asyncio
+async def test_step_with_gather_replaces_batch():
+    """The replacement the error names runs each item as its own step."""
+
+    @function
+    async def double(x: int) -> int:
+        return x * 2
+
+    @workflow
+    async def fan_out(ctx: WorkflowContext) -> list:
+        return list(await asyncio.gather(*(ctx.step(double, x=x) for x in [1, 2, 3])))
+
+    @with_entity_context
+    async def run_test():
+        assert await fan_out() == [2, 4, 6]
+
+    await run_test()
+
+
+@pytest.mark.asyncio
 async def test_workflow_step_function_propagates_trace_metadata_to_agent_memoization():
     """Stepped @function contexts must keep routing metadata for nested agent caches."""
     trace_metadata = {
