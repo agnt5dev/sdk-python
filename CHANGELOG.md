@@ -7,6 +7,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.16.3] - 2026-12-01
+
+### Fixed
+
+- Claude web search answers return their citations, through sdk-core 0.3.16. In 0.16.2, `BuiltInTool.WEB_SEARCH` on Claude used dynamic filtering, where Claude searches from inside code execution and answers without citations, so `citations` stayed empty for Claude through `lm.generate`, `lm.stream` and `Agent`. Web search is now called directly, so the answer cites the pages it used. Search-heavy Claude answers use more input tokens as a result.
+
 ## [0.16.2] - 2026-11-30
 
 ### Added
