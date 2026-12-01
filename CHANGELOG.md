@@ -7,6 +7,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.16.4] - 2026-12-01
+
+### Fixed
+
+- Gemini answers no longer stop at 2,048 output tokens when `max_tokens` is unset, through sdk-core 0.3.17. Gemini 3.x counts its thinking tokens against the output limit, so in 0.16.3 ordinary answers on `lm.generate`, `lm.stream` and `Agent` often ended with `finishReason: MAX_TOKENS`. With no `max_tokens`, Gemini now applies the model's own output limit (65,536 tokens on current models). An explicit `max_tokens` is still sent.
+
 ## [0.16.3] - 2026-12-01
 
 ### Fixed
