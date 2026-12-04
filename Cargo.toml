@@ -18,7 +18,9 @@ pyo3-async-runtimes = { version = "0.27.0", features = ["tokio-runtime"] }
 tokio = { version = "1.48.0", features = ["full"] }
 
 # Shared AGNT5 runtime foundation
-agnt5-sdk-core = "0.3.17"
+# Instance timers by key need the unreleased core; switch back to the
+# released crate before this merges.
+agnt5-sdk-core = { git = "https://github.com/agnt5dev/sdk-core.git", rev = "b89e99e99869e3c8d785ea09f5a06f55945b6dfd" }
 
 # Base64 decoding and JSON handling
 base64 = "0.22"

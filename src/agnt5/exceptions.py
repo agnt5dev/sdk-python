@@ -128,6 +128,87 @@ class ActivationError(AGNT5Error):
         super().__init__(f"durable activation {code.value}{identity}: {message}")
 
 
+class AgentInstanceError(AGNT5Error):
+    """A request about an agent instance that the runtime refused.
+
+    ``code`` is the stable error code to branch on, and ``retryable`` says
+    whether the same request can succeed later as it stands.
+    """
+
+    code: str = "AGENT_INSTANCE_ERROR"
+    retryable: bool = False
+
+    def __init__(
+        self, message: str, *, code: Optional[str] = None, retryable: Optional[bool] = None
+    ) -> None:
+        super().__init__(message)
+        if code is not None:
+            self.code = code
+        if retryable is not None:
+            self.retryable = retryable
+
+
+class AgentInstancesUnavailableError(AgentInstanceError):
+    """Agent instances aren't available where this was called.
+
+    ``reason`` says why: ``"not_keyed"`` for an agent that declares no key
+    kind, ``"not_an_instance"`` in a run that isn't an instance's run,
+    ``"instances_not_enabled"`` for a project without instances, and
+    ``"unsupported_runtime"`` for a runtime that doesn't offer the call.
+    Not retryable.
+    """
+
+    code = "AGENT_INSTANCES_UNAVAILABLE"
+
+    def __init__(self, reason: str, message: Optional[str] = None) -> None:
+        self.reason = reason
+        super().__init__(message or _INSTANCES_UNAVAILABLE_MESSAGES.get(reason, reason))
+
+
+_INSTANCES_UNAVAILABLE_MESSAGES = {
+    "not_keyed": "This agent keeps no instances: declare a key kind with per=... to use them.",
+    "not_an_instance": (
+        "This run isn't an agent instance's run. Call this from a run of an agent "
+        "declared with per=..., started by an event to one of its instances."
+    ),
+    "instances_not_enabled": "Agent instances aren't enabled for this project.",
+    "unsupported_runtime": (
+        "The runtime this worker is connected to doesn't offer this call yet: "
+        "it is turned off there or the runtime is older than this SDK."
+    ),
+}
+
+
+class AgentEventError(AGNT5Error):
+    """A timer, cron or event request the runtime refused.
+
+    ``code`` is the stable error code to branch on, and ``retryable`` says
+    whether the same request can succeed later as it stands.
+    """
+
+    code: str = "AGENT_EVENT_ERROR"
+    retryable: bool = False
+
+    def __init__(
+        self, message: str, *, code: Optional[str] = None, retryable: Optional[bool] = None
+    ) -> None:
+        super().__init__(message)
+        if code is not None:
+            self.code = code
+        if retryable is not None:
+            self.retryable = retryable
+
+
+class InvalidTimerError(AgentEventError):
+    """The runtime refused a timer's key, thread id or time; ``reason`` says which."""
+
+    code = "INVALID_TIMER"
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(f"The runtime refused this timer: {reason}")
+
+
 class DurableSleepSuspension(BaseException):
     """Internal nonterminal signal converted into a typed worker response."""
 

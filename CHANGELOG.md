@@ -7,6 +7,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- `ctx.timers.set(delay, content, key=None)` (preview) sets a timer on the run's own agent instance, in the run's own thread, and returns it as a `Timer` once committed. The runtime fixes the due time from its own clock. A `key` names the timer within the instance; without one, the step that sets it names it, so every call sets its own timer. The call is a recorded step: a replay returns the same timer and sets nothing new. It needs a runtime with timers by key turned on; elsewhere it raises `AgentInstancesUnavailableError` with `reason="unsupported_runtime"`.
+- `AgentEventError`, the family of timer, cron and event errors, with `InvalidTimerError`; and `AgentInstanceError` with `AgentInstancesUnavailableError`, raised with `reason="not_an_instance"` when `ctx.timers` is used in a run that isn't an agent instance's run. Each has a `code` and `retryable`.
+
 ## [0.16.4] - 2026-12-01
 
 ### Fixed

@@ -11,7 +11,7 @@ from ..context import Context
 from ..lm import Message
 
 if TYPE_CHECKING:
-    pass
+    from .timers import RunTimers
 
 logger = logging.getLogger(__name__)
 
@@ -174,6 +174,21 @@ class AgentContext(Context):
                 f"Agent '{agent_name}' using workflow storage mode "
                 f"(workflow entity: {self._workflow_entity.key})"
             )
+
+    @property
+    def timers(self) -> "RunTimers":
+        """Timers on this run's own agent instance (preview).
+
+        Available in any run of an agent declared with ``per=...``::
+
+            timer = await ctx.timers.set(timedelta(hours=4), "Check the CI run", key="ci")
+        """
+        from .timers import RunTimers
+
+        timers = self.__dict__.get("_timers")
+        if timers is None:
+            timers = self.__dict__["_timers"] = RunTimers(self)
+        return timers
 
     @property
     def state(self):

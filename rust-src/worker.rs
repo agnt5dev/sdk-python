@@ -735,6 +735,44 @@ impl PyWorker {
         })
     }
 
+    /// Set a timer by key on the agent instance of `run_id` (async).
+    ///
+    /// `metadata` is the run's dispatch metadata; the core worker adds the
+    /// lease authority it holds. Resolves to a `PyInstanceTimer`, or raises
+    /// `InstanceTimerError(code, message)`.
+    #[pyo3(signature = (run_id, metadata, key, delay_ms, content, step_key, thread_id))]
+    #[allow(clippy::too_many_arguments)]
+    fn set_instance_timer_async<'py>(
+        &self,
+        py: Python<'py>,
+        run_id: String,
+        metadata: HashMap<String, String>,
+        key: Option<String>,
+        delay_ms: i64,
+        content: Vec<u8>,
+        step_key: String,
+        thread_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let worker = self.core_worker()?;
+        future_into_py(py, async move {
+            let timer = worker
+                .set_instance_timer(
+                    run_id,
+                    metadata,
+                    agnt5_sdk_core::instance_timers::SetInstanceTimer {
+                        key,
+                        delay_ms,
+                        content,
+                        step_key,
+                        thread_id,
+                    },
+                )
+                .await
+                .map_err(crate::instance_timers::instance_timer_error)?;
+            Ok(crate::instance_timers::PyInstanceTimer::from(timer))
+        })
+    }
+
     /// Emit a batch of events in a single AppendBatch RPC (async).
     ///
     /// Reduces gRPC overhead by sending multiple non-terminal events together.
@@ -963,6 +1001,18 @@ impl PyWorker {
 }
 
 impl PyWorker {
+    /// The connected core worker, cloned out of its lock.
+    fn core_worker(&self) -> PyResult<Worker> {
+        self.worker
+            .lock()
+            .map_err(|e| {
+                pyo3::exceptions::PyRuntimeError::new_err(format!("Failed to lock worker: {e}"))
+            })?
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err("Worker not initialized"))
+    }
+
     /// Handle runtime message by calling Python callback
     async fn handle_runtime_message(
         handler_arc: Arc<Mutex<Option<Py<PyAny>>>>,
