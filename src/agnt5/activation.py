@@ -15,7 +15,13 @@ from enum import Enum, IntEnum
 from typing import Any, Awaitable, Callable, Iterator, Protocol, TypeVar
 
 from ._serialization import serialize
-from .exceptions import ActivationError, ActivationErrorCode, ToolCannotPauseError
+from .exceptions import (
+    ActivationError,
+    ActivationErrorCode,
+    ApprovalRejectedError,
+    ToolCannotPauseError,
+    ToolPolicyError,
+)
 
 DURABLE_ACTIVATION_V1 = "durable_activation_v1"
 _IDENTITY_DOMAIN = b"agnt5.activation.identity.v1\0"
@@ -857,6 +863,8 @@ class ActivationClient:
                     if on_completed is not None:
                         on_completed(decision, decision)
                     return result, decision
+                if decision.kind is ActivationDecisionKind.DENIED:
+                    raise policy_denial(request, decision)
                 if decision.kind is not ActivationDecisionKind.EXECUTE:
                     raise _decision_error(decision)
                 if on_admitted is not None:
@@ -1238,6 +1246,37 @@ def _validate_unicode(value: str) -> None:
 
 def _frame(value: bytes) -> bytes:
     return struct.pack(">Q", len(value)) + value
+
+
+def policy_denial(request: BeginActivationRequest, decision: ActivationDecision) -> ToolPolicyError:
+    """The error for a call the tool policy refused, carrying the call's result.
+
+    The result is the platform's, unchanged, so the model sees the same
+    refusal whatever the SDK.
+    """
+
+    raw = decision.policy_result or b""
+    try:
+        result: Any = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        result = raw.decode("utf-8", errors="replace")
+    tool = request.display_name or None
+    name = tool or "the tool"
+    if decision.policy_reason == "rejected":
+        return ApprovalRejectedError(
+            f"An approver rejected the call to '{name}', so it did not run.",
+            tool=tool,
+            step_id=decision.activation_id,
+            result=result,
+        )
+    reason = decision.policy_reason or "denied"
+    return ToolPolicyError(
+        f"The tool policy refused the call to '{name}' ({reason}), so it did not run.",
+        code=reason,
+        tool=tool,
+        step_id=decision.activation_id,
+        result=result,
+    )
 
 
 def _decision_error(decision: ActivationDecision) -> ActivationError:

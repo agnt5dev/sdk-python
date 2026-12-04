@@ -36,7 +36,7 @@ from .activation import (
     current_activation,
 )
 from .context import Context, set_current_context
-from .exceptions import ConfigurationError, ToolCannotPauseError
+from .exceptions import ConfigurationError, ToolCannotPauseError, ToolPolicyError
 
 if TYPE_CHECKING:
     from .workflow import WorkflowContext
@@ -459,9 +459,17 @@ class Tool:
                 iteration=iteration,
             )
 
-        if self.confirmation:
-            return await self._run_confirmed(ctx, arguments, execute)
-        return await execute()
+        try:
+            if self.confirmation:
+                return await self._run_confirmed(ctx, arguments, execute)
+            return await execute()
+        except ToolPolicyError as refused:
+            # A call the model proposed and the platform refused returns the
+            # platform's result to the model, and the run goes on. Code that
+            # calls the tool itself gets the error instead.
+            if refused.result is None:
+                raise
+            return refused.result
 
     async def _run_confirmed(
         self,

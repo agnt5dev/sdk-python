@@ -1,7 +1,7 @@
 """AGNT5 SDK exceptions and error types."""
 
 from enum import Enum
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 
 class AGNT5Error(Exception):
@@ -30,6 +30,70 @@ class ToolCannotPauseError(ConfigurationError):
     def __init__(self, message: str, *, tool_name: str = "") -> None:
         super().__init__(message)
         self.tool_name = tool_name
+
+
+class ToolPolicyError(AGNT5Error):
+    """A tool call the platform's tool policy decided not to run.
+
+    The platform decides a keyed agent's tool calls before they run. A call
+    made from your own code that the policy refuses raises a subclass of this
+    error. A call the model proposed doesn't raise: the model gets ``result``,
+    the call's result as the platform returned it, and the run goes on.
+
+    Attributes:
+        code: Why the call didn't run, such as ``"rejected"``.
+        retryable: Whether the same call can succeed if made again.
+        tool: The tool's name, when known.
+        step_id: The call's durable step id, when known.
+        result: What the call returns instead of running, a JSON value such as
+            ``{"error": "rejected"}``.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str,
+        retryable: bool = False,
+        tool: Optional[str] = None,
+        step_id: Optional[str] = None,
+        result: Any = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.retryable = retryable
+        self.tool = tool
+        self.step_id = step_id
+        self.result = result
+
+
+class ApprovalRejectedError(ToolPolicyError):
+    """An approver rejected the call, so it didn't run.
+
+    Attributes:
+        decided_by: Who rejected it, when the platform says. The begin's
+            receipt doesn't carry the approver yet, so this is ``None`` for
+            now; the approver is in the run's approvals.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        tool: Optional[str] = None,
+        step_id: Optional[str] = None,
+        decided_by: Optional[str] = None,
+        result: Any = None,
+    ) -> None:
+        super().__init__(
+            message,
+            code="rejected",
+            retryable=False,
+            tool=tool,
+            step_id=step_id,
+            result=result,
+        )
+        self.decided_by = decided_by
 
 
 class AutoDiscoveryError(ConfigurationError):
