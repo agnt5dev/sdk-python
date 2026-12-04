@@ -352,6 +352,22 @@ class InvalidMappingError(AgentEventError):
         self.reason = reason
 
 
+class _ApprovalPending(BaseException):
+    """Internal signal: the platform holds these tool calls for approval.
+
+    Raised when a keyed agent's call begins and the tool policy requires a
+    person's approval. The call never started. The worker commits the wait for
+    ``request_ids`` and ends the attempt; the run resumes once every request
+    is answered. A ``BaseException``, like ``WaitingForUserInputException``, so
+    no ``except Exception`` in a tool or an agent loop swallows it.
+    """
+
+    def __init__(self, request_ids: tuple, *, tool: str = "") -> None:
+        super().__init__(f"waiting for approval of {len(request_ids)} tool call(s)")
+        self.request_ids = tuple(request_ids)
+        self.tool = tool
+
+
 class NotImplementedError(AGNT5Error):
     """Raised when a feature is not yet implemented."""
 

@@ -38,7 +38,7 @@ from ..callbacks import (
 )
 from ..context import Context, get_current_context, set_current_context
 from ..events import Event
-from ..exceptions import ToolCannotPauseError, WaitingForUserInputException
+from ..exceptions import ToolCannotPauseError, WaitingForUserInputException, _ApprovalPending
 from ..lm import (
     BuiltInTool,
     Citation,
@@ -1379,6 +1379,9 @@ class Agent:
 
                         # Execute tool calls
                         tool_results = []
+                        # Calls the platform holds for approval. The others in
+                        # this response still run, so one wait names them all.
+                        pending_approvals: list = []
                         for tool_idx, tool_call in enumerate(response_tool_calls):
                             tool_name = tool_call["name"]
                             tool_args_str = tool_call["arguments"]
@@ -1437,6 +1440,12 @@ class Agent:
                                     )
 
                                     if isinstance(result, dict) and result.get("_handoff"):
+                                        if pending_approvals:
+                                            # An earlier call in this response waits
+                                            # for approval, so commit the wait (after
+                                            # the loop) instead of handing off. On
+                                            # resume the handoff's child replays.
+                                            break
                                         self.logger.info(f"Handoff to '{result['to_agent']}'")
                                         if isinstance(context, AgentContext):
                                             await context.save_conversation_history(messages)
@@ -1573,6 +1582,9 @@ class Agent:
                                     },
                                 ) from e
 
+                            except _ApprovalPending as pending:
+                                pending_approvals.extend(pending.request_ids)
+
                             except ToolCannotPauseError:
                                 # The tool had to pause for a person and could not. Fail the
                                 # run: handed to the model as a tool error, the model carries
@@ -1603,6 +1615,12 @@ class Agent:
                                     await context._emit_checkpoint_async(tool_failed_event)
                                 yield tool_failed_event
                                 sequence += 1
+
+                        if pending_approvals:
+                            # The worker commits the wait and ends this attempt;
+                            # the run resumes, and replays to here, once every
+                            # request is answered.
+                            raise _ApprovalPending(tuple(pending_approvals))
 
                         # Append one tool message per result, keyed by
                         # tool_call_id so OpenAI/Anthropic can map each result
@@ -2347,6 +2365,7 @@ class Agent:
 
                             # Execute tool calls
                             tool_results = []
+                            pending_approvals: list = []
                             for tool_idx, tool_call in enumerate(response.tool_calls):
                                 tool_name = tool_call["name"]
                                 tool_args_str = tool_call["arguments"]
@@ -2403,6 +2422,12 @@ class Agent:
 
                                         # Check if this was a handoff
                                         if isinstance(result, dict) and result.get("_handoff"):
+                                            if pending_approvals:
+                                                # An earlier call in this response waits
+                                                # for approval, so commit the wait (after
+                                                # the loop) instead of handing off. On
+                                                # resume the handoff's child replays.
+                                                break
                                             self.logger.info(
                                                 f"Handoff detected to '{result['to_agent']}', "
                                                 f"terminating current agent"
@@ -2494,6 +2519,9 @@ class Agent:
                                         },
                                     ) from e
 
+                                except _ApprovalPending as pending:
+                                    pending_approvals.extend(pending.request_ids)
+
                                 except ToolCannotPauseError:
                                     # The tool had to pause for a person and could not. Fail the
                                     # run: handed to the model as a tool error, the model carries
@@ -2523,6 +2551,9 @@ class Agent:
                                         )
                                         self.logger.debug(f" Emitting ToolCallFailed event: {event.event_type}")
                                         await context._emit_checkpoint_async(event)
+
+                            if pending_approvals:
+                                raise _ApprovalPending(tuple(pending_approvals))
 
                             # Add tool results to conversation
                             results_text = "\n".join(

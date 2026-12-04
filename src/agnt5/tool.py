@@ -167,6 +167,40 @@ def _pause_context_for(tool: Any, ctx: Any) -> Any:
     return _find_workflow_context(ctx)
 
 
+TOOL_POLICY_STAMP = "confirmation_only"
+TOOL_POLICY_CAPABILITY = "tool_policy_v1"
+
+
+def tool_policy_decides(tool: Any, ctx: Any) -> bool:
+    """Whether the platform, not this worker, decides ``tool``'s calls here.
+
+    True for a ``confirmation=True`` durable tool in a keyed agent's turn whose
+    run was started with the tool policy on, on a worker session that
+    negotiated the policy's outcomes. The run's stamp decides, not the mode at
+    the time of the call, so a run started under the policy keeps it after the
+    mode is turned off. Everywhere else ``confirmation=True`` keeps today's
+    behavior.
+    """
+    if not getattr(tool, "confirmation", False) or getattr(tool, "waits_for_user", False):
+        return False
+    metadata = getattr(ctx, "_trace_metadata", None) or {}
+    if (
+        metadata.get("tool_policy") != TOOL_POLICY_STAMP
+        or metadata.get(TOOL_POLICY_CAPABILITY) != "true"
+        # Only a pulled job ends on a committed wait without writing its own
+        # pause, so a pushed one keeps today's behavior.
+        or metadata.get("dispatch_mode") != "pull"
+    ):
+        return False
+    activation_enabled = getattr(tool, "_activation_enabled", None)
+    if activation_enabled is None or not activation_enabled(ctx):
+        return False
+    from .agent.instance_tools import current_instance_turn
+
+    turn = current_instance_turn.get()
+    return turn is not None and turn.run_id == getattr(ctx, "run_id", None)
+
+
 def require_agent_can_pause(agent_name: str, tools: Any, ctx: Any) -> None:
     """Fail an agent before it starts if a tool it holds could never pause here.
 
@@ -181,6 +215,10 @@ def require_agent_can_pause(agent_name: str, tools: Any, ctx: Any) -> None:
             getattr(candidate, "confirmation", False)
             or getattr(candidate, "waits_for_user", False)
         ):
+            continue
+        # The platform holds this tool's calls for approval, and the worker
+        # ends the attempt instead of pausing it, so nothing here must pause.
+        if tool_policy_decides(candidate, ctx):
             continue
         tool_name = getattr(candidate, "name", "")
         workflow_ctx = _pause_context_for(candidate, ctx)
@@ -433,11 +471,16 @@ class Tool:
             )
 
     async def invoke(self, ctx: Context, **kwargs) -> Any:
-        if self.confirmation:
+        if self.confirmation and not tool_policy_decides(self, ctx):
             return await self._run_confirmed(
                 ctx, kwargs, lambda: self._invoke(ctx, kwargs, stable_key=None)
             )
-        return await self._invoke(ctx, kwargs, stable_key=None)
+        return await self._invoke(
+            ctx,
+            kwargs,
+            stable_key=None,
+            requires_confirmation=self.confirmation,
+        )
 
     async def invoke_with_stable_key(
         self,
@@ -450,19 +493,20 @@ class Tool:
     ) -> Any:
         """Invoke using a provider/tool-call identity when one is available."""
 
-        def execute() -> Awaitable[Any]:
+        def execute(requires_confirmation: bool = False) -> Awaitable[Any]:
             return self._invoke(
                 ctx,
                 arguments,
                 stable_key=stable_key,
                 tool_call_id=tool_call_id,
                 iteration=iteration,
+                requires_confirmation=requires_confirmation,
             )
 
         try:
-            if self.confirmation:
+            if self.confirmation and not tool_policy_decides(self, ctx):
                 return await self._run_confirmed(ctx, arguments, execute)
-            return await execute()
+            return await execute(requires_confirmation=self.confirmation)
         except ToolPolicyError as refused:
             # A call the model proposed and the platform refused returns the
             # platform's result to the model, and the run goes on. Code that
@@ -576,6 +620,7 @@ class Tool:
         allow_memo: bool = True,
         tool_call_id: Optional[str] = None,
         iteration: Optional[int] = None,
+        requires_confirmation: bool = False,
     ) -> Any:
         """
         Invoke the tool with given arguments.
@@ -604,6 +649,16 @@ class Tool:
                 activation_client=ctx._activation_client,
                 tool_call_id=tool_call_id,
                 iteration=iteration,
+                requires_confirmation=requires_confirmation,
+            )
+        if requires_confirmation:
+            # The worker skipped its own confirmation because the platform
+            # decides this call, which it can only do through the call's
+            # begin. Without one, refuse rather than run it unapproved.
+            raise ToolCannotPauseError(
+                f"Tool '{self.name}' requires confirmation, and this call can't "
+                "be held for approval here: it doesn't run as a durable call.",
+                tool_name=self.name,
             )
 
         injected_fault = _consume_eval_tool_fault(ctx, self.name)
@@ -680,6 +735,7 @@ class Tool:
         activation_client: Any,
         tool_call_id: Optional[str] = None,
         iteration: Optional[int] = None,
+        requires_confirmation: bool = False,
     ) -> Any:
         logical_key = (
             f"tool:{self.name}:{stable_key}"
@@ -699,6 +755,9 @@ class Tool:
                 "tool_call_id": tool_call_id or "",
                 "iteration": iteration,
             },
+            # The platform holds this call for approval only if the begin
+            # says so; the worker skipped its own confirmation on that basis.
+            requires_confirmation=requires_confirmation,
         )
         activation_token = None
         started_at = time.monotonic()

@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Callable, Coroutine, Dict
 from .._ids import generate_cid
 from .._serialization import deserialize, serialize
 from .._telemetry import setup_module_logger
+from ..exceptions import _ApprovalPending
 from ..progress import discard_execution as discard_progress_execution
 from ._memory import record_worker_memory
 from ._utils import create_failed_response, format_error_message
@@ -279,6 +280,60 @@ def _normalize_hosted_agent_stream_event(event: Any) -> Any:
     family = "thinking" if getattr(event, "block_type", "text") == "thinking" else "message"
     object.__setattr__(event, "event_type", f"lm.{family}.{lifecycle}")
     return event
+
+
+async def _end_attempt_on_approval_wait(
+    ctx: Any, component_name: str, pending: Any, request: Any
+) -> "PyExecuteComponentResponse":
+    """Commit the approval wait for ``pending`` and end the attempt.
+
+    The calls the attempt let run get their results first, since the commit
+    releases the lease they would finish under. The response carries the
+    wait's id, so the worker ends the job as it does after a committed timer
+    suspension instead of completing it.
+    """
+    from .._core import PyExecuteComponentResponse
+    from ..exceptions import ActivationError, ActivationErrorCode
+
+    client = getattr(ctx, "_activation_client", None)
+    if client is None or not hasattr(client, "commit_approval_wait"):
+        raise ActivationError(
+            ActivationErrorCode.DURABILITY_UNAVAILABLE,
+            "a tool call waits for approval but the worker has no activation client to commit the wait",
+        )
+    metadata = dict(getattr(ctx, "_trace_metadata", None) or {})
+    run_id = ctx.run_id
+    await client.drain(run_id)
+    receipt = await client.commit_approval_wait(
+        project_id=metadata.get("project_id") or metadata.get("tenant_id") or "",
+        run_id=run_id,
+        worker_session_id=metadata.get("worker_session_id") or metadata.get("worker_id") or "",
+        run_authority=(metadata.get("run_authority") or run_id).encode("utf-8"),
+        lease_authority=(metadata.get("lease_authority") or metadata.get("lease_id") or "").encode(
+            "utf-8"
+        ),
+        request_ids=tuple(dict.fromkeys(pending.request_ids)),
+    )
+    logger.info(
+        f"Run {run_id} waits for approval of {len(pending.request_ids)} tool call(s), "
+        f"wait {receipt.wait_id}"
+    )
+    return PyExecuteComponentResponse(
+        invocation_id=request.invocation_id,
+        success=True,
+        output_data=b"",
+        state_update=None,
+        error_message=None,
+        metadata={
+            "component_name": component_name,
+            "component_type": "agent",
+            "approval_wait_id": receipt.wait_id,
+        },
+        event_type="workflow.paused",
+        content_index=0,
+        sequence=0,
+        attempt=getattr(request, "attempt", 0),
+    )
 
 
 def _pull_terminal_response(
@@ -1435,6 +1490,14 @@ class ExecutorMixin:
                 await ctx.emit_async(session_event)
 
                 return pull_response
+
+            except _ApprovalPending as pending:
+                # The platform holds these calls for a person's approval. The
+                # wait's commit pauses the run and releases its lease, so the
+                # attempt ends here with nothing else written: no agent or run
+                # terminal. The run resumes, and replays to these calls, once
+                # every request is answered.
+                return await _end_attempt_on_approval_wait(ctx, agent.name, pending, req)
 
             except Exception as e:
                 # Calculate agent duration even on failure

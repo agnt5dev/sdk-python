@@ -21,6 +21,7 @@ from .exceptions import (
     ApprovalRejectedError,
     ToolCannotPauseError,
     ToolPolicyError,
+    _ApprovalPending,
 )
 
 DURABLE_ACTIVATION_V1 = "durable_activation_v1"
@@ -865,6 +866,9 @@ class ActivationClient:
                     return result, decision
                 if decision.kind is ActivationDecisionKind.DENIED:
                     raise policy_denial(request, decision)
+                if decision.kind is ActivationDecisionKind.APPROVAL_REQUIRED:
+                    # The call never started: nothing to complete or fail.
+                    raise _ApprovalPending((decision.request_id,), tool=request.display_name)
                 if decision.kind is not ActivationDecisionKind.EXECUTE:
                     raise _decision_error(decision)
                 if on_admitted is not None:
@@ -878,6 +882,7 @@ class ActivationClient:
                 except Exception as user_error:
                     if type(user_error).__name__ in {
                         "ActivationError",
+                        "_ApprovalPending",
                         "WaitingForUserInputException",
                         "DurableSleepSuspension",
                         "SuspensionRequestedException",
