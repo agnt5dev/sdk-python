@@ -707,6 +707,10 @@ class Worker(ExecutorMixin):
                         "name": tool.name,
                         "description": tool.description,
                         "input_schema": tool.input_schema,
+                        # The runtime reads each tool's care from the agent's
+                        # registration, never from the call, so a keyed agent's
+                        # confirmation tool waits for approval before it runs.
+                        "requires_confirmation": bool(getattr(tool, "confirmation", False)),
                     }
                 )
 

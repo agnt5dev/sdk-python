@@ -119,6 +119,7 @@ from .exceptions import (
     AgentInstanceError,
     AgentInstancesUnavailableError,
     AGNT5Error,
+    ApprovalRejectedError,
     ConfigurationError,
     ExecutionError,
     InvalidMappingError,
@@ -127,6 +128,7 @@ from .exceptions import (
     TimerAlreadyTakenError,
     TimerNotFoundError,
     ToolCannotPauseError,
+    ToolPolicyError,
     WaitingForUserInputException,
 )
 from .function import FunctionContext, FunctionRegistry, function
@@ -505,6 +507,8 @@ __all__ = [
     "ExecutionError",
     "RetryError",
     "ToolCannotPauseError",
+    "ToolPolicyError",
+    "ApprovalRejectedError",
     "WaitingForUserInputException",
     # Sandbox components
     "InMemorySandbox",

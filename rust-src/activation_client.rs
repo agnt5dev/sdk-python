@@ -5,7 +5,7 @@ use agnt5_sdk_core::error::{ErrorCode, SdkError};
 use agnt5_sdk_core::pb::{
     activation_payload, ActivationEvidence, ActivationExternalOutcomeCertainty, ActivationPayload,
     ActivationStatus, ActivationUsage, BeginActivationRequest, ChildActivationLinkage,
-    CompleteActivationRequest, FailActivationRequest,
+    CommitApprovalWaitRequest, CompleteActivationRequest, FailActivationRequest,
 };
 use agnt5_sdk_core::runtime_adapter::{ActivationAdapter, ActivationDecision};
 use agnt5_sdk_core::worker::Worker as CoreWorker;
@@ -107,6 +107,26 @@ pub struct PyActivationDecision {
     pub replay_output: Option<Vec<u8>>,
     #[pyo3(get)]
     pub message: String,
+    /// The request a person must answer, on `APPROVAL_REQUIRED`.
+    #[pyo3(get)]
+    pub request_id: String,
+    /// The JSON the call returns instead of running, on `DENIED`.
+    #[pyo3(get)]
+    pub policy_result: Option<Vec<u8>>,
+    /// Why the call was refused, on `DENIED`.
+    #[pyo3(get)]
+    pub policy_reason: String,
+}
+
+#[pyclass]
+#[derive(Clone)]
+pub struct PyApprovalWaitReceipt {
+    #[pyo3(get)]
+    pub wait_id: String,
+    #[pyo3(get)]
+    pub accepted_journal_offset: u64,
+    #[pyo3(get)]
+    pub replayed: bool,
 }
 
 #[pyclass]
@@ -211,6 +231,9 @@ fn decision_to_python(decision: ActivationDecision) -> PyResult<PyActivationDeci
             fence_token: receipt.fence_token,
             replay_output: None,
             message: String::new(),
+            request_id: String::new(),
+            policy_result: None,
+            policy_reason: String::new(),
         }),
         ActivationDecision::Replay(receipt) => {
             let replay_output = match receipt.result.value {
@@ -240,6 +263,9 @@ fn decision_to_python(decision: ActivationDecision) -> PyResult<PyActivationDeci
                 fence_token: Vec::new(),
                 replay_output: Some(replay_output),
                 message: String::new(),
+                request_id: String::new(),
+                policy_result: None,
+                policy_reason: String::new(),
             })
         }
         ActivationDecision::Wait {
@@ -253,6 +279,9 @@ fn decision_to_python(decision: ActivationDecision) -> PyResult<PyActivationDeci
             fence_token: Vec::new(),
             replay_output: None,
             message: "activation attempt is owned by another worker session".to_string(),
+            request_id: String::new(),
+            policy_result: None,
+            policy_reason: String::new(),
         }),
         ActivationDecision::Conflict {
             activation_id,
@@ -265,6 +294,9 @@ fn decision_to_python(decision: ActivationDecision) -> PyResult<PyActivationDeci
             fence_token: Vec::new(),
             replay_output: None,
             message: receipt.message,
+            request_id: String::new(),
+            policy_result: None,
+            policy_reason: String::new(),
         }),
         ActivationDecision::Cancelled {
             activation_id,
@@ -278,6 +310,9 @@ fn decision_to_python(decision: ActivationDecision) -> PyResult<PyActivationDeci
             fence_token: Vec::new(),
             replay_output: None,
             message: "activation is cancelled".to_string(),
+            request_id: String::new(),
+            policy_result: None,
+            policy_reason: String::new(),
         }),
         ActivationDecision::UnknownOutcome {
             activation_id,
@@ -290,16 +325,41 @@ fn decision_to_python(decision: ActivationDecision) -> PyResult<PyActivationDeci
             fence_token: Vec::new(),
             replay_output: None,
             message: receipt.error_code,
+            request_id: String::new(),
+            policy_result: None,
+            policy_reason: String::new(),
         }),
-        // This SDK doesn't advertise tool_policy_v1, so the runtime doesn't
-        // send the tool policy's decisions; refuse one rather than guess.
-        ActivationDecision::ApprovalRequired { activation_id, .. }
-        | ActivationDecision::Denied { activation_id, .. } => Err(bridge_error(
-            "UNSUPPORTED_DECISION",
-            "this SDK does not handle the tool policy's activation decisions yet",
-            &activation_id,
-            0,
-        )),
+        ActivationDecision::ApprovalRequired {
+            activation_id,
+            request_id,
+        } => Ok(PyActivationDecision {
+            kind: "APPROVAL_REQUIRED".to_string(),
+            activation_id,
+            attempt: 0,
+            accepted_journal_offset: 0,
+            fence_token: Vec::new(),
+            replay_output: None,
+            message: "the call waits for a person's approval".to_string(),
+            request_id,
+            policy_result: None,
+            policy_reason: String::new(),
+        }),
+        ActivationDecision::Denied {
+            activation_id,
+            result,
+            reason,
+        } => Ok(PyActivationDecision {
+            kind: "DENIED".to_string(),
+            activation_id,
+            attempt: 0,
+            accepted_journal_offset: 0,
+            fence_token: Vec::new(),
+            replay_output: None,
+            message: format!("the call was refused: {reason}"),
+            request_id: String::new(),
+            policy_result: Some(result),
+            policy_reason: reason,
+        }),
     }
 }
 
@@ -351,6 +411,7 @@ impl PyActivationClient {
         display_name: String,
         input_data: Vec<u8>,
         display_parent_correlation_id: String,
+        requires_confirmation: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let adapter = self.adapter.clone();
         let endpoint = self.endpoint.clone();
@@ -391,6 +452,7 @@ impl PyActivationClient {
                         display_name,
                         input_data,
                         display_parent_correlation_id,
+                        requires_confirmation,
                         ..Default::default()
                     })
                     .await
@@ -525,10 +587,53 @@ impl PyActivationClient {
             }),
         )
     }
+
+    /// Commit the approval wait for the requests this attempt got. The
+    /// runtime writes the requests and the run's pause, and releases the
+    /// lease; a repeat of the same ids replays the first commit.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_approval_wait<'py>(
+        &self,
+        py: Python<'py>,
+        project_id: String,
+        run_id: String,
+        worker_session_id: String,
+        run_authority: Vec<u8>,
+        lease_authority: Vec<u8>,
+        request_ids: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let adapter = self.adapter.clone();
+        let endpoint = self.endpoint.clone();
+        let worker = self.worker.clone();
+        future_into_py(
+            py,
+            reconnect_after_panic(self.adapter.clone(), async move {
+                Self::flush_worker_events(worker, &run_id).await?;
+                let mut adapter = Self::connected_adapter(adapter, endpoint).await?;
+                let receipt = adapter
+                    .commit_approval_wait(CommitApprovalWaitRequest {
+                        project_id,
+                        run_id,
+                        worker_session_id,
+                        run_authority,
+                        lease_authority,
+                        request_ids,
+                    })
+                    .await
+                    .map_err(activation_error)?;
+                Ok(PyApprovalWaitReceipt {
+                    wait_id: receipt.wait_id,
+                    accepted_journal_offset: receipt.accepted_journal_offset,
+                    replayed: receipt.replayed,
+                })
+            }),
+        )
+    }
 }
 
 pub fn register_activation_client(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyActivationClient>()?;
+    m.add_class::<PyApprovalWaitReceipt>()?;
     m.add_class::<PyActivationDecision>()?;
     m.add_class::<PyActivationCompletionReceipt>()?;
     m.add_class::<PyActivationFailureReceipt>()?;
@@ -580,6 +685,32 @@ mod tests {
             "activation attempt is owned by another worker session"
         );
         assert!(!converted.message.contains(secret_session));
+    }
+
+    #[test]
+    fn the_policys_outcomes_reach_python_with_their_receipts() {
+        let approval = decision_to_python(ActivationDecision::ApprovalRequired {
+            activation_id: "activation-1".to_string(),
+            request_id: "request-1".to_string(),
+        })
+        .expect("APPROVAL_REQUIRED decision");
+        assert_eq!(approval.kind, "APPROVAL_REQUIRED");
+        assert_eq!(approval.request_id, "request-1");
+        assert!(approval.fence_token.is_empty(), "no attempt was started");
+
+        let denied = decision_to_python(ActivationDecision::Denied {
+            activation_id: "activation-2".to_string(),
+            result: br#"{"error":"rejected"}"#.to_vec(),
+            reason: "rejected".to_string(),
+        })
+        .expect("DENIED decision");
+        assert_eq!(denied.kind, "DENIED");
+        assert_eq!(
+            denied.policy_result.as_deref(),
+            Some(br#"{"error":"rejected"}"#.as_slice())
+        );
+        assert_eq!(denied.policy_reason, "rejected");
+        assert!(denied.fence_token.is_empty());
     }
 
     #[test]
