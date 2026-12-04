@@ -14,6 +14,7 @@ from urllib.parse import quote, urljoin
 
 import httpx
 
+from .mappings import AsyncMappings, Mappings
 from .responses import (
     EvalResponse,
     EventsResponse,
@@ -1671,6 +1672,12 @@ class Client:
 
         return CancelBatchResult.from_dict(response.json())
 
+    @property
+    def mappings(self) -> Mappings:
+        """Verified mappings from outside identities, such as GitHub logins,
+        to your user ids, in the client's environment."""
+        return Mappings(self)
+
     def close(self):
         """Close the underlying HTTP client."""
         self._client.close()
@@ -2196,6 +2203,12 @@ class AsyncClient:
         if self._client is None:
             self._client = httpx.AsyncClient(timeout=self.timeout)
         return self._client
+
+    @property
+    def mappings(self) -> AsyncMappings:
+        """Verified mappings from outside identities, such as GitHub logins,
+        to your user ids, in the client's environment."""
+        return AsyncMappings(self)
 
     async def close(self) -> None:
         """Close the underlying async HTTP client."""

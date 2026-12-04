@@ -273,6 +273,21 @@ class DurableSleepSuspension(BaseException):
         self.delay_ms = delay_ms
 
 
+class InvalidMappingError(AgentEventError):
+    """A mapping's provider, outside id or user id was refused.
+
+    Attributes:
+        reason: What was wrong, such as an empty user id.
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(
+            f"Invalid mapping: {reason}. Pass a non-empty provider, outside id and user id.",
+            code="INVALID_MAPPING",
+        )
+        self.reason = reason
+
+
 class NotImplementedError(AGNT5Error):
     """Raised when a feature is not yet implemented."""
 
