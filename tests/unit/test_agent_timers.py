@@ -26,6 +26,8 @@ from agnt5.exceptions import (
     AgentEventError,
     AgentInstancesUnavailableError,
     InvalidTimerError,
+    TimerAlreadyTakenError,
+    TimerNotFoundError,
 )
 
 RUN_ID = "61676e35-0100-8000-8000-000000000001"
@@ -55,6 +57,7 @@ class FakeWorker:
 
     def __init__(self, answer=None):
         self.sets = []
+        self.cancels = []
         self.answer = answer if answer is not None else native_timer()
 
     async def set_instance_timer_async(
@@ -70,6 +73,14 @@ class FakeWorker:
                 "step_key": step_key,
                 "thread_id": thread_id,
             }
+        )
+        if isinstance(self.answer, BaseException):
+            raise self.answer
+        return self.answer
+
+    async def cancel_instance_timer_async(self, run_id, metadata, key, step_key):
+        self.cancels.append(
+            {"run_id": run_id, "metadata": metadata, "key": key, "step_key": step_key}
         )
         if isinstance(self.answer, BaseException):
             raise self.answer
@@ -214,6 +225,45 @@ async def test_each_unkeyed_set_names_its_own_step(instance_turn):
     assert [sent["step_key"] for sent in worker.sets] == ["timer_set:auto:0", "timer_set:auto:1"]
 
 
+async def test_two_tool_calls_in_one_run_name_their_sets_apart(instance_turn):
+    from agnt5.activation import (
+        ActivationDecision,
+        _reset_current_activation,
+        _set_current_activation,
+    )
+
+    worker = FakeWorker()
+    ctx = context(worker)
+
+    # Each tool call is its own activation, and its step ordinals start
+    # again from 0 under it; the runtime still has to see two steps.
+    for parent in ("actv1_tool_a", "actv1_tool_b"):
+        token = _set_current_activation(
+            ActivationDecision(
+                kind=ActivationDecisionKind.EXECUTE,
+                activation_id=parent,
+                attempt=1,
+                accepted_journal_offset=1,
+            )
+        )
+        try:
+            worker.answer = native_timer()
+            await ctx.timers.set(timedelta(minutes=5), "check CI")
+            worker.answer = cancelled("cancelled_pending", state="cancelled")
+            await ctx.timers.cancel("check-ci")
+        finally:
+            _reset_current_activation(token)
+
+    assert [sent["step_key"] for sent in worker.sets] == [
+        "actv1_tool_a/timer_set:auto:0",
+        "actv1_tool_b/timer_set:auto:0",
+    ]
+    assert [sent["step_key"] for sent in worker.cancels] == [
+        "actv1_tool_a/timer_cancel:check-ci:0",
+        "actv1_tool_b/timer_cancel:check-ci:0",
+    ]
+
+
 async def test_a_negative_delay_or_empty_key_is_refused_before_asking(instance_turn):
     worker = FakeWorker()
     ctx = context(worker)
@@ -235,7 +285,7 @@ async def test_a_run_that_isnt_an_instance_run_cannot_set_timers():
         await context(worker).timers.set(timedelta(minutes=1), "x")
 
     assert raised.value.reason == "not_an_instance"
-    assert raised.value.code == "AGENT_INSTANCES_UNAVAILABLE"
+    assert raised.value.code == "NOT_AN_INSTANCE"
     assert raised.value.retryable is False
     assert worker.sets == []
 
@@ -247,18 +297,20 @@ async def test_a_runtime_without_timer_keys_raises_unsupported_runtime(instance_
         await context(worker).timers.set(timedelta(minutes=1), "x")
 
     assert raised.value.reason == "unsupported_runtime"
+    assert raised.value.code == "AGENT_INSTANCES_UNSUPPORTED"
 
 
 @pytest.mark.parametrize(
     ("code", "error_type"),
     [
-        ("INVALID_ARGUMENT", InvalidTimerError),
+        ("INVALID_INPUT", InvalidTimerError),
         ("STALE_AUTHORITY", ActivationError),
-        ("UNAVAILABLE", AgentEventError),
+        ("SERVICE_UNAVAILABLE", AgentEventError),
     ],
 )
 async def test_refusals_raise_typed_errors(instance_turn, code, error_type):
-    worker = FakeWorker(InstanceTimerError(code, "refused"))
+    # The native client passes sdk-core's code and its retry verdict.
+    worker = FakeWorker(InstanceTimerError(code, "refused", code == "SERVICE_UNAVAILABLE"))
 
     with pytest.raises(error_type) as raised:
         await context(worker).timers.set(timedelta(minutes=1), "x", key="k")
@@ -266,7 +318,7 @@ async def test_refusals_raise_typed_errors(instance_turn, code, error_type):
     if error_type is ActivationError:
         assert raised.value.code is ActivationErrorCode.STALE_AUTHORITY
     elif error_type is AgentEventError:
-        assert raised.value.code == "UNAVAILABLE"
+        assert raised.value.code == "SERVICE_UNAVAILABLE"
         assert raised.value.retryable is True
 
 
@@ -392,3 +444,100 @@ async def test_schedule_followup_keeps_its_range_errors(instance_turn):
 
     assert result == {"error": "delay_seconds must be between 0 and 2592000"}
     assert worker.sets == [] and ctx._emitter.events == []
+
+
+def cancelled(outcome: str, **timer):
+    return SimpleNamespace(
+        outcome=outcome,
+        timer=None if outcome == "not_found" else native_timer(**timer),
+    )
+
+
+@pytest.mark.parametrize("outcome", ["cancelled_pending", "cancelled_fired", "already_cancelled"])
+async def test_cancel_returns_the_timer_now_cancelled(instance_turn, outcome):
+    worker = FakeWorker(cancelled(outcome, state="cancelled"))
+
+    timer = await context(worker).timers.cancel("check-ci")
+
+    assert timer.key == "check-ci"
+    assert timer.state == "cancelled"
+    sent = worker.cancels[0]
+    assert sent["run_id"] == RUN_ID
+    assert sent["key"] == "check-ci"
+    assert sent["step_key"] == "timer_cancel:check-ci:0"
+    assert sent["metadata"]["lease_id"] == "lease-7"
+
+
+async def test_cancel_of_an_unknown_key_raises_timer_not_found(instance_turn):
+    worker = FakeWorker(cancelled("not_found"))
+
+    with pytest.raises(TimerNotFoundError) as raised:
+        await context(worker).timers.cancel("nope")
+
+    assert raised.value.key == "nope"
+    assert raised.value.code == "TIMER_NOT_FOUND"
+    assert raised.value.retryable is False
+
+
+async def test_cancel_after_a_run_took_the_event_raises_already_taken(instance_turn):
+    worker = FakeWorker(
+        cancelled("already_taken", state="taken", event_id="evt-1", taken_by_run_id="run-2")
+    )
+
+    with pytest.raises(TimerAlreadyTakenError) as raised:
+        await context(worker).timers.cancel("check-ci")
+
+    assert raised.value.key == "check-ci"
+    assert raised.value.run_id == "run-2"
+    assert raised.value.code == "TIMER_ALREADY_TAKEN"
+
+
+async def test_cancel_outside_an_instance_run_or_with_an_empty_key_is_refused(instance_turn):
+    worker = FakeWorker(cancelled("cancelled_pending", state="cancelled"))
+    with pytest.raises(ValueError):
+        await context(worker).timers.cancel("")
+
+    token = current_instance_turn.set(None)
+    try:
+        with pytest.raises(AgentInstancesUnavailableError) as raised:
+            await context(worker).timers.cancel("check-ci")
+    finally:
+        current_instance_turn.reset(token)
+    assert raised.value.reason == "not_an_instance"
+    assert worker.cancels == []
+
+
+async def test_cancel_on_a_runtime_without_timer_keys_raises_unsupported_runtime(instance_turn):
+    worker = FakeWorker(InstanceTimerError("INSTANCE_TIMERS_NOT_ENABLED", "off"))
+
+    with pytest.raises(AgentInstancesUnavailableError) as raised:
+        await context(worker).timers.cancel("check-ci")
+
+    assert raised.value.reason == "unsupported_runtime"
+
+
+async def test_replayed_cancel_returns_recorded_result(instance_turn):
+    transport = ReplayTransport()
+    first = FakeWorker(cancelled("cancelled_pending", state="cancelled"))
+    timer = await context(first, durable=True, transport=transport).timers.cancel("check-ci")
+
+    # The key was set again since: a replay still returns what the first cancel
+    # found and asks nothing.
+    later = FakeWorker(cancelled("cancelled_pending", timer_id="timer-new", state="cancelled"))
+    replayed = await context(later, durable=True, transport=transport).timers.cancel("check-ci")
+
+    assert replayed == timer
+    assert later.cancels == []
+
+
+async def test_a_replayed_cancel_that_found_nothing_raises_again(instance_turn):
+    transport = ReplayTransport()
+    with pytest.raises(TimerNotFoundError):
+        await context(
+            FakeWorker(cancelled("not_found")), durable=True, transport=transport
+        ).timers.cancel("check-ci")
+
+    later = FakeWorker(cancelled("cancelled_pending", state="cancelled"))
+    with pytest.raises(TimerNotFoundError):
+        await context(later, durable=True, transport=transport).timers.cancel("check-ci")
+    assert later.cancels == []

@@ -4,7 +4,10 @@
   platform schedules a timer on the user's instance and, when it is due,
   delivers the follow-up's note to the instance's inbox, which starts the
   agent's next turn. Deprecated: it sets the timer through
-  ``ctx.timers.set``, which an agent's own tool can call instead.
+  ``ctx.timers.set``, which an agent's own tool can call instead. On a
+  runtime without timers by key it asks on the run's journal as before,
+  after one refused ``ctx.timers.set``, which a durable run records as a
+  step so a replay takes the same path.
 - ``send`` messages the user. The platform delivers it to the app's webhook,
   in the order the agent sent its messages, with an id a retry keeps.
 
@@ -18,11 +21,11 @@ import contextvars
 import hashlib
 import re
 import time
-import warnings
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, Optional
 
+from .._deprecation import warn_deprecated
 from ..events import Event
 from ..tool import Tool
 
@@ -33,8 +36,9 @@ MAX_FOLLOWUP_DELAY_SECONDS = 30 * 24 * 3600
 #: The longest delay ``ctx.timers.set`` takes (400 days).
 _MAX_TIMER_DELAY_SECONDS = 400 * 24 * 3600
 
-_DEPRECATION = (
-    "The built-in schedule_followup tool is deprecated and will be removed. "
+#: The release that removes the built-in ``schedule_followup`` tool.
+_FOLLOWUP_REMOVED_IN = "0.18.0"
+_FOLLOWUP_REPLACEMENT = (
     "Give the model your own tool that calls ctx.timers.set, or use a template that does."
 )
 
@@ -92,12 +96,12 @@ async def _set_timer(
     of range, which the older way refuses with the message it always has.
     """
     from ..exceptions import AgentEventError, AgentInstancesUnavailableError
-    from .timers import RunTimers
+    from .timers import _RunTimers
 
     if not 0 <= delay_seconds <= _MAX_TIMER_DELAY_SECONDS:
         return None
     try:
-        timer = await RunTimers(ctx).set(timedelta(seconds=delay_seconds), message, key=key or None)
+        timer = await _RunTimers(ctx).set(timedelta(seconds=delay_seconds), message, key=key or None)
     except AgentInstancesUnavailableError as error:
         if error.reason == "unsupported_runtime":
             return None
@@ -117,12 +121,16 @@ async def _schedule_followup(
     conversation when it is due.
 
     Args:
-        delay_seconds: How long from now, in seconds (at most 30 days).
+        delay_seconds: How long from now, in seconds. Keep it within 30 days.
         message: The note you'll receive when it is due.
-        key: Optional name for this follow-up; calling again with the same key
-            returns the same follow-up.
+        key: Optional name for this follow-up. Use a new key for each
+            follow-up: reusing a key may replace the earlier one.
     """
-    warnings.warn(_DEPRECATION, DeprecationWarning, stacklevel=2)
+    warn_deprecated(
+        "The built-in schedule_followup tool",
+        replacement=_FOLLOWUP_REPLACEMENT,
+        removed_in=_FOLLOWUP_REMOVED_IN,
+    )
     turn = current_instance_turn.get()
     if turn is None:
         return {"error": "follow-ups are only available to agents declared per='user'"}
@@ -158,7 +166,12 @@ async def _schedule_followup(
 
 
 def schedule_followup_tool() -> Tool:
-    """The built-in ``schedule_followup`` tool every per-user agent gets."""
+    """The built-in ``schedule_followup`` tool every per-user agent gets.
+
+    .. deprecated:: 0.17.0
+        Removed in 0.18.0. Give the model your own tool that calls
+        ``ctx.timers.set``, or use a template that does.
+    """
     return Tool(
         name="schedule_followup",
         description=(

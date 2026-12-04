@@ -155,14 +155,25 @@ class AgentInstancesUnavailableError(AgentInstanceError):
     kind, ``"not_an_instance"`` in a run that isn't an instance's run,
     ``"instances_not_enabled"`` for a project without instances, and
     ``"unsupported_runtime"`` for a runtime that doesn't offer the call.
-    Not retryable.
+    ``code`` is the API's code for the reason. Not retryable.
     """
-
-    code = "AGENT_INSTANCES_UNAVAILABLE"
 
     def __init__(self, reason: str, message: Optional[str] = None) -> None:
         self.reason = reason
-        super().__init__(message or _INSTANCES_UNAVAILABLE_MESSAGES.get(reason, reason))
+        super().__init__(
+            message or _INSTANCES_UNAVAILABLE_MESSAGES.get(reason, reason),
+            code=_INSTANCES_UNAVAILABLE_CODES.get(reason, "AGENT_INSTANCES_UNSUPPORTED"),
+        )
+
+
+# The API's error code for each reason. No API call answers "not_an_instance"
+# (it is decided in the run), so it has a code of its own here.
+_INSTANCES_UNAVAILABLE_CODES = {
+    "instances_not_enabled": "INSTANCES_NOT_ENABLED",
+    "not_keyed": "NOT_A_PER_USER_AGENT",
+    "unsupported_runtime": "AGENT_INSTANCES_UNSUPPORTED",
+    "not_an_instance": "NOT_AN_INSTANCE",
+}
 
 
 _INSTANCES_UNAVAILABLE_MESSAGES = {
@@ -207,6 +218,33 @@ class InvalidTimerError(AgentEventError):
     def __init__(self, reason: str) -> None:
         self.reason = reason
         super().__init__(f"The runtime refused this timer: {reason}")
+
+
+class TimerNotFoundError(AgentEventError):
+    """No timer on the instance has had this key."""
+
+    code = "TIMER_NOT_FOUND"
+
+    def __init__(self, key: str) -> None:
+        self.key = key
+        super().__init__(
+            f"No timer on this instance has the key {key!r}. "
+            "Check the key: it may be mistyped, or the timer was set on another instance."
+        )
+
+
+class TimerAlreadyTakenError(AgentEventError):
+    """The timer fired and a run already took its event, so it can't be cancelled."""
+
+    code = "TIMER_ALREADY_TAKEN"
+
+    def __init__(self, key: str, run_id: str) -> None:
+        self.key = key
+        self.run_id = run_id
+        super().__init__(
+            f"The timer {key!r} already fired and run {run_id} took its event, "
+            "so there is nothing left to cancel."
+        )
 
 
 class DurableSleepSuspension(BaseException):

@@ -1,11 +1,14 @@
-//! Python bridge for timers set by key on an agent instance.
+//! Python bridge for timers set and cancelled by key on an agent instance.
 //!
 //! The Python `ctx.timers` API builds its public `Timer` from these plain
-//! values. A refusal arrives as `InstanceTimerError(code, message)`, where
-//! `code` is a stable string Python branches on.
+//! values. A refusal arrives as `InstanceTimerError(code, message,
+//! retryable)`: `code` is sdk-core's `ErrorCode` in SCREAMING_SNAKE form and
+//! `retryable` is sdk-core's own verdict, so Python keeps no table of either.
 
 use agnt5_sdk_core::error::{ErrorCode, SdkError};
-use agnt5_sdk_core::instance_timers::InstanceTimerInfo;
+use agnt5_sdk_core::instance_timers::{
+    InstanceTimerCancel, InstanceTimerCancelOutcome, InstanceTimerInfo,
+};
 use pyo3::create_exception;
 use pyo3::prelude::*;
 
@@ -60,24 +63,62 @@ impl From<InstanceTimerInfo> for PyInstanceTimer {
     }
 }
 
-/// The stable code Python sees for a refused request.
-fn error_code(code: ErrorCode) -> &'static str {
-    match code {
-        ErrorCode::InstanceTimersNotEnabled => "INSTANCE_TIMERS_NOT_ENABLED",
-        ErrorCode::StaleAuthority => "STALE_AUTHORITY",
-        ErrorCode::InvalidInput | ErrorCode::InvalidMessage | ErrorCode::InvalidState => {
-            "INVALID_ARGUMENT"
+/// What a cancel found, and the timer as it now stands.
+#[pyclass(frozen)]
+#[derive(Clone)]
+pub struct PyInstanceTimerCancel {
+    /// `cancelled_pending`, `cancelled_fired`, `already_taken`,
+    /// `already_cancelled` or `not_found`.
+    #[pyo3(get)]
+    pub outcome: String,
+    #[pyo3(get)]
+    pub timer: Option<PyInstanceTimer>,
+}
+
+impl From<InstanceTimerCancel> for PyInstanceTimerCancel {
+    fn from(cancel: InstanceTimerCancel) -> Self {
+        let outcome = match cancel.outcome {
+            InstanceTimerCancelOutcome::CancelledPending => "cancelled_pending",
+            InstanceTimerCancelOutcome::CancelledFired => "cancelled_fired",
+            InstanceTimerCancelOutcome::AlreadyTaken => "already_taken",
+            InstanceTimerCancelOutcome::AlreadyCancelled => "already_cancelled",
+            InstanceTimerCancelOutcome::NotFound => "not_found",
+            // A newer runtime's outcome this SDK can't name: Python refuses
+            // it rather than guess whether the timer is still live.
+            _ => "unknown",
+        };
+        Self {
+            outcome: outcome.to_string(),
+            timer: cancel.timer.map(PyInstanceTimer::from),
         }
-        ErrorCode::ResourceExhausted | ErrorCode::QuotaExceeded => "RESOURCE_EXHAUSTED",
-        ErrorCode::ServiceUnavailable
-        | ErrorCode::ConnectionFailed
-        | ErrorCode::ConnectionTimeout => "UNAVAILABLE",
-        _ => "INTERNAL",
     }
 }
 
+/// sdk-core's code as the string Python sees, `InstanceTimersNotEnabled`
+/// becoming `INSTANCE_TIMERS_NOT_ENABLED`. Derived from the variant's name,
+/// so the codes stay defined once, in sdk-core.
+fn error_code(code: ErrorCode) -> String {
+    let name = format!("{code:?}");
+    let mut screaming = String::with_capacity(name.len() + 8);
+    for (index, character) in name.chars().enumerate() {
+        if character.is_ascii_uppercase() && index > 0 {
+            screaming.push('_');
+        }
+        screaming.push(character.to_ascii_uppercase());
+    }
+    screaming
+}
+
 pub fn instance_timer_error(error: SdkError) -> PyErr {
-    InstanceTimerError::new_err((error_code(error.code()), error.to_string()))
+    let code = error_code(error.code());
+    let retryable = error.is_retryable();
+    let message = match &error {
+        // The runtime's own words; the variant's prefix adds nothing for a
+        // Python caller.
+        SdkError::InstanceTimer { message, .. } => message.clone(),
+        other => other.to_string(),
+    };
+    InstanceTimerError::new_err((code, message, retryable))
 }
 
 #[cfg(test)]
@@ -85,12 +126,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_runtime_without_timer_keys_has_its_own_code() {
+    fn codes_are_sdk_cores_in_screaming_snake_case() {
         assert_eq!(
             error_code(ErrorCode::InstanceTimersNotEnabled),
             "INSTANCE_TIMERS_NOT_ENABLED"
         );
         assert_eq!(error_code(ErrorCode::StaleAuthority), "STALE_AUTHORITY");
-        assert_eq!(error_code(ErrorCode::InternalError), "INTERNAL");
+        assert_eq!(error_code(ErrorCode::InvalidInput), "INVALID_INPUT");
+        assert_eq!(
+            error_code(ErrorCode::ServiceUnavailable),
+            "SERVICE_UNAVAILABLE"
+        );
+        assert_eq!(error_code(ErrorCode::InternalError), "INTERNAL_ERROR");
     }
 }

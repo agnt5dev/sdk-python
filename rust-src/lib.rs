@@ -908,6 +908,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyWorkerConfig>()?;
     m.add_class::<PyWorker>()?;
     m.add_class::<instance_timers::PyInstanceTimer>()?;
+    m.add_class::<instance_timers::PyInstanceTimerCancel>()?;
     m.add(
         "InstanceTimerError",
         m.py().get_type::<instance_timers::InstanceTimerError>(),

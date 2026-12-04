@@ -123,6 +123,8 @@ from .exceptions import (
     ExecutionError,
     InvalidTimerError,
     RetryError,
+    TimerAlreadyTakenError,
+    TimerNotFoundError,
     ToolCannotPauseError,
     WaitingForUserInputException,
 )
@@ -485,6 +487,8 @@ __all__ = [
     "AgentInstanceError",
     "AgentInstancesUnavailableError",
     "InvalidTimerError",
+    "TimerAlreadyTakenError",
+    "TimerNotFoundError",
     "ActivationEvidence",
     "ActivationExecution",
     "ActivationRecoveryPolicy",

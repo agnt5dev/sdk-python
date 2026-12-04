@@ -1,10 +1,11 @@
-"""Timers on an agent instance, set by key from one of the instance's runs.
+"""Timers on an agent instance, set and cancelled by key from its runs.
 
 ``ctx.timers.set`` asks the runtime for one timer on the run's own instance,
 in the run's own thread. The runtime fixes the due time from its own clock
 and names the timer from the run and the setting step, so a retry of the
-step returns the timer it first set. Each call is also a recorded step: a
-replay returns the recorded timer without asking again.
+step returns the timer it first set. ``ctx.timers.cancel`` cancels one by
+key, whichever run set it. Each call is also a recorded step: a replay
+returns the recorded result without asking again.
 """
 
 from __future__ import annotations
@@ -21,9 +22,11 @@ from ..exceptions import (
     AgentEventError,
     AgentInstancesUnavailableError,
     InvalidTimerError,
+    TimerAlreadyTakenError,
+    TimerNotFoundError,
 )
 
-__all__ = ["RunTimers", "Timer", "TimerState"]
+__all__ = ["Timer", "TimerState"]
 
 TimerState = Literal["pending", "fired", "taken", "cancelled", "replaced"]
 
@@ -72,6 +75,7 @@ class Timer:
 
 
 def _from_ns(ns: int) -> datetime:
+    # datetime holds microseconds, so the runtime's nanoseconds are truncated.
     return _EPOCH + timedelta(microseconds=int(ns) // 1000)
 
 
@@ -123,13 +127,25 @@ def _refusal_code(error: BaseException) -> Optional[str]:
     return str(error.args[0])
 
 
+# sdk-core's codes for a request the runtime refused as malformed.
+_INVALID_CODES = frozenset({"INVALID_INPUT", "INVALID_MESSAGE", "INVALID_STATE"})
+
+#: The outcomes a cancel can answer.
+_CANCEL_OUTCOMES = frozenset(
+    {"cancelled_pending", "cancelled_fired", "already_taken", "already_cancelled", "not_found"}
+)
+
+
 def _raise_refusal(code: str, error: BaseException) -> None:
+    """Raise the typed error for a refusal. ``code`` and whether it can be
+    retried are sdk-core's, as the native client passed them."""
     message = str(error.args[1]) if len(error.args) > 1 else str(error)
+    retryable = bool(error.args[2]) if len(error.args) > 2 else False
     if code == "STALE_AUTHORITY":
         raise ActivationError(ActivationErrorCode.STALE_AUTHORITY, message) from error
-    if code == "INVALID_ARGUMENT":
+    if code in _INVALID_CODES:
         raise InvalidTimerError(message) from error
-    raise AgentEventError(message, code=code, retryable=code == "UNAVAILABLE") from error
+    raise AgentEventError(message, code=code, retryable=retryable) from error
 
 
 def _not_enabled() -> AgentInstancesUnavailableError:
@@ -148,7 +164,7 @@ def _content(content: Union[str, Mapping[str, Any]]) -> Mapping[str, Any]:
     raise TypeError(f"content must be a str or a mapping, not {type(content).__name__}")
 
 
-class RunTimers:
+class _RunTimers:
     """The timers of the run's own agent instance, as ``ctx.timers``."""
 
     def __init__(self, ctx: Any) -> None:
@@ -175,15 +191,24 @@ class RunTimers:
     ) -> dict:
         """Run ``call`` once as a recorded step and return what it recorded.
 
-        ``call`` gets the step's stable key, which the runtime uses to name
-        what it sets, so a retried step lands on the same timer even when
-        the run's steps aren't recorded.
+        ``call`` gets the step's stable key within the run, which the runtime
+        uses to name what it sets, so a retried step lands on the same timer
+        even when the run's steps aren't recorded.
         """
         step_key = self._ctx.allocate_activation_key(kind, name)
         trace = getattr(self._ctx, "_trace_metadata", None) or {}
+        # The step key's ordinal counts within its parent activation only, so
+        # two tool calls in one run can each get "timer_set:auto:0". The
+        # runtime names the timer from the key it is sent, so that key names
+        # the parent too, which is stable across retries and replays.
+        active = getattr(self._ctx, "activation", None)
+        parent_id = (
+            active.activation_id if active is not None else trace.get("parent_activation_id", "")
+        )
+        request_key = f"{parent_id}/{step_key}" if parent_id else step_key
         client = getattr(self._ctx, "_activation_client", None)
         if trace.get("durable_activation_v1") != "true" or client is None:
-            return await call(step_key)
+            return await call(request_key)
 
         from .._serialization import deserialize, serialize
         from ..activation import (
@@ -204,7 +229,7 @@ class RunTimers:
         started = time.monotonic()
         recorded, _receipt = await client.run(
             request,
-            lambda: call(step_key),
+            lambda: call(request_key),
             encode_output=serialize,
             decode_output=deserialize,
             latency_ms=lambda: int((time.monotonic() - started) * 1000),
@@ -236,6 +261,8 @@ class RunTimers:
         Raises:
             ValueError: ``delay`` is negative, or ``key`` is empty.
             InvalidTimerError: the runtime refused the key or thread.
+            AgentEventError: the runtime couldn't take the request now;
+                ``retryable`` says whether the same call can succeed later.
             AgentInstancesUnavailableError: this run isn't an agent instance's
                 run (``reason="not_an_instance"``), or the runtime doesn't
                 offer timers by key (``reason="unsupported_runtime"``).
@@ -281,3 +308,57 @@ class RunTimers:
         if recorded.get("refused") == _NOT_ENABLED:
             raise _not_enabled()
         return _timer(recorded["timer"])
+
+    async def cancel(self, key: str) -> Timer:
+        """Cancel the timer with ``key`` on this run's instance.
+
+        Finds the timer whichever run set it. A timer that has fired but whose
+        event no run has taken yet is cancelled too, and its event withdrawn.
+        Returns the timer, now cancelled; one already cancelled is returned
+        unchanged. A replay of this step returns what the first cancel found.
+
+        Raises:
+            ValueError: ``key`` is empty.
+            TimerNotFoundError: no timer on the instance has had this key.
+            TimerAlreadyTakenError: a run already took the timer's event.
+            AgentInstancesUnavailableError: as for ``set``.
+        """
+        if not isinstance(key, str) or not key:
+            raise ValueError("key must be a non-empty string")
+        turn = self._turn()
+        worker = self._ctx._worker
+
+        async def call(step_key: str) -> dict:
+            try:
+                native = await worker.cancel_instance_timer_async(
+                    turn.run_id, self._metadata(), key, step_key
+                )
+            except Exception as error:
+                code = _refusal_code(error)
+                if code == _NOT_ENABLED:
+                    return {"refused": _NOT_ENABLED}
+                if code is not None:
+                    _raise_refusal(code, error)
+                raise
+            timer = native.timer
+            return {
+                "outcome": native.outcome,
+                "timer": _record_native(timer) if timer is not None else None,
+            }
+
+        recorded = await self._recorded("timer_cancel", key, {"key": key}, call)
+        if recorded.get("refused") == _NOT_ENABLED:
+            raise _not_enabled()
+        outcome = recorded["outcome"]
+        if outcome not in _CANCEL_OUTCOMES:
+            raise AgentEventError(
+                f"The runtime answered the cancel of {key!r} with an outcome this SDK "
+                f"doesn't know ({outcome!r}); upgrade the SDK.",
+                code="INTERNAL_ERROR",
+            )
+        if outcome == "not_found":
+            raise TimerNotFoundError(key)
+        timer = _timer(recorded["timer"])
+        if outcome == "already_taken":
+            raise TimerAlreadyTakenError(key, timer.taken_by_run_id or "")
+        return timer

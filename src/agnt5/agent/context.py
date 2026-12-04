@@ -11,7 +11,7 @@ from ..context import Context
 from ..lm import Message
 
 if TYPE_CHECKING:
-    from .timers import RunTimers
+    from .timers import _RunTimers
 
 logger = logging.getLogger(__name__)
 
@@ -176,18 +176,18 @@ class AgentContext(Context):
             )
 
     @property
-    def timers(self) -> "RunTimers":
+    def timers(self) -> "_RunTimers":
         """Timers on this run's own agent instance (preview).
 
         Available in any run of an agent declared with ``per=...``::
 
             timer = await ctx.timers.set(timedelta(hours=4), "Check the CI run", key="ci")
         """
-        from .timers import RunTimers
+        from .timers import _RunTimers
 
         timers = self.__dict__.get("_timers")
         if timers is None:
-            timers = self.__dict__["_timers"] = RunTimers(self)
+            timers = self.__dict__["_timers"] = _RunTimers(self)
         return timers
 
     @property
