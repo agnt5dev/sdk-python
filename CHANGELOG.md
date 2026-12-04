@@ -7,6 +7,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- `ctx.timers.set(delay, content, key=None)` (preview) sets a timer on the run's own agent instance, in the run's own thread, and returns it as a `Timer` once committed. The runtime fixes the due time from its own clock. A `key` names the timer within the instance; without one, the step that sets it names it, so every call sets its own timer. The call is a recorded step: a replay returns the same timer and sets nothing new. It needs a runtime with timers by key turned on; elsewhere it raises `AgentInstancesUnavailableError` with `reason="unsupported_runtime"`.
+- `ctx.timers.cancel(key)` (preview) cancels a timer on the run's own instance by key, whichever run set it, and returns it, now cancelled. A timer that has fired but whose event no run has taken yet is cancelled too, and its event withdrawn. It raises `TimerNotFoundError` when no timer has had the key and `TimerAlreadyTakenError` when a run already took its event. A replay returns what the first cancel found.
+- `AgentEventError`, the family of timer, cron and event errors, with `InvalidTimerError`, `TimerNotFoundError` and `TimerAlreadyTakenError`; and `AgentInstanceError` with `AgentInstancesUnavailableError`, raised with `reason="not_an_instance"` when `ctx.timers` is used in a run that isn't an agent instance's run. Each has a `code` and `retryable`. `AgentInstancesUnavailableError.code` is the API's code for its reason: `INSTANCES_NOT_ENABLED`, `NOT_A_PER_USER_AGENT`, `AGENT_INSTANCES_UNSUPPORTED` (`unsupported_runtime`) or `NOT_AN_INSTANCE`. A refusal the runtime may lift later raises `AgentEventError` with sdk-core's code (`SERVICE_UNAVAILABLE`) and `retryable=True`.
+
+### Deprecated
+
+- The built-in `schedule_followup` tool, removed in 0.18.0. Give the model your own tool that calls `ctx.timers.set`, or use a template that does. Until it is removed, the tool warns with a `DeprecationWarning` and sets its timer through `ctx.timers.set`, so a missing key comes from the call's step and a delay may be up to 400 days. On a runtime without timers by key it asks the way it always has, after one refused `ctx.timers.set` call; a durable run records that refusal as a step, so a replay takes the same path. If timers by key are turned off while a run is mid-step, a retried call can set a second, per-run follow-up beside the keyed timer its first attempt set.
+
 ## [0.16.4] - 2026-12-01
 
 ### Fixed

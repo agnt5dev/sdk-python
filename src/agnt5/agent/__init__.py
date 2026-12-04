@@ -45,6 +45,7 @@ from .registry import AgentRegistry
 from .result import AgentResult
 from .skill_events import SkillLoaded
 from .skills import Skill, discover_skills, resolve_skills
+from .timers import Timer, TimerState
 
 __all__ = [
     # Core classes
@@ -53,6 +54,8 @@ __all__ = [
     "AgentResult",
     "Skill",
     "SkillLoaded",
+    "Timer",
+    "TimerState",
     # Skill discovery
     "discover_skills",
     "resolve_skills",

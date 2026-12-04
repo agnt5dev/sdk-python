@@ -128,6 +128,125 @@ class ActivationError(AGNT5Error):
         super().__init__(f"durable activation {code.value}{identity}: {message}")
 
 
+class AgentInstanceError(AGNT5Error):
+    """A request about an agent instance that the runtime refused.
+
+    ``code`` is the stable error code to branch on, and ``retryable`` says
+    whether the same request can succeed later as it stands.
+    """
+
+    code: str = "AGENT_INSTANCE_ERROR"
+    retryable: bool = False
+
+    def __init__(
+        self, message: str, *, code: Optional[str] = None, retryable: Optional[bool] = None
+    ) -> None:
+        super().__init__(message)
+        if code is not None:
+            self.code = code
+        if retryable is not None:
+            self.retryable = retryable
+
+
+class AgentInstancesUnavailableError(AgentInstanceError):
+    """Agent instances aren't available where this was called.
+
+    ``reason`` says why: ``"not_keyed"`` for an agent that declares no key
+    kind, ``"not_an_instance"`` in a run that isn't an instance's run,
+    ``"instances_not_enabled"`` for a project without instances, and
+    ``"unsupported_runtime"`` for a runtime that doesn't offer the call.
+    ``code`` is the API's code for the reason. Not retryable.
+    """
+
+    def __init__(self, reason: str, message: Optional[str] = None) -> None:
+        self.reason = reason
+        super().__init__(
+            message or _INSTANCES_UNAVAILABLE_MESSAGES.get(reason, reason),
+            code=_INSTANCES_UNAVAILABLE_CODES.get(reason, "AGENT_INSTANCES_UNSUPPORTED"),
+        )
+
+
+# The API's error code for each reason. No API call answers "not_an_instance"
+# (it is decided in the run), so it has a code of its own here.
+_INSTANCES_UNAVAILABLE_CODES = {
+    "instances_not_enabled": "INSTANCES_NOT_ENABLED",
+    "not_keyed": "NOT_A_PER_USER_AGENT",
+    "unsupported_runtime": "AGENT_INSTANCES_UNSUPPORTED",
+    "not_an_instance": "NOT_AN_INSTANCE",
+}
+
+
+_INSTANCES_UNAVAILABLE_MESSAGES = {
+    "not_keyed": "This agent keeps no instances: declare a key kind with per=... to use them.",
+    "not_an_instance": (
+        "This run isn't an agent instance's run. Call this from a run of an agent "
+        "declared with per=..., started by an event to one of its instances."
+    ),
+    "instances_not_enabled": "Agent instances aren't enabled for this project.",
+    "unsupported_runtime": (
+        "The runtime this worker is connected to doesn't offer this call yet: "
+        "it is turned off there or the runtime is older than this SDK."
+    ),
+}
+
+
+class AgentEventError(AGNT5Error):
+    """A timer, cron or event request the runtime refused.
+
+    ``code`` is the stable error code to branch on, and ``retryable`` says
+    whether the same request can succeed later as it stands.
+    """
+
+    code: str = "AGENT_EVENT_ERROR"
+    retryable: bool = False
+
+    def __init__(
+        self, message: str, *, code: Optional[str] = None, retryable: Optional[bool] = None
+    ) -> None:
+        super().__init__(message)
+        if code is not None:
+            self.code = code
+        if retryable is not None:
+            self.retryable = retryable
+
+
+class InvalidTimerError(AgentEventError):
+    """The runtime refused a timer's key, thread id or time; ``reason`` says which."""
+
+    code = "INVALID_TIMER"
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(f"The runtime refused this timer: {reason}")
+
+
+class TimerNotFoundError(AgentEventError):
+    """No timer on the instance has had this key."""
+
+    code = "TIMER_NOT_FOUND"
+
+    def __init__(self, key: str) -> None:
+        self.key = key
+        super().__init__(
+            f"No timer on this instance has the key {key!r}. "
+            "Check the key: it may be mistyped, or the timer was set on another instance."
+        )
+
+
+class TimerAlreadyTakenError(AgentEventError):
+    """The timer fired and a run already took its event, so it can't be cancelled."""
+
+    code = "TIMER_ALREADY_TAKEN"
+
+    def __init__(self, key: str, run_id: str) -> None:
+        self.key = key
+        self.run_id = run_id
+        super().__init__(
+            f"The timer {key!r} already fired and run {run_id} took its event, "
+            "so there is nothing left to cancel."
+        )
+
+
 class DurableSleepSuspension(BaseException):
     """Internal nonterminal signal converted into a typed worker response."""
 

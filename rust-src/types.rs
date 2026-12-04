@@ -723,6 +723,8 @@ impl From<PyTriggerSpec> for TriggerSpec {
             input_mapping: trigger.input_mapping,
             batch_window_ms: trigger.batch_window_ms,
             delay_expression: trigger.delay_expression,
+            // Agent trigger routing fields stay empty until this SDK declares them.
+            ..Default::default()
         }
     }
 }

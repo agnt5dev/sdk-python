@@ -3,7 +3,11 @@
 - ``schedule_followup`` wakes the agent again for the same user later. The
   platform schedules a timer on the user's instance and, when it is due,
   delivers the follow-up's note to the instance's inbox, which starts the
-  agent's next turn.
+  agent's next turn. Deprecated: it sets the timer through
+  ``ctx.timers.set``, which an agent's own tool can call instead. On a
+  runtime without timers by key it asks on the run's journal as before,
+  after one refused ``ctx.timers.set``, which a durable run records as a
+  step so a replay takes the same path.
 - ``send`` messages the user. The platform delivers it to the app's webhook,
   in the order the agent sent its messages, with an id a retry keeps.
 
@@ -18,13 +22,25 @@ import hashlib
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Any, Optional
 
+from .._deprecation import warn_deprecated
 from ..events import Event
 from ..tool import Tool
 
-#: The longest follow-up, in seconds from now (30 days).
+#: The longest follow-up, in seconds from now (30 days), on a runtime without
+#: timers by key.
 MAX_FOLLOWUP_DELAY_SECONDS = 30 * 24 * 3600
+
+#: The longest delay ``ctx.timers.set`` takes (400 days).
+_MAX_TIMER_DELAY_SECONDS = 400 * 24 * 3600
+
+#: The release that removes the built-in ``schedule_followup`` tool.
+_FOLLOWUP_REMOVED_IN = "0.18.0"
+_FOLLOWUP_REPLACEMENT = (
+    "Give the model your own tool that calls ctx.timers.set, or use a template that does."
+)
 
 _KEY_PATTERN = re.compile(r"^[A-Za-z0-9_.:#-]{1,128}$")
 
@@ -70,6 +86,31 @@ def _default_key(delay_seconds: int, message: str) -> str:
     return f"auto-{digest[:24]}"
 
 
+async def _set_timer(
+    ctx: Any, delay_seconds: int, message: str, key: Optional[str]
+) -> Optional[dict]:
+    """Set the follow-up through ``ctx.timers.set``.
+
+    Returns the tool's answer, or ``None`` when the caller should ask the
+    older way: the runtime doesn't offer timers by key, or the delay is out
+    of range, which the older way refuses with the message it always has.
+    """
+    from ..exceptions import AgentEventError, AgentInstancesUnavailableError
+    from .timers import _RunTimers
+
+    if not 0 <= delay_seconds <= _MAX_TIMER_DELAY_SECONDS:
+        return None
+    try:
+        timer = await _RunTimers(ctx).set(timedelta(seconds=delay_seconds), message, key=key or None)
+    except AgentInstancesUnavailableError as error:
+        if error.reason == "unsupported_runtime":
+            return None
+        return {"error": str(error)}
+    except (ValueError, AgentEventError) as error:
+        return {"error": str(error)}
+    return {"timer_id": timer.timer_id, "due_in_seconds": delay_seconds}
+
+
 async def _schedule_followup(
     ctx: Any, delay_seconds: int, message: str, key: Optional[str] = None
 ) -> dict:
@@ -80,14 +121,25 @@ async def _schedule_followup(
     conversation when it is due.
 
     Args:
-        delay_seconds: How long from now, in seconds (at most 30 days).
+        delay_seconds: How long from now, in seconds. Keep it within 30 days.
         message: The note you'll receive when it is due.
-        key: Optional name for this follow-up; calling again with the same key
-            returns the same follow-up.
+        key: Optional name for this follow-up. Use a new key for each
+            follow-up: reusing a key may replace the earlier one.
     """
+    warn_deprecated(
+        "The built-in schedule_followup tool",
+        replacement=_FOLLOWUP_REPLACEMENT,
+        removed_in=_FOLLOWUP_REMOVED_IN,
+    )
     turn = current_instance_turn.get()
     if turn is None:
         return {"error": "follow-ups are only available to agents declared per='user'"}
+    if getattr(ctx, "_worker", None) is not None:
+        answer = await _set_timer(ctx, int(delay_seconds), message, key)
+        if answer is not None:
+            return answer
+    # The runtime doesn't offer timers by key (it is off there, or older):
+    # ask on the run's journal, as before.
     if not 0 <= int(delay_seconds) <= MAX_FOLLOWUP_DELAY_SECONDS:
         return {"error": f"delay_seconds must be between 0 and {MAX_FOLLOWUP_DELAY_SECONDS}"}
     followup_key = key or _default_key(int(delay_seconds), message)
@@ -114,7 +166,12 @@ async def _schedule_followup(
 
 
 def schedule_followup_tool() -> Tool:
-    """The built-in ``schedule_followup`` tool every per-user agent gets."""
+    """The built-in ``schedule_followup`` tool every per-user agent gets.
+
+    .. deprecated:: 0.17.0
+        Removed in 0.18.0. Give the model your own tool that calls
+        ``ctx.timers.set``, or use a template that does.
+    """
     return Tool(
         name="schedule_followup",
         description=(
