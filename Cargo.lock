@@ -31,15 +31,17 @@ dependencies = [
 [[package]]
 name = "agnt5-eval-scorers"
 version = "0.1.0"
-source = "git+https://github.com/agnt5dev/sdk-core.git?rev=d67a52600ed7f90282454e8b432f3a20a2b985c5#d67a52600ed7f90282454e8b432f3a20a2b985c5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "24e18896c688a2b60762440150bb3aa7066603765a889403650c43d3644ee0ef"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "agnt5-sdk-core"
-version = "0.3.17"
-source = "git+https://github.com/agnt5dev/sdk-core.git?rev=d67a52600ed7f90282454e8b432f3a20a2b985c5#d67a52600ed7f90282454e8b432f3a20a2b985c5"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ba7e5826343ce81c1abe5df59482ea18aeb1a3236af245587922e5dbf28dce4a"
 dependencies = [
  "agnt5-eval-scorers",
  "anyhow",
@@ -5705,7 +5707,3 @@ dependencies = [
  "cc",
  "pkg-config",
 ]
-
-[[patch.unused]]
-name = "agnt5-sdk-core"
-version = "0.3.17"

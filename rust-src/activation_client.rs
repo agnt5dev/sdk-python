@@ -291,6 +291,15 @@ fn decision_to_python(decision: ActivationDecision) -> PyResult<PyActivationDeci
             replay_output: None,
             message: receipt.error_code,
         }),
+        // This SDK doesn't advertise tool_policy_v1, so the runtime doesn't
+        // send the tool policy's decisions; refuse one rather than guess.
+        ActivationDecision::ApprovalRequired { activation_id, .. }
+        | ActivationDecision::Denied { activation_id, .. } => Err(bridge_error(
+            "UNSUPPORTED_DECISION",
+            "this SDK does not handle the tool policy's activation decisions yet",
+            &activation_id,
+            0,
+        )),
     }
 }
 
