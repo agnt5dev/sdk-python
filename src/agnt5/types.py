@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Awaitable, Callable, Dict, List, Optional, TypeVar, Union
 
@@ -61,18 +61,49 @@ class TriggerSpec:
     input_mapping: str = ""
     batch_window_ms: int = 0
     delay_expression: str = ""
+    key_field: str = ""
+    """For an agent declared ``per="user"``: the payload field, as a dotted
+    path, whose value names the user."""
+    mapping_provider: str = ""
+    """The provider whose verified mappings turn ``key_field``'s value into a
+    user id. Empty when the value is the user id itself."""
+    thread_field: str = ""
+    """The payload field whose value groups events into one thread of the
+    agent's instance. Empty: each event starts its own thread."""
+    _from_webhook: bool = field(default=False, repr=False)
+    """Whether ``webhook()`` declared it. A third party's payload can't be
+    trusted to name a user, so an agent checks this at declaration."""
+
+
+def _field(value: Optional[str]) -> str:
+    return (value or "").strip()
 
 
 def event(
     name: str,
     *,
+    key: Optional[str] = None,
+    mapping: Optional[str] = None,
+    thread: Optional[str] = None,
     trigger_id: str = "",
     filter_expression: str = "",
     input_mapping: str = "",
     batch_window_ms: int = 0,
     delay_expression: str = "",
 ) -> TriggerSpec:
-    """Declare an event trigger for a workflow."""
+    """Declare a trigger on events your backend posts to ``POST /v1/events``.
+
+    Args:
+        name: The event name to match.
+        key: For an agent declared ``per="user"``: the payload field, as a
+            dotted path, that names the user. Your backend is trusted to name
+            users, so the value is the user id unless ``mapping`` is set.
+        mapping: The provider whose verified mappings resolve ``key``'s value.
+        thread: The payload field whose value names the event's thread on the
+            agent's instance. Omitted, each event starts a thread.
+
+    Workflows ignore ``key``, ``mapping`` and ``thread``.
+    """
 
     event_name = name.strip()
     if not event_name:
@@ -85,6 +116,9 @@ def event(
         input_mapping=input_mapping,
         batch_window_ms=batch_window_ms,
         delay_expression=delay_expression,
+        key_field=_field(key),
+        mapping_provider=_field(mapping).lower(),
+        thread_field=_field(thread),
     )
 
 
@@ -92,6 +126,9 @@ def webhook(
     source: str,
     *,
     event: str,
+    key: Optional[str] = None,
+    mapping: Optional[str] = None,
+    thread: Optional[str] = None,
     trigger_id: str = "",
     filter_expression: str = "",
     input_mapping: str = "",
@@ -118,6 +155,17 @@ def webhook(
             event-callback type (e.g. ``"app_mention"``); for Standard
             Webhooks publishers, use the ``webhook-event`` header
             value.
+        key: For an agent declared ``per="user"``: the payload field, as a
+            dotted path, whose value identifies the person, such as
+            ``"sender.login"``. It must come with ``mapping``.
+        mapping: The provider whose verified mappings turn ``key``'s value
+            into a user id, such as ``"github"``. It must be ``source``
+            itself. Set them with ``client.mappings``.
+        thread: The payload field whose value names the event's thread on the
+            agent's instance, such as ``"pull_request.id"``. Omitted, each
+            event starts a thread.
+
+    Workflows ignore ``key``, ``mapping`` and ``thread``.
     """
 
     src = source.strip().lower()
@@ -126,6 +174,14 @@ def webhook(
         raise ValueError("webhook source is required")
     if not evt:
         raise ValueError("webhook event is required")
+    mapping_provider = _field(mapping).lower()
+    # The runtime resolves a webhook's key only through the mappings of the
+    # provider that delivered it, so another provider's mapping never matches.
+    if mapping_provider and mapping_provider != src:
+        raise ValueError(
+            f"webhook({src!r}) can't use mapping {mapping_provider!r}: a webhook's key "
+            f"is resolved through its own provider's mappings; pass mapping={src!r}"
+        )
     return TriggerSpec(
         trigger_id=trigger_id,
         trigger_type="event",
@@ -134,6 +190,10 @@ def webhook(
         input_mapping=input_mapping,
         batch_window_ms=batch_window_ms,
         delay_expression=delay_expression,
+        key_field=_field(key),
+        mapping_provider=mapping_provider,
+        thread_field=_field(thread),
+        _from_webhook=True,
     )
 
 

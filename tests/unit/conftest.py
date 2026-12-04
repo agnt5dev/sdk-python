@@ -48,7 +48,8 @@ class FakeComponentInfo:
 
 
 class FakeTriggerSpec:
-    pass
+    def __init__(self, **kwargs) -> None:
+        self.__dict__.update(kwargs)
 
 
 class FakeExecuteComponentResponse:

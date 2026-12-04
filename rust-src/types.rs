@@ -678,6 +678,12 @@ pub struct PyTriggerSpec {
     pub batch_window_ms: i64,
     #[pyo3(get, set)]
     pub delay_expression: String,
+    #[pyo3(get, set)]
+    pub key_field: String,
+    #[pyo3(get, set)]
+    pub mapping_provider: String,
+    #[pyo3(get, set)]
+    pub thread_field: String,
 }
 
 #[pymethods]
@@ -690,8 +696,12 @@ impl PyTriggerSpec {
         filter_expression = String::new(),
         input_mapping = String::new(),
         batch_window_ms = 0,
-        delay_expression = String::new()
+        delay_expression = String::new(),
+        key_field = String::new(),
+        mapping_provider = String::new(),
+        thread_field = String::new()
     ))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         trigger_id: String,
         trigger_type: String,
@@ -700,6 +710,9 @@ impl PyTriggerSpec {
         input_mapping: String,
         batch_window_ms: i64,
         delay_expression: String,
+        key_field: String,
+        mapping_provider: String,
+        thread_field: String,
     ) -> Self {
         Self {
             trigger_id,
@@ -709,6 +722,9 @@ impl PyTriggerSpec {
             input_mapping,
             batch_window_ms,
             delay_expression,
+            key_field,
+            mapping_provider,
+            thread_field,
         }
     }
 }
@@ -723,8 +739,9 @@ impl From<PyTriggerSpec> for TriggerSpec {
             input_mapping: trigger.input_mapping,
             batch_window_ms: trigger.batch_window_ms,
             delay_expression: trigger.delay_expression,
-            // Agent trigger routing fields stay empty until this SDK declares them.
-            ..Default::default()
+            key_field: trigger.key_field,
+            mapping_provider: trigger.mapping_provider,
+            thread_field: trigger.thread_field,
         }
     }
 }
