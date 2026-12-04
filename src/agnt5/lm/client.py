@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
@@ -40,9 +41,11 @@ from .events import (
 )
 from .types import (
     Citation,
+    FilePart,
     GenerateRequest,
     GenerateResponse,
     Message,
+    TextPart,
     TokenUsage,
     citations_from_dicts,
 )
@@ -98,6 +101,75 @@ def _model_recovery_policy(value: str | None) -> ActivationRecoveryPolicy:
         ) from error
 
 
+def _part_to_wire(part: Any) -> Any:
+    """One content part as the dict the native layer reads.
+
+    Bytes stay bytes, so a file reaches the core without a base64 round trip.
+    Anything that isn't a part is passed on unchanged for the native layer to
+    refuse with ``InvalidDataContentError``, so the rule lives in one place.
+    """
+    if isinstance(part, TextPart):
+        return {"type": "text", "text": part.text}
+    if isinstance(part, FilePart):
+        data = part.data
+        if isinstance(data, (bytearray, memoryview)):
+            data = bytes(data)
+        wire: Dict[str, Any] = {"type": "file", "data": data, "mediaType": part.media_type}
+        if part.filename is not None:
+            wire["filename"] = part.filename
+        return wire
+    return part
+
+
+def _content_to_wire(content: Any) -> Any:
+    if isinstance(content, (list, tuple)):
+        return [_part_to_wire(part) for part in content]
+    return content
+
+
+def _content_for_record(content: Any) -> Any:
+    """Content in the durable activation's input, where it is hashed.
+
+    A string is unchanged, so text-only calls keep their digests. A file's
+    bytes are written as base64 rather than through the JSON serializer,
+    which would decode them as UTF-8 and could make two different files look
+    the same.
+    """
+    wire = _content_to_wire(content)
+    if not isinstance(wire, list):
+        return wire
+    out = []
+    for part in wire:
+        if isinstance(part, dict) and isinstance(part.get("data"), bytes):
+            part = {**part, "data": base64.b64encode(part["data"]).decode("ascii")}
+        out.append(part)
+    return out
+
+
+def _content_for_display(content: Any) -> Any:
+    """Content as traces and lm.started show it: text as text, and a file as
+    its media type, size and filename, never its bytes, as the core's traces
+    do."""
+    wire = _content_to_wire(content)
+    if not isinstance(wire, list):
+        return wire
+    out: List[Any] = []
+    for part in wire:
+        if isinstance(part, dict) and part.get("type") == "file":
+            data = part.get("data")
+            shown: Dict[str, Any] = {"type": "file", "mediaType": part.get("mediaType")}
+            if isinstance(data, bytes):
+                shown["size"] = len(data)
+            if part.get("filename") is not None:
+                shown["filename"] = part["filename"]
+            out.append(shown)
+        elif isinstance(part, dict):
+            out.append(part)
+        else:
+            out.append(repr(part))
+    return out
+
+
 def _model_activation_input(request: GenerateRequest) -> Dict[str, Any]:
     cache = request.config.cache
     return {
@@ -106,7 +178,7 @@ def _model_activation_input(request: GenerateRequest) -> Dict[str, Any]:
         "messages": [
             {
                 "role": message.role.value,
-                "content": message.content,
+                "content": _content_for_record(message.content),
                 "tool_calls": message.tool_calls,
                 "tool_call_id": message.tool_call_id,
             }
@@ -158,7 +230,7 @@ def _serialize_request_message(message: Message) -> Dict[str, Any]:
     # ApiMessage builder in sdk-core/src/lm/openai_common.rs:179 routes by
     # presence of tool_call_id; mirror that here for display fidelity.
     role = "tool" if message.tool_call_id else message.role.value
-    out: Dict[str, Any] = {"role": role, "content": message.content}
+    out: Dict[str, Any] = {"role": role, "content": _content_for_display(message.content)}
     if message.tool_call_id:
         out["tool_call_id"] = message.tool_call_id
     if message.tool_calls:
@@ -913,7 +985,10 @@ class LMClient(LanguageModel):
         """Build message list for Rust."""
         messages = []
         for msg in request.messages:
-            msg_dict: Dict[str, Any] = {"role": msg.role.value, "content": msg.content}
+            msg_dict: Dict[str, Any] = {
+                "role": msg.role.value,
+                "content": _content_to_wire(msg.content),
+            }
             if msg.tool_calls:
                 msg_dict["tool_calls"] = msg.tool_calls
             if msg.tool_call_id:

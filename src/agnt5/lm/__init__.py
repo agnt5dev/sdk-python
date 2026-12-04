@@ -32,6 +32,8 @@ from .types import (
     BUILT_IN_TOOL_PROVIDER_NAMES,
     BuiltInTool,
     Citation,
+    Content,
+    FilePart,
     GenerateRequest,
     GenerateResponse,
     GenerationConfig,
@@ -43,6 +45,7 @@ from .types import (
     PromptCache,
     PromptRef,
     ReasoningEffort,
+    TextPart,
     TokenUsage,
     ToolChoice,
     ToolDefinition,
@@ -96,6 +99,8 @@ __all__ = [
     "BuiltInTool",
     "built_in_tool_names",
     "Citation",
+    "Content",
+    "FilePart",
     "GenerateRequest",
     "GenerateResponse",
     "GenerationConfig",
@@ -107,6 +112,7 @@ __all__ = [
     "PromptCache",
     "ReasoningEffort",
     "PromptRef",
+    "TextPart",
     "TokenUsage",
     "ToolChoice",
     "ToolDefinition",
@@ -144,8 +150,8 @@ def _parse_model(model: str) -> tuple[str, str]:
 
 
 def _build_messages(
-    prompt: Optional[str],
-    messages: Optional[List[Dict[str, str]]],
+    prompt: Optional[Content],
+    messages: Optional[List[Dict[str, Any]]],
 ) -> List[Message]:
     """Convert prompt or messages dict to Message objects."""
     if not prompt and not messages:
@@ -324,7 +330,7 @@ async def delete_cache(
 
 async def generate(
     model: str,
-    prompt: Optional[Union[str, Prompt, Dict[str, Any]]] = None,
+    prompt: Optional[Union[Content, Prompt, Dict[str, Any]]] = None,
     prompt_ref: Optional[Union[Prompt, Dict[str, Any], str]] = None,
     variables: Optional[Dict[str, Any]] = None,
     project_id: Optional[str] = None,
@@ -333,7 +339,7 @@ async def generate(
     prompt_version: Optional[str] = None,
     platform_url: Optional[str] = None,
     api_key: Optional[str] = None,
-    messages: Optional[List[Dict[str, str]]] = None,
+    messages: Optional[List[Dict[str, Any]]] = None,
     system_prompt: Optional[str] = None,
     temperature: Optional[float] = None,
     max_tokens: Optional[int] = None,
@@ -351,8 +357,10 @@ async def generate(
 
     Args:
         model: Model with provider prefix (e.g., 'openai/gpt-4o-mini')
-        prompt: Simple text prompt (single-turn)
-        messages: List of message dicts with 'role' and 'content' (multi-turn)
+        prompt: The user message (single-turn): a string, or a list of
+            ``TextPart`` and ``FilePart`` for images, PDFs and audio
+        messages: List of message dicts with 'role' and 'content' (multi-turn);
+            a user message's 'content' may be a list of parts too
         system_prompt: Optional system prompt
         temperature: Sampling temperature (0.0-2.0)
         max_tokens: Maximum tokens to generate
@@ -369,6 +377,13 @@ async def generate(
 
     Returns:
         GenerateResponse with text, usage, and optional structured output
+
+    Raises:
+        InvalidDataContentError: A file part's media type or data can't be
+            read, or a content list holds something other than parts.
+        UnsupportedFunctionalityError: The model, provider or message role
+            can't take a file part.
+        FileTooLargeError: A file, or a call's files, over the size limits.
     """
     prompt_input = prompt
     if isinstance(prompt_input, (Prompt, dict)):
@@ -462,8 +477,8 @@ async def generate(
 
 async def stream(
     model: str,
-    prompt: Optional[str] = None,
-    messages: Optional[List[Dict[str, str]]] = None,
+    prompt: Optional[Content] = None,
+    messages: Optional[List[Dict[str, Any]]] = None,
     system_prompt: Optional[str] = None,
     temperature: Optional[float] = None,
     max_tokens: Optional[int] = None,
@@ -480,8 +495,10 @@ async def stream(
 
     Args:
         model: Model with provider prefix (e.g., 'openai/gpt-4o-mini')
-        prompt: Simple text prompt (single-turn)
-        messages: List of message dicts with 'role' and 'content' (multi-turn)
+        prompt: The user message (single-turn): a string, or a list of
+            ``TextPart`` and ``FilePart`` for images, PDFs and audio
+        messages: List of message dicts with 'role' and 'content' (multi-turn);
+            a user message's 'content' may be a list of parts too
         system_prompt: Optional system prompt
         temperature: Sampling temperature (0.0-2.0)
         max_tokens: Maximum tokens to generate
@@ -497,6 +514,13 @@ async def stream(
 
     Yields:
         Event objects (lm.message.start, lm.message.delta, lm.message.stop)
+
+    Raises:
+        InvalidDataContentError: A file part's media type or data can't be
+            read, or a content list holds something other than parts.
+        UnsupportedFunctionalityError: The model, provider or message role
+            can't take a file part.
+        FileTooLargeError: A file, or a call's files, over the size limits.
     """
     provider, model_name = _parse_model(model)
     model = f"{provider}/{model_name}"

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional, Sequence, Union
 
 from .._schema_utils import coerce_structured_output, parse_structured_text
 
@@ -19,12 +19,69 @@ class MessageRole(str, Enum):
     ASSISTANT = "assistant"
 
 
+@dataclass(frozen=True)
+class TextPart:
+    """Text in a message's content, beside file parts.
+
+    Attributes:
+        text: The text.
+    """
+
+    text: str
+    type: Literal["text"] = "text"
+
+
+@dataclass(frozen=True)
+class FilePart:
+    """A file in a message's content: an image, a PDF or audio.
+
+    The model call checks the part before any provider request and raises
+    ``InvalidDataContentError`` for an empty or malformed ``media_type`` or
+    ``data`` that isn't valid base64, ``UnsupportedFunctionalityError`` when
+    the model, provider or message role can't take the file, and
+    ``FileTooLargeError`` over 20 MiB per file or 50 MiB per call. URL data
+    is not supported yet and raises ``UnsupportedFunctionalityError``.
+
+    Attributes:
+        data: The file's bytes, a base64 string, or a base64 ``data:`` URL.
+        media_type: An IANA media type such as ``"image/png"``.
+        filename: Sent to providers that take one, such as for PDFs on
+            Anthropic and OpenAI.
+    """
+
+    data: Union[bytes, str]
+    media_type: str
+    filename: Optional[str] = None
+    type: Literal["file"] = "file"
+
+
+Content = Union[str, Sequence[Union[TextPart, FilePart]]]
+"""A message's content: a string, or a list of ``TextPart`` and ``FilePart``.
+
+A list holds part objects only; a bare string in one raises
+``InvalidDataContentError`` at the model call. Dicts in the AI SDK's
+serialized form (``{"type": "file", "data": ..., "mediaType": ...}``) are
+accepted too.
+"""
+
+
+def _content_value(content: Content) -> Union[str, List[Any]]:
+    # A string stays a string, so text-only messages are exactly what they
+    # were; any other sequence becomes a list the message owns.
+    if isinstance(content, str):
+        return content
+    return list(content)
+
+
 @dataclass
 class Message:
-    """Conversation message."""
+    """Conversation message.
+
+    ``content`` is a string, or a list of ``TextPart`` and ``FilePart``.
+    """
 
     role: MessageRole
-    content: str
+    content: Union[str, List[Union[TextPart, FilePart]]]
     tool_calls: Optional[List[Dict[str, Any]]] = None
     tool_call_id: Optional[str] = None
 
@@ -33,15 +90,17 @@ class Message:
         return Message(role=MessageRole.SYSTEM, content=content)
 
     @staticmethod
-    def user(content: str) -> Message:
-        return Message(role=MessageRole.USER, content=content)
+    def user(content: Content) -> Message:
+        return Message(role=MessageRole.USER, content=_content_value(content))
 
     @staticmethod
     def assistant(
-        content: str = "",
+        content: Content = "",
         tool_calls: Optional[List[Dict[str, Any]]] = None,
     ) -> Message:
-        return Message(role=MessageRole.ASSISTANT, content=content, tool_calls=tool_calls)
+        return Message(
+            role=MessageRole.ASSISTANT, content=_content_value(content), tool_calls=tool_calls
+        )
 
     @staticmethod
     def tool_result(tool_call_id: str, content: str) -> Message:

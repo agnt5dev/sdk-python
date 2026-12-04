@@ -5,18 +5,19 @@ use std::sync::{Arc, Mutex};
 use agnt5_sdk_core::error::{Result as SdkResult, SdkError};
 use agnt5_sdk_core::lm::{
     AnthropicProvider, AzureOpenAiProvider, BasetenProvider, BedrockProvider, BuiltInTool,
-    Citation, ContentBlockType, DeepSeekProvider, FireworksProvider, GenerateRequest,
-    GenerateResponse, GenerationConfig, GoogleProvider, GroqProvider, HuggingFaceProvider,
-    JsonSchemaFormat, LanguageModel, LeptonProvider, Message, MessageRole, MistralProvider,
-    Modality, MoonshotProvider, OllamaProvider, OpenAiProvider, OpenRouterProvider,
-    PromptCacheConfig, ReasoningEffort, ResponseFormat, StreamChunk, StreamHandle, StreamRequest,
-    TogetherProvider, TokenUsage, ToolCall, ToolChoice, ToolDefinition, XaiProvider,
+    Citation, ContentBlockType, ContentPart, DeepSeekProvider, FileData, FilePart,
+    FireworksProvider, GenerateRequest, GenerateResponse, GenerationConfig, GoogleProvider,
+    GroqProvider, HuggingFaceProvider, JsonSchemaFormat, LanguageModel, LeptonProvider, Message,
+    MessageRole, MistralProvider, Modality, MoonshotProvider, OllamaProvider, OpenAiProvider,
+    OpenRouterProvider, PromptCacheConfig, ReasoningEffort, ResponseFormat, StreamChunk,
+    StreamHandle, StreamRequest, TogetherProvider, TokenUsage, ToolCall, ToolChoice,
+    ToolDefinition, XaiProvider,
 };
 use futures::StreamExt;
 use opentelemetry::Context as OtelContext;
 use pyo3::exceptions::{PyStopAsyncIteration, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods, PyList};
+use pyo3::types::{PyAnyMethods, PyBytes, PyDict, PyDictMethods, PyList, PyTuple};
 use pyo3_async_runtimes::TaskLocals;
 use serde::Deserialize;
 use serde_json::{self, Value};
@@ -605,7 +606,7 @@ impl PyLanguageModel {
         };
 
         // Create channel for streaming chunks
-        let (tx, rx) = mpsc::channel::<Result<PyStreamChunk, String>>(32);
+        let (tx, rx) = mpsc::channel::<Result<PyStreamChunk, SdkError>>(32);
         let receiver = Arc::new(tokio::sync::Mutex::new(rx));
         let exhausted = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
@@ -655,7 +656,7 @@ impl PyLanguageModel {
                                 };
                                 Ok(py_chunk)
                             }
-                            Err(err) => Err(err.to_string()),
+                            Err(err) => Err(err),
                         };
 
                         // If send fails, receiver was dropped - stop streaming
@@ -666,7 +667,7 @@ impl PyLanguageModel {
                 }
                 Err(err) => {
                     // Send error to channel
-                    let _ = tx.send(Err(err.to_string())).await;
+                    let _ = tx.send(Err(err)).await;
                 }
             }
             // Channel will be closed when tx is dropped
@@ -853,31 +854,41 @@ fn build_request(
     let mut messages = Vec::new();
 
     for parsed in parsed_messages {
+        // A message given as parts goes to the core as parts, whatever its
+        // role, so the core's checks see it: a file in a system message is
+        // refused there rather than flattened into the system prompt here.
+        let content = match parsed.content {
+            ParsedContent::Text(text) => text,
+            ParsedContent::Parts(parts) => {
+                let mut message = Message::from_parts(parsed.role, parts);
+                message.tool_calls = parsed.tool_calls;
+                message.tool_call_id = parsed.tool_call_id;
+                messages.push(message);
+                continue;
+            }
+        };
         match parsed.role {
             MessageRole::System => {
                 if system_prompt.is_none() {
-                    system_prompt = Some(parsed.content);
+                    system_prompt = Some(content);
                 } else {
-                    messages.push(Message::system(parsed.content));
+                    messages.push(Message::system(content));
                 }
             }
             MessageRole::User => {
                 // Check if this is a tool result message
                 if let Some(tool_call_id) = parsed.tool_call_id {
-                    messages.push(Message::tool_result(tool_call_id, parsed.content));
+                    messages.push(Message::tool_result(tool_call_id, content));
                 } else {
-                    messages.push(Message::user(parsed.content));
+                    messages.push(Message::user(content));
                 }
             }
             MessageRole::Assistant => {
                 // Check if this is an assistant message with tool calls
                 if let Some(tool_calls) = parsed.tool_calls {
-                    messages.push(Message::assistant_with_tool_calls(
-                        parsed.content,
-                        tool_calls,
-                    ));
+                    messages.push(Message::assistant_with_tool_calls(content, tool_calls));
                 } else {
-                    messages.push(Message::assistant(parsed.content));
+                    messages.push(Message::assistant(content));
                 }
             }
         }
@@ -916,10 +927,16 @@ fn build_request(
     Ok(request)
 }
 
+/// A message's content as Python gave it: a string, or a list of parts.
+enum ParsedContent {
+    Text(String),
+    Parts(Vec<ContentPart>),
+}
+
 /// Parsed message from Python including all fields for agentic workflows
 struct ParsedMessage {
     role: MessageRole,
-    content: String,
+    content: ParsedContent,
     tool_calls: Option<Vec<ToolCall>>,
     tool_call_id: Option<String>,
 }
@@ -928,7 +945,7 @@ fn parse_prompt(py: Python<'_>, prompt: &Py<PyAny>) -> PyResult<Vec<ParsedMessag
     if let Ok(text) = prompt.extract::<String>(py) {
         return Ok(vec![ParsedMessage {
             role: MessageRole::User,
-            content: text,
+            content: ParsedContent::Text(text),
             tool_calls: None,
             tool_call_id: None,
         }]);
@@ -944,11 +961,10 @@ fn parse_prompt(py: Python<'_>, prompt: &Py<PyAny>) -> PyResult<Vec<ParsedMessag
                 let role: String = role_value.extract()?;
 
                 // Content can be optional for assistant messages with only tool_calls
-                let content: String = dict
-                    .get_item("content")?
-                    .map(|v| v.extract::<String>())
-                    .transpose()?
-                    .unwrap_or_default();
+                let content = match dict.get_item("content")? {
+                    Some(value) => parse_content(&value)?,
+                    None => ParsedContent::Text(String::new()),
+                };
 
                 let role = match role.to_lowercase().as_str() {
                     "system" => MessageRole::System,
@@ -1058,7 +1074,7 @@ fn parse_prompt(py: Python<'_>, prompt: &Py<PyAny>) -> PyResult<Vec<ParsedMessag
             } else if let Ok(text) = item.extract::<String>() {
                 messages.push(ParsedMessage {
                     role: MessageRole::User,
-                    content: text,
+                    content: ParsedContent::Text(text),
                     tool_calls: None,
                     tool_call_id: None,
                 });
@@ -1075,6 +1091,105 @@ fn parse_prompt(py: Python<'_>, prompt: &Py<PyAny>) -> PyResult<Vec<ParsedMessag
     Err(PyValueError::new_err(
         "Prompt must be a string or a list of message dictionaries",
     ))
+}
+
+/// Reads a message's content: a string as before, or a list (or tuple) of
+/// part dicts in the AI SDK's form. A list holds part objects only, as in
+/// the AI SDK, so a bare string in one is refused rather than guessed at.
+fn parse_content(value: &Bound<'_, PyAny>) -> PyResult<ParsedContent> {
+    let items: Vec<Bound<'_, PyAny>> = if let Ok(list) = value.cast::<PyList>() {
+        list.iter().collect()
+    } else if let Ok(tuple) = value.cast::<PyTuple>() {
+        tuple.iter().collect()
+    } else {
+        // Anything else is read as a string, with the same error as before
+        // parts existed, so text-only callers see no change.
+        return Ok(ParsedContent::Text(value.extract()?));
+    };
+    let mut parts = Vec::with_capacity(items.len());
+    for item in &items {
+        parts.push(parse_part(item)?);
+    }
+    Ok(ParsedContent::Parts(parts))
+}
+
+/// Reads one part dict: `{"type": "text", "text": ...}` or
+/// `{"type": "file", "data": ..., "mediaType": ..., "filename": ...}`.
+/// Bytes are taken as they are, with no base64 round trip; string data goes
+/// through the core's reader, which tells base64, data URLs and URLs apart.
+fn parse_part(item: &Bound<'_, PyAny>) -> PyResult<ContentPart> {
+    let py = item.py();
+    let Ok(dict) = item.cast::<PyDict>() else {
+        return Err(invalid_data_content(
+            py,
+            "a content list holds part objects only, such as TextPart and FilePart; \
+             wrap a string in TextPart",
+            Some(item),
+        ));
+    };
+    let part_type: Option<String> = dict
+        .get_item("type")?
+        .filter(|value| !value.is_none())
+        .and_then(|value| value.extract().ok());
+    match part_type.as_deref() {
+        Some("text") => {
+            let text = dict
+                .get_item("text")?
+                .filter(|value| !value.is_none())
+                .and_then(|value| value.extract::<String>().ok())
+                .ok_or_else(|| {
+                    invalid_data_content(py, "a text part needs a string `text`", Some(item))
+                })?;
+            Ok(ContentPart::text(text))
+        }
+        Some("file") => {
+            let media_type: String = match dict.get_item("mediaType")? {
+                Some(value) if !value.is_none() => value.extract().map_err(|_| {
+                    invalid_data_content(
+                        py,
+                        "a file part's `mediaType` must be a string",
+                        Some(item),
+                    )
+                })?,
+                // An empty media type is refused by the core with the same
+                // error as a malformed one, unless a data URL supplies it.
+                _ => String::new(),
+            };
+            let data = dict
+                .get_item("data")?
+                .filter(|value| !value.is_none())
+                .ok_or_else(|| invalid_data_content(py, "a file part needs `data`", Some(item)))?;
+            let mut file = if let Ok(bytes) = data.cast::<PyBytes>() {
+                FilePart::new(FileData::Bytes(bytes.as_bytes().to_vec()), media_type)
+            } else if let Ok(text) = data.extract::<String>() {
+                FilePart::from_string(&text, &media_type).map_err(sdk_error_to_py)?
+            } else {
+                return Err(invalid_data_content(
+                    py,
+                    "a file part's `data` must be bytes or a string",
+                    Some(item),
+                ));
+            };
+            if let Some(value) = dict.get_item("filename")? {
+                if !value.is_none() {
+                    let filename: String = value.extract().map_err(|_| {
+                        invalid_data_content(
+                            py,
+                            "a file part's `filename` must be a string",
+                            Some(item),
+                        )
+                    })?;
+                    file = file.with_filename(filename);
+                }
+            }
+            Ok(ContentPart::file(file))
+        }
+        _ => Err(invalid_data_content(
+            py,
+            "a part's `type` must be \"text\" or \"file\"",
+            Some(item),
+        )),
+    }
 }
 
 fn get_optional_string(kwargs: Option<&Bound<'_, PyDict>>, key: &str) -> PyResult<Option<String>> {
@@ -1423,8 +1538,73 @@ fn parse_tool_choice_json(json: Option<&str>) -> PyResult<Option<ToolChoice>> {
     }
 }
 
+/// Raises the media errors as the Python classes in `agnt5.exceptions`,
+/// carrying the core's fields, so callers branch on type and fields rather
+/// than on the message. Every other error keeps today's `ValueError`.
 fn sdk_error_to_py(err: SdkError) -> PyErr {
-    PyValueError::new_err(err.to_string())
+    let message = err.to_string();
+    let typed = Python::attach(|py| -> PyResult<Option<PyErr>> {
+        let kwargs = PyDict::new(py);
+        let class_name = match &err {
+            SdkError::InvalidDataContent { .. } => "InvalidDataContentError",
+            SdkError::UnsupportedFunctionality {
+                functionality,
+                provider,
+                model,
+                tool_name,
+            } => {
+                kwargs.set_item("functionality", functionality)?;
+                kwargs.set_item("provider", provider)?;
+                kwargs.set_item("model", model)?;
+                kwargs.set_item("tool_name", tool_name)?;
+                "UnsupportedFunctionalityError"
+            }
+            SdkError::FileTooLarge {
+                limit,
+                limit_bytes,
+                size_bytes,
+            } => {
+                kwargs.set_item("limit", limit.to_string())?;
+                kwargs.set_item("limit_bytes", limit_bytes)?;
+                kwargs.set_item("size_bytes", size_bytes)?;
+                "FileTooLargeError"
+            }
+            _ => return Ok(None),
+        };
+        python_error(py, class_name, &message, &kwargs).map(Some)
+    });
+    match typed {
+        Ok(Some(error)) => error,
+        Ok(None) => PyValueError::new_err(message),
+        Err(error) => error,
+    }
+}
+
+/// An `InvalidDataContentError` for content the binding can't read, with
+/// the value that failed as its `content`.
+fn invalid_data_content(py: Python<'_>, reason: &str, content: Option<&Bound<'_, PyAny>>) -> PyErr {
+    let build = || -> PyResult<PyErr> {
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("content", content)?;
+        python_error(
+            py,
+            "InvalidDataContentError",
+            &format!("Invalid data content: {reason}"),
+            &kwargs,
+        )
+    };
+    build().unwrap_or_else(|error| error)
+}
+
+fn python_error(
+    py: Python<'_>,
+    class_name: &str,
+    message: &str,
+    kwargs: &Bound<'_, PyDict>,
+) -> PyResult<PyErr> {
+    let class = py.import("agnt5.exceptions")?.getattr(class_name)?;
+    let instance = class.call((message,), Some(kwargs))?;
+    Ok(PyErr::from_value(instance))
 }
 
 /// Python wrapper around the core generate response.
@@ -1772,7 +1952,7 @@ impl PyStreamChunk {
 #[pyclass(name = "AsyncStreamHandle")]
 pub struct PyAsyncStreamHandle {
     /// Channel receiver for streaming chunks
-    receiver: Arc<tokio::sync::Mutex<mpsc::Receiver<Result<PyStreamChunk, String>>>>,
+    receiver: Arc<tokio::sync::Mutex<mpsc::Receiver<Result<PyStreamChunk, SdkError>>>>,
     /// Flag to track if stream is exhausted
     exhausted: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -1800,7 +1980,7 @@ impl PyAsyncStreamHandle {
             let mut rx = receiver.lock().await;
             match rx.recv().await {
                 Some(Ok(chunk)) => Ok(chunk),
-                Some(Err(err)) => Err(PyValueError::new_err(err)),
+                Some(Err(err)) => Err(sdk_error_to_py(err)),
                 None => {
                     exhausted.store(true, std::sync::atomic::Ordering::SeqCst);
                     Err(PyStopAsyncIteration::new_err("stream exhausted"))

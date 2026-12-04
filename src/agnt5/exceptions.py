@@ -352,6 +352,98 @@ class InvalidMappingError(AgentEventError):
         self.reason = reason
 
 
+class InvalidDataContentError(AGNT5Error):
+    """Content a model call can't read.
+
+    Raised before any provider call for a file part with a missing or
+    malformed media type, data that isn't valid base64, or a content list
+    holding something other than part objects, such as a bare string. The
+    name follows the AI SDK's error of the same name. Not retryable: the same
+    content fails the same way.
+
+    Attributes:
+        code: ``"invalid_data_content"``.
+        retryable: Always ``False``.
+        content: The value that failed, when the SDK knows it; ``None`` when
+            the check that refused it reported only a reason.
+    """
+
+    code = "invalid_data_content"
+    retryable = False
+
+    def __init__(self, message: str, *, content: Any = None) -> None:
+        super().__init__(message)
+        self.content = content
+
+
+class UnsupportedFunctionalityError(AGNT5Error):
+    """A model call holds something its model, provider or message role can't take.
+
+    Raised before any provider call, so a file part is never dropped
+    silently: an image on a text-only model, a PDF on a provider that takes no
+    files, or a file in a system message. The name follows the AI SDK's error
+    of the same name. Not retryable.
+
+    Attributes:
+        code: ``"unsupported_functionality"``.
+        retryable: Always ``False``.
+        functionality: What was refused, such as ``"image/png input"``.
+        provider: The provider that refused it, such as ``"Anthropic"``.
+        model: The model, when the model is the reason; ``None`` when the
+            provider or the message role is.
+        tool_name: The tool whose output was refused, or ``None``.
+    """
+
+    code = "unsupported_functionality"
+    retryable = False
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        functionality: str,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+        tool_name: Optional[str] = None,
+    ) -> None:
+        super().__init__(message)
+        self.functionality = functionality
+        self.provider = provider
+        self.model = model
+        self.tool_name = tool_name
+
+
+class FileTooLargeError(AGNT5Error):
+    """A file part, or all the file parts of one model call, over AGNT5's limits.
+
+    The limits are 20 MiB per file and 50 MiB per call, so media fits in a
+    run's durable record. Raised before any provider call. Not retryable.
+
+    Attributes:
+        code: ``"file_too_large"``.
+        retryable: Always ``False``.
+        limit: Which limit was passed: ``"per-file"`` or ``"per-call"``.
+        limit_bytes: That limit, in bytes.
+        size_bytes: The file's size, or the call's total, in bytes.
+    """
+
+    code = "file_too_large"
+    retryable = False
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        limit_bytes: int,
+        size_bytes: int,
+        limit: Optional[str] = None,
+    ) -> None:
+        super().__init__(message)
+        self.limit = limit
+        self.limit_bytes = limit_bytes
+        self.size_bytes = size_bytes
+
+
 class _ApprovalPending(BaseException):
     """Internal signal: the platform holds these tool calls for approval.
 
