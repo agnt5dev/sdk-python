@@ -114,6 +114,12 @@ class ActivationDecisionKind(str, Enum):
     CONFLICT = "CONFLICT"
     CANCELLED = "CANCELLED"
     UNKNOWN_OUTCOME = "UNKNOWN_OUTCOME"
+    # The runtime's tool policy holds the call for a person's approval; the
+    # call never started.
+    APPROVAL_REQUIRED = "APPROVAL_REQUIRED"
+    # The runtime's tool policy refused the call; ``policy_result`` is what
+    # the call returns instead.
+    DENIED = "DENIED"
 
 
 @dataclass(frozen=True)
@@ -144,6 +150,10 @@ class BeginActivationRequest:
     display_name: str = ""
     input_data: bytes = b""
     display_parent_correlation_id: str = ""
+    # A TOOL call this worker's tool policy path holds for approval. The
+    # runtime then requires approval for it whatever the agent registered,
+    # and refuses the begin on a run the policy doesn't decide.
+    requires_confirmation: bool = False
 
 
 @dataclass(frozen=True)
@@ -155,6 +165,18 @@ class ActivationDecision:
     fence_token: bytes = b""
     replay_output: bytes | None = None
     message: str = ""
+    request_id: str = ""
+    policy_result: bytes | None = None
+    policy_reason: str = ""
+
+
+@dataclass(frozen=True)
+class ApprovalWaitReceipt:
+    """The runtime's receipt for a committed approval wait."""
+
+    wait_id: str
+    accepted_journal_offset: int
+    replayed: bool = False
 
 
 @dataclass(frozen=True)
@@ -380,6 +402,7 @@ class NativeActivationTransport:
                 request.display_name,
                 list(request.input_data),
                 request.display_parent_correlation_id,
+                request.requires_confirmation,
             )
         except Exception as error:
             raise _native_activation_error(error) from error
@@ -393,6 +416,40 @@ class NativeActivationTransport:
                 bytes(response.replay_output) if response.replay_output is not None else None
             ),
             message=response.message,
+            request_id=getattr(response, "request_id", "") or "",
+            policy_result=(
+                bytes(response.policy_result)
+                if getattr(response, "policy_result", None) is not None
+                else None
+            ),
+            policy_reason=getattr(response, "policy_reason", "") or "",
+        )
+
+    async def commit_approval_wait(
+        self,
+        *,
+        project_id: str,
+        run_id: str,
+        worker_session_id: str,
+        run_authority: bytes,
+        lease_authority: bytes,
+        request_ids: tuple[str, ...],
+    ) -> ApprovalWaitReceipt:
+        try:
+            response = await self._native_client.commit_approval_wait(
+                project_id,
+                run_id,
+                worker_session_id,
+                list(run_authority),
+                list(lease_authority),
+                list(request_ids),
+            )
+        except Exception as error:
+            raise _native_activation_error(error) from error
+        return ApprovalWaitReceipt(
+            wait_id=response.wait_id,
+            accepted_journal_offset=int(response.accepted_journal_offset),
+            replayed=bool(response.replayed),
         )
 
     async def complete(
@@ -632,7 +689,61 @@ class ActivationClient:
                 activation_id=decision.activation_id,
                 attempt=decision.attempt,
             )
+        if decision.kind is ActivationDecisionKind.APPROVAL_REQUIRED and not decision.request_id:
+            raise ActivationError(
+                ActivationErrorCode.UNKNOWN_OUTCOME,
+                "APPROVAL_REQUIRED receipt is missing its request id",
+                activation_id=decision.activation_id,
+                attempt=decision.attempt,
+            )
+        if decision.kind is ActivationDecisionKind.DENIED and decision.policy_result is None:
+            raise ActivationError(
+                ActivationErrorCode.UNKNOWN_OUTCOME,
+                "DENIED receipt is missing its result",
+                activation_id=decision.activation_id,
+                attempt=decision.attempt,
+            )
         return decision
+
+    async def commit_approval_wait(
+        self,
+        *,
+        project_id: str,
+        run_id: str,
+        worker_session_id: str,
+        run_authority: bytes,
+        lease_authority: bytes,
+        request_ids: tuple[str, ...],
+    ) -> ApprovalWaitReceipt:
+        """Commit the wait for the requests this attempt got.
+
+        The runtime writes the requests and the run's pause and releases the
+        lease, so the attempt must end afterwards without writing anything
+        else. A repeat of the same ids replays the first commit.
+        """
+
+        if not request_ids:
+            raise ValueError("an approval wait needs at least one request")
+        commit = getattr(self._transport, "commit_approval_wait", None)
+        if commit is None:
+            raise ActivationError(
+                ActivationErrorCode.UNKNOWN_OUTCOME,
+                "activation transport cannot commit approval waits",
+            )
+        receipt = await commit(
+            project_id=project_id,
+            run_id=run_id,
+            worker_session_id=worker_session_id,
+            run_authority=run_authority,
+            lease_authority=lease_authority,
+            request_ids=tuple(request_ids),
+        )
+        if not receipt.wait_id:
+            raise ActivationError(
+                ActivationErrorCode.UNKNOWN_OUTCOME,
+                "runtime returned an approval wait without its id",
+            )
+        return receipt
 
     async def complete(
         self,
@@ -825,6 +936,7 @@ def activation_request_from_context(
     child: ChildActivationLinkage | None = None,
     display_name: str = "",
     input_data: Any = None,
+    requires_confirmation: bool = False,
 ) -> BeginActivationRequest:
     """Build one journal-bound request from negotiated worker context authority."""
 
@@ -885,6 +997,7 @@ def activation_request_from_context(
         display_name=display_name,
         input_data=encode_activation_input(input_data),
         display_parent_correlation_id=current_display_parent_correlation_id(),
+        requires_confirmation=requires_confirmation,
     )
 
 

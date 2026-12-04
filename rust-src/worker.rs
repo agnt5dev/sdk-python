@@ -301,6 +301,9 @@ impl From<PyWorkerConfig> for WorkerConfig {
         if config.max_concurrency.is_some() {
             wc.max_concurrency = config.max_concurrency;
         }
+        // This binding handles the tool policy's outcomes, CommitApprovalWait
+        // and a TOOL begin's requires_confirmation, so it may claim them.
+        wc.tool_policy_v1 = true;
         wc
     }
 }
