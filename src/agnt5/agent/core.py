@@ -59,6 +59,7 @@ from ..lm.events import (
 from ..lm.model_caps import rejects_sampling_params
 from ..lm.types import add_unique_citations, citations_from_dicts
 from ..tool import Tool, ToolRegistry, require_agent_can_pause
+from ..types import TriggerSpec
 from .agents_md import AgentsMdSource, load_agents_md, render_guidance
 from .context import AgentContext
 from .events import (
@@ -172,6 +173,38 @@ def _handoff_citations(citations: List[Citation], handoff_result: Dict[str, Any]
     return merged
 
 
+def _check_triggers(agent: str, per: Optional[str], triggers: Sequence[TriggerSpec]) -> None:
+    """Refuse at declaration a trigger whose key can't reach an instance."""
+    for trigger in triggers:
+        name = trigger.event_name or trigger.trigger_type
+        if trigger.mapping_provider and not trigger.key_field:
+            raise ValueError(
+                f"agent {agent!r}: trigger {name!r} names mapping "
+                f"{trigger.mapping_provider!r} but no key; pass key, the payload "
+                "field whose value the mapping resolves"
+            )
+        if per == "user":
+            if not trigger.key_field:
+                raise ValueError(
+                    f"agent {agent!r} keeps an instance per user, but trigger "
+                    f"{name!r} names no user; pass key, the payload field that "
+                    "identifies the user"
+                )
+            # A third party's payload can't be trusted to name one of your
+            # users, so its value must go through a verified mapping.
+            if trigger._from_webhook and not trigger.mapping_provider:
+                raise ValueError(
+                    f"agent {agent!r} keeps an instance per user, but webhook "
+                    f"trigger {name!r} has no mapping; pass mapping, the provider "
+                    f'whose verified mappings resolve key {trigger.key_field!r}, such as "github"'
+                )
+        elif trigger.key_field:
+            raise ValueError(
+                f"agent {agent!r} keeps no instance per user, so trigger {name!r} "
+                'can\'t name a key; declare the agent with per="user" or drop key'
+            )
+
+
 class Agent:
     """Autonomous LLM-driven agent with tool orchestration.
 
@@ -240,6 +273,7 @@ class Agent:
         skills_dir: Optional[Union[str, Path]] = None,
         agents_md: Optional[AgentsMdSource] = None,
         per: Optional[str] = None,
+        triggers: Optional[Sequence[TriggerSpec]] = None,
     ):
         """Initialize agent.
 
@@ -294,10 +328,22 @@ class Agent:
                 platform runs one turn at a time per user, taking every message
                 that arrived meanwhile. A run's input is then
                 ``{"conversation_id": ..., "inbox_items": [...]}``.
+            triggers: (Preview) Webhooks and events the agent takes, declared
+                with ``webhook()`` and ``event()``, as on a workflow. On an
+                agent declared ``per="user"``, each trigger names its user with
+                ``key``; a ``webhook()`` trigger also needs ``mapping``, since
+                a third party's payload can't name a user by itself.
+
+        Raises:
+            ValueError: A trigger whose ``key`` doesn't fit the agent, such as
+                a ``per="user"`` agent's ``webhook()`` trigger with no
+                ``mapping``.
         """
         if per not in (None, "user"):
             raise ValueError(f'per must be "user" or None, got {per!r}')
         self.per = per
+        self.triggers: List[TriggerSpec] = list(triggers or [])
+        _check_triggers(name, per, self.triggers)
         self.name = name
         self.instructions = instructions
         self.max_iterations = max_iterations

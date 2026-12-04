@@ -906,7 +906,7 @@ def _manifest_component(component: WorkerlessComponent) -> dict[str, Any]:
 
 
 def _trigger_payload(trigger: Any) -> dict[str, Any]:
-    return {
+    payload: dict[str, Any] = {
         "trigger_id": getattr(trigger, "trigger_id", ""),
         "trigger_type": getattr(trigger, "trigger_type", ""),
         "event_name": getattr(trigger, "event_name", ""),
@@ -915,6 +915,12 @@ def _trigger_payload(trigger: Any) -> dict[str, Any]:
         "batch_window_ms": getattr(trigger, "batch_window_ms", 0),
         "delay_expression": getattr(trigger, "delay_expression", ""),
     }
+    # An agent trigger's routing fields, only when set, so a workflow
+    # trigger's payload stays as it was.
+    for name in ("key_field", "mapping_provider", "thread_field"):
+        if getattr(trigger, name, ""):
+            payload[name] = getattr(trigger, name)
+    return payload
 
 
 def _retry_payload(retry_policy: Any) -> dict[str, Any]:

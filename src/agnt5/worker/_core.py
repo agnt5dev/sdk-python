@@ -561,6 +561,9 @@ class Worker(ExecutorMixin):
                 input_mapping=getattr(trigger, "input_mapping", ""),
                 batch_window_ms=getattr(trigger, "batch_window_ms", 0),
                 delay_expression=getattr(trigger, "delay_expression", ""),
+                key_field=getattr(trigger, "key_field", ""),
+                mapping_provider=getattr(trigger, "mapping_provider", ""),
+                thread_field=getattr(trigger, "thread_field", ""),
             )
             for trigger in (triggers or [])
         ]
@@ -727,6 +730,9 @@ class Worker(ExecutorMixin):
                         "max_iterations": str(agent.max_iterations),
                     },
                     definition=definition,
+                    # Registered as a workflow's are, so the runtime matches
+                    # the agent's webhooks and events.
+                    triggers=getattr(agent, "triggers", None),
                 )
             )
 

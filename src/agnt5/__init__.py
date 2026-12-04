@@ -121,6 +121,7 @@ from .exceptions import (
     AGNT5Error,
     ConfigurationError,
     ExecutionError,
+    InvalidMappingError,
     InvalidTimerError,
     RetryError,
     TimerAlreadyTakenError,
@@ -162,6 +163,7 @@ from .lm import (
 from .lm import (
     Prompt as LMPrompt,
 )
+from .mappings import AsyncMappings, Mapping, Mappings
 
 # MCP (Model Context Protocol) components
 from .mcp import (
@@ -445,7 +447,10 @@ __all__ = [
     "Timeout",
     # Client
     "AsyncClient",
+    "AsyncMappings",
     "Client",
+    "Mapping",
+    "Mappings",
     "ReceivedEvent",
     "RunError",
     # Batch components
@@ -486,6 +491,7 @@ __all__ = [
     "AgentEventError",
     "AgentInstanceError",
     "AgentInstancesUnavailableError",
+    "InvalidMappingError",
     "InvalidTimerError",
     "TimerAlreadyTakenError",
     "TimerNotFoundError",
