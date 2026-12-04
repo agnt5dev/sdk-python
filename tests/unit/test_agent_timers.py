@@ -302,3 +302,93 @@ async def test_a_replayed_unsupported_runtime_answer_raises_again(instance_turn)
             timedelta(minutes=1), "x", key="k"
         )
     assert on.sets == []
+
+
+class EventRecorder:
+    def __init__(self):
+        self.events = []
+
+    async def emit_now_async(self, event):
+        self.events.append(event)
+
+
+def followup_context(worker) -> AgentContext:
+    ctx = context(worker)
+    ctx._emitter = EventRecorder()
+    return ctx
+
+
+async def test_schedule_followup_warns_that_it_is_deprecated(instance_turn):
+    from agnt5.agent.instance_tools import schedule_followup_tool
+
+    with pytest.warns(DeprecationWarning, match=r"ctx\.timers\.set"):
+        await schedule_followup_tool().handler(
+            followup_context(FakeWorker()), delay_seconds=60, message="check CI"
+        )
+
+
+async def test_schedule_followup_sets_a_timer_by_key(instance_turn):
+    from agnt5.agent.instance_tools import schedule_followup_tool
+
+    worker = FakeWorker()
+    ctx = followup_context(worker)
+
+    with pytest.warns(DeprecationWarning):
+        result = await schedule_followup_tool().handler(
+            ctx, delay_seconds=60, message="check CI", key="check-ci"
+        )
+
+    assert result == {"timer_id": "timer-abc", "due_in_seconds": 60}
+    assert worker.sets[0]["key"] == "check-ci"
+    assert worker.sets[0]["delay_ms"] == 60_000
+    assert worker.sets[0]["content"] == {"message": "check CI"}
+    assert ctx._emitter.events == [], "nothing is asked on the journal"
+
+
+async def test_schedule_followup_gives_each_unkeyed_call_its_own_timer(instance_turn):
+    from agnt5.agent.instance_tools import schedule_followup_tool
+
+    worker = FakeWorker()
+    ctx = followup_context(worker)
+    tool = schedule_followup_tool()
+
+    # The same delay and message twice: two calls, two steps, two timers.
+    with pytest.warns(DeprecationWarning):
+        await tool.handler(ctx, delay_seconds=60, message="check CI")
+        await tool.handler(ctx, delay_seconds=60, message="check CI")
+
+    assert [sent["key"] for sent in worker.sets] == [None, None]
+    assert worker.sets[0]["step_key"] != worker.sets[1]["step_key"]
+
+
+async def test_schedule_followup_falls_back_when_the_runtime_lacks_timer_keys(instance_turn):
+    from agnt5.agent.instance_tools import followup_timer_id, schedule_followup_tool
+
+    worker = FakeWorker(InstanceTimerError("INSTANCE_TIMERS_NOT_ENABLED", "off"))
+    ctx = followup_context(worker)
+
+    with pytest.warns(DeprecationWarning):
+        result = await schedule_followup_tool().handler(
+            ctx, delay_seconds=60, message="check CI", key="check-ci"
+        )
+
+    assert result == {"timer_id": followup_timer_id(RUN_ID, "check-ci"), "due_in_seconds": 60}
+    (event,) = ctx._emitter.events
+    assert event.event_type == "instance.followup_requested"
+    data = event.to_dict()
+    assert data["followup_key"] == "check-ci"
+    assert data["conversation_id"] == "pr-42"
+    assert data["content"] == {"message": "check CI"}
+
+
+async def test_schedule_followup_keeps_its_range_errors(instance_turn):
+    from agnt5.agent.instance_tools import schedule_followup_tool
+
+    worker = FakeWorker()
+    ctx = followup_context(worker)
+
+    with pytest.warns(DeprecationWarning):
+        result = await schedule_followup_tool().handler(ctx, delay_seconds=-1, message="check CI")
+
+    assert result == {"error": "delay_seconds must be between 0 and 2592000"}
+    assert worker.sets == [] and ctx._emitter.events == []
