@@ -73,14 +73,24 @@ def content_to_wire(content: Any) -> Any:
 
 
 def _decode_base64(text: str) -> Optional[bytes]:
+    """Bytes of standard or URL-safe base64, or None. Strict, as sdk-core is:
+    Python's lenient decoder drops characters outside its alphabet and
+    ignores stray bits, so two different strings could decode to the same
+    bytes and share a digest."""
     compact = "".join(text.split())
-    padded = compact + "=" * (-len(compact) % 4)
-    for decode in (base64.b64decode, base64.urlsafe_b64decode):
-        try:
-            return decode(padded)
-        except (binascii.Error, ValueError):
-            continue
-    return None
+    if "-" in compact or "_" in compact:
+        if "+" in compact or "/" in compact:
+            return None
+        compact = compact.translate(str.maketrans("-_", "+/"))
+    try:
+        decoded = base64.b64decode(compact, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    # Re-encoding gives back only the canonical form, which rules out
+    # missing padding and non-zero bits under it.
+    if base64.b64encode(decoded).decode("ascii") != compact:
+        return None
+    return decoded
 
 
 def _read_string_data(data: str) -> Tuple[Union[bytes, str, None], Optional[str], bool]:

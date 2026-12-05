@@ -360,6 +360,23 @@ def test_single_part_is_content_and_bytes_are_not():
         assert raised.value.content == value
 
 
+def test_memo_key_tells_files_apart_whatever_base64_alphabet_they_use():
+    def file_key(data):
+        return MemoizationManager(MagicMock()).lm_call_key(
+            "m", [Message.user([FilePart(data, "image/png")])], {}
+        )[1]
+
+    raw = b"abc\xfb\xef\xbe"
+    # URL-safe base64 of raw. A lenient decoder drops the "-" characters,
+    # reads b"abc", and gives two different files one key.
+    assert file_key("YWJj----") == file_key(raw)
+    assert file_key("YWJj----") != file_key(b"abc")
+    assert file_key(base64.urlsafe_b64encode(PNG).decode()) == file_key(PNG)
+    # Neither form decodes to bytes, so neither may share a key with a file.
+    assert file_key("YWJj+-") != file_key(b"abc")
+    assert file_key("YWI=") != file_key("YWJ=")
+
+
 @pytest.mark.asyncio
 async def test_single_file_part_as_prompt(mock_rust_lm):
     await lm.generate(model="openai/gpt-5", prompt=FilePart(PNG, "image/png"))
