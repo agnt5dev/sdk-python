@@ -352,7 +352,26 @@ class InvalidMappingError(AgentEventError):
         self.reason = reason
 
 
-class InvalidDataContentError(AGNT5Error):
+class _ModelInputError(AGNT5Error):
+    """Content a model call refused before reaching any provider.
+
+    Private base of the three media errors. A durable model call records
+    their failure as not retryable, since the same content fails the same
+    way, and keeps their fields in the failure's data.
+    """
+
+    code = "model_input_error"
+    retryable = False
+    _fields: tuple = ()
+
+    def error_data(self) -> Dict[str, Any]:
+        data: Dict[str, Any] = {"code": self.code}
+        for name in self._fields:
+            data[name] = getattr(self, name, None)
+        return data
+
+
+class InvalidDataContentError(_ModelInputError):
     """Content a model call can't read.
 
     Raised before any provider call for a file part with a missing or
@@ -370,13 +389,14 @@ class InvalidDataContentError(AGNT5Error):
 
     code = "invalid_data_content"
     retryable = False
+    # ``content`` stays out of the failure's data: it may hold a file.
 
     def __init__(self, message: str, *, content: Any = None) -> None:
         super().__init__(message)
         self.content = content
 
 
-class UnsupportedFunctionalityError(AGNT5Error):
+class UnsupportedFunctionalityError(_ModelInputError):
     """A model call holds something its model, provider or message role can't take.
 
     Raised before any provider call, so a file part is never dropped
@@ -396,6 +416,7 @@ class UnsupportedFunctionalityError(AGNT5Error):
 
     code = "unsupported_functionality"
     retryable = False
+    _fields = ("functionality", "provider", "model", "tool_name")
 
     def __init__(
         self,
@@ -413,7 +434,7 @@ class UnsupportedFunctionalityError(AGNT5Error):
         self.tool_name = tool_name
 
 
-class FileTooLargeError(AGNT5Error):
+class FileTooLargeError(_ModelInputError):
     """A file part, or all the file parts of one model call, over AGNT5's limits.
 
     The limits are 20 MiB per file and 50 MiB per call, so media fits in a
@@ -429,6 +450,7 @@ class FileTooLargeError(AGNT5Error):
 
     code = "file_too_large"
     retryable = False
+    _fields = ("limit", "limit_bytes", "size_bytes")
 
     def __init__(
         self,

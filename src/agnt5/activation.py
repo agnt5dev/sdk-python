@@ -22,6 +22,7 @@ from .exceptions import (
     ToolCannotPauseError,
     ToolPolicyError,
     _ApprovalPending,
+    _ModelInputError,
 )
 
 DURABLE_ACTIVATION_V1 = "durable_activation_v1"
@@ -891,13 +892,15 @@ class ActivationClient:
                     # A tool that can't pause where it was called fails the same
                     # way on every attempt, and a retry would run the model and
                     # the earlier tools again to get there.
+                    # Content a model refused before any provider call fails
+                    # the same way on every attempt too.
                     retryable = (
                         failure_retryable
-                        and not isinstance(user_error, ToolCannotPauseError)
+                        and not isinstance(user_error, (ToolCannotPauseError, _ModelInputError))
                         and (max_attempts is None or decision.attempt < max_attempts)
                     )
                     error_data = json.dumps(
-                        {"message": str(user_error), "type": type(user_error).__name__},
+                        failure_error_data(user_error),
                         ensure_ascii=False,
                         separators=(",", ":"),
                     ).encode("utf-8")
@@ -1251,6 +1254,15 @@ def _validate_unicode(value: str) -> None:
 
 def _frame(value: bytes) -> bytes:
     return struct.pack(">Q", len(value)) + value
+
+
+def failure_error_data(error: BaseException) -> dict[str, Any]:
+    """A failed activation's error data: the message and type, plus the
+    fields of an error that names them, such as a refused file's media type."""
+    data: dict[str, Any] = {"message": str(error), "type": type(error).__name__}
+    if isinstance(error, _ModelInputError):
+        data.update(error.error_data())
+    return data
 
 
 def policy_denial(request: BeginActivationRequest, decision: ActivationDecision) -> ToolPolicyError:

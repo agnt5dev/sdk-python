@@ -17,7 +17,7 @@ use futures::StreamExt;
 use opentelemetry::Context as OtelContext;
 use pyo3::exceptions::{PyStopAsyncIteration, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAnyMethods, PyBytes, PyDict, PyDictMethods, PyList, PyTuple};
+use pyo3::types::{PyAnyMethods, PyByteArray, PyBytes, PyDict, PyDictMethods, PyList, PyTuple};
 use pyo3_async_runtimes::TaskLocals;
 use serde::Deserialize;
 use serde_json::{self, Value};
@@ -854,11 +854,16 @@ fn build_request(
     let mut messages = Vec::new();
 
     for parsed in parsed_messages {
-        // A message given as parts goes to the core as parts, whatever its
+        // A message holding a file goes to the core as parts, whatever its
         // role, so the core's checks see it: a file in a system message is
         // refused there rather than flattened into the system prompt here.
         let content = match parsed.content {
             ParsedContent::Text(text) => text,
+            // Text-only parts go to the core as the string they join to, as
+            // `Message::text()` joins them, so every role and provider treats
+            // them exactly as string content: a system message still becomes
+            // the system prompt, which Anthropic and Gemini need.
+            ParsedContent::Parts(parts) if !has_file_part(&parts) => join_text_parts(&parts),
             ParsedContent::Parts(parts) => {
                 let mut message = Message::from_parts(parsed.role, parts);
                 message.tool_calls = parsed.tool_calls;
@@ -925,6 +930,31 @@ fn build_request(
     }
 
     Ok(request)
+}
+
+fn has_file_part(parts: &[ContentPart]) -> bool {
+    parts
+        .iter()
+        .any(|part| matches!(part, ContentPart::File(_)))
+}
+
+fn join_text_parts(parts: &[ContentPart]) -> String {
+    parts
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Reads the prompt the way `generate` and `stream` do, without calling a
+/// model, so a durable call can refuse unreadable content before its
+/// activation begins. Capability and size checks stay in the core's call.
+#[pyfunction]
+pub fn check_prompt(py: Python<'_>, prompt: Py<PyAny>) -> PyResult<()> {
+    parse_prompt(py, &prompt).map(|_| ())
 }
 
 /// A message's content as Python gave it: a string, or a list of parts.
@@ -1161,8 +1191,16 @@ fn parse_part(item: &Bound<'_, PyAny>) -> PyResult<ContentPart> {
                 .ok_or_else(|| invalid_data_content(py, "a file part needs `data`", Some(item)))?;
             let mut file = if let Ok(bytes) = data.cast::<PyBytes>() {
                 FilePart::new(FileData::Bytes(bytes.as_bytes().to_vec()), media_type)
+            } else if let Ok(bytes) = data.cast::<PyByteArray>() {
+                FilePart::new(FileData::Bytes(bytes.to_vec()), media_type)
             } else if let Ok(text) = data.extract::<String>() {
-                FilePart::from_string(&text, &media_type).map_err(sdk_error_to_py)?
+                FilePart::from_string(&text, &media_type).map_err(|err| match err {
+                    // The part is in hand here, so the error carries it.
+                    SdkError::InvalidDataContent { message } => {
+                        invalid_data_content(py, &message, Some(item))
+                    }
+                    other => sdk_error_to_py(other),
+                })?
             } else {
                 return Err(invalid_data_content(
                     py,
@@ -2111,6 +2149,7 @@ pub fn register_language_model(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyStreamChunk>()?;
     m.add_class::<PyAsyncStreamHandle>()?;
     m.add_class::<PyUsage>()?;
+    m.add_function(wrap_pyfunction!(check_prompt, m)?)?;
     Ok(())
 }
 

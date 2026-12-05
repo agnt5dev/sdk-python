@@ -55,13 +55,14 @@ class FilePart:
     type: Literal["file"] = "file"
 
 
-Content = Union[str, Sequence[Union[TextPart, FilePart]]]
-"""A message's content: a string, or a list of ``TextPart`` and ``FilePart``.
+Content = Union[str, TextPart, FilePart, Sequence[Union[TextPart, FilePart, Dict[str, Any]]]]
+"""A message's content: a string, a list of ``TextPart`` and ``FilePart``, or
+one part on its own, which is read as a list of one.
 
 A list holds part objects only; a bare string in one raises
-``InvalidDataContentError`` at the model call. Dicts in the AI SDK's
-serialized form (``{"type": "file", "data": ..., "mediaType": ...}``) are
-accepted too.
+``InvalidDataContentError`` at the model call. A part may also be a dict in
+the AI SDK's serialized form, ``{"type": "text", "text": ...}`` or
+``{"type": "file", "data": ..., "mediaType": ..., "filename": ...}``.
 """
 
 
@@ -70,6 +71,18 @@ def _content_value(content: Content) -> Union[str, List[Any]]:
     # were; any other sequence becomes a list the message owns.
     if isinstance(content, str):
         return content
+    if isinstance(content, (TextPart, FilePart)):
+        return [content]
+    if isinstance(content, (bytes, bytearray, memoryview)):
+        # Bytes are a sequence of ints, not of parts. A file needs a media
+        # type, so it has to be a FilePart.
+        from ..exceptions import InvalidDataContentError
+
+        raise InvalidDataContentError(
+            "Invalid data content: message content can't be bytes; "
+            "pass FilePart(data, media_type) instead",
+            content=content,
+        )
     return list(content)
 
 
@@ -78,6 +91,8 @@ class Message:
     """Conversation message.
 
     ``content`` is a string, or a list of ``TextPart`` and ``FilePart``.
+    ``Message.user`` and ``Message.assistant`` also take a single part, which
+    they wrap in a list, and raise ``InvalidDataContentError`` for bytes.
     """
 
     role: MessageRole
