@@ -108,13 +108,18 @@ def _read_string_data(data: str) -> Tuple[Union[bytes, str, None], Optional[str]
 
 
 def _file_fields(part: Dict[str, Any]) -> Tuple[str, Any, bool]:
-    """(normalized media type, bytes or URL or None, is URL) of a wire part."""
+    """(normalized media type, bytes or URL or None, is URL) of a wire part.
+    The data is None when the call will refuse it: it doesn't decode, or a
+    data URL names a media type other than the part's."""
     data = part.get("data")
     media_type = part.get("mediaType") or ""
     if isinstance(data, str):
         read, from_data_url, is_url = _read_string_data(data)
-        if not media_type and from_data_url:
-            media_type = from_data_url
+        if from_data_url:
+            if not media_type:
+                media_type = from_data_url
+            elif normalize_media_type(from_data_url) != normalize_media_type(media_type):
+                read = None
         return normalize_media_type(media_type), read, is_url
     return normalize_media_type(media_type), data if isinstance(data, bytes) else None, False
 
@@ -145,11 +150,17 @@ def canonical_content(content: Any) -> Any:
             out.append({"type": "invalid", "kind": str(part.get("type"))})
             continue
         media_type, data, is_url = _file_fields(part)
+        if data is None:
+            # The call refuses this part, and a memoized call looks its key
+            # up before the native layer refuses it, so the key must not
+            # match any file the call accepts.
+            out.append({"type": "invalid", "kind": "file"})
+            continue
         canonical: Dict[str, Any] = {"type": "file", "mediaType": media_type}
         if is_url:
             canonical["url"] = data
         else:
-            raw = data if isinstance(data, bytes) else b""
+            raw = data
             canonical["sha256"] = hashlib.sha256(raw).hexdigest()
             canonical["size"] = len(raw)
         if part.get("filename") is not None:

@@ -377,6 +377,26 @@ def test_memo_key_tells_files_apart_whatever_base64_alphabet_they_use():
     assert file_key("YWI=") != file_key("YWJ=")
 
 
+def test_memo_key_of_a_refused_file_matches_no_accepted_file():
+    def file_key(data, media_type):
+        return MemoizationManager(MagicMock()).lm_call_key(
+            "m", [Message.user([FilePart(data, media_type)])], {}
+        )[1]
+
+    png = b"\x89PNG\r\n\x1a\n"
+    # The call refuses a data URL naming another media type, so it must not
+    # replay the answer for the same bytes sent as JPEG.
+    assert file_key("data:image/png;base64,iVBORw0KGgo=", "image/jpeg") != file_key(
+        png, "image/jpeg"
+    )
+    assert file_key("data:image/png;base64,iVBORw0KGgo=", "image/png") == file_key(png, "image/png")
+    assert file_key("data:image/jpg;base64,iVBORw0KGgo=", "image/jpeg") == file_key(
+        png, "image/jpeg"
+    )
+    # Data that doesn't decode keys apart from an empty file.
+    assert file_key("not base64!", "image/png") != file_key(b"", "image/png")
+
+
 @pytest.mark.asyncio
 async def test_single_file_part_as_prompt(mock_rust_lm):
     await lm.generate(model="openai/gpt-5", prompt=FilePart(PNG, "image/png"))
