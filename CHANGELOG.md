@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-05
+
 ### Added
 
 - `ctx.timers.set(delay, content, key=None)` (preview) sets a timer on the run's own agent instance, in the run's own thread, and returns it as a `Timer` once committed. The runtime fixes the due time from its own clock. A `key` names the timer within the instance; without one, the step that sets it names it, so every call sets its own timer. The call is a recorded step: a replay returns the same timer and sets nothing new. It needs a runtime with timers by key turned on; elsewhere it raises `AgentInstancesUnavailableError` with `reason="unsupported_runtime"`.
