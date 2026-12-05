@@ -53,6 +53,18 @@ def _disable_backend(reason: str) -> None:
         )
 
 
+def _key_content(content: Any) -> Any:
+    """A message's content as the LM call key hashes it. A string is hashed
+    as it always was; parts go through the canonical form, which holds a
+    file's digest and size rather than its bytes or repr."""
+    if isinstance(content, str):
+        return content
+    # Imported here: agnt5.lm imports the context, which imports this module.
+    from .lm._content import canonical_content
+
+    return canonical_content(content)
+
+
 class MemoizationManager:
     """
     Handles read-through caching via platform checkpoint system for LLM and tool calls.
@@ -193,12 +205,12 @@ class MemoizationManager:
             if hasattr(m, 'role') and hasattr(m, 'content'):
                 # Message object
                 role = m.role.value if hasattr(m.role, 'value') else str(m.role)
-                messages_data.append({"role": role, "content": m.content})
+                messages_data.append({"role": role, "content": _key_content(m.content)})
             elif isinstance(m, dict):
                 # Dict format
                 messages_data.append({
                     "role": m.get('role', 'user'),
-                    "content": m.get('content', '')
+                    "content": _key_content(m.get('content', ''))
                 })
             else:
                 # Fallback

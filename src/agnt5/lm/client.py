@@ -25,10 +25,13 @@ from ..activation import (
     _set_current_activation,
     activation_request_from_context,
     current_activation,
+    failure_error_data,
 )
 from ..context import get_current_context
 from ..events import Event
+from ..exceptions import _ModelInputError
 from ..prompt_manifest import resolve_prompt_from_manifest
+from ._content import canonical_content, content_to_wire, display_content
 from .base import LanguageModel
 from .events import (
     LMCompleted,
@@ -61,6 +64,7 @@ try:
     from .._core import LanguageModel as RustLanguageModel
     from .._core import LanguageModelConfig as RustLanguageModelConfig
     from .._core import Response as RustResponse
+    from .._core import check_prompt as _rust_check_prompt
 
     _RUST_AVAILABLE = True
 except ImportError:
@@ -68,6 +72,7 @@ except ImportError:
     RustLanguageModel = None  # type: ignore
     RustLanguageModelConfig = None  # type: ignore
     RustResponse = None  # type: ignore
+    _rust_check_prompt = None  # type: ignore
 
 
 def _citation_dicts(citations: Any) -> List[Dict[str, Any]]:
@@ -106,7 +111,7 @@ def _model_activation_input(request: GenerateRequest) -> Dict[str, Any]:
         "messages": [
             {
                 "role": message.role.value,
-                "content": message.content,
+                "content": canonical_content(message.content),
                 "tool_calls": message.tool_calls,
                 "tool_call_id": message.tool_call_id,
             }
@@ -158,7 +163,7 @@ def _serialize_request_message(message: Message) -> Dict[str, Any]:
     # ApiMessage builder in sdk-core/src/lm/openai_common.rs:179 routes by
     # presence of tool_call_id; mirror that here for display fidelity.
     role = "tool" if message.tool_call_id else message.role.value
-    out: Dict[str, Any] = {"role": role, "content": message.content}
+    out: Dict[str, Any] = {"role": role, "content": display_content(message.content)}
     if message.tool_call_id:
         out["tool_call_id"] = message.tool_call_id
     if message.tool_calls:
@@ -353,6 +358,7 @@ class LMClient(LanguageModel):
                 ActivationErrorCode.DURABILITY_UNAVAILABLE,
                 "runtime negotiated durable_activation_v1 but no activation client is available",
             )
+        self._check_parts(request)
         policy = _model_recovery_policy(request.config.recovery_policy)
         stable_key = context.allocate_activation_key("model", request.model)
         activation_request = activation_request_from_context(
@@ -610,6 +616,7 @@ class LMClient(LanguageModel):
                 ActivationErrorCode.DURABILITY_UNAVAILABLE,
                 "runtime negotiated durable_activation_v1 but no activation client is available",
             )
+        self._check_parts(request)
         policy = _model_recovery_policy(request.config.recovery_policy)
         model = self._prepare_model_name(request.model)
         activation_request = activation_request_from_context(
@@ -760,7 +767,7 @@ class LMClient(LanguageModel):
                     separators=(",", ":"),
                 ).encode("utf-8")
                 error_data = json.dumps(
-                    {"message": str(error), "type": type(error).__name__},
+                    failure_error_data(error),
                     ensure_ascii=False,
                     separators=(",", ":"),
                 ).encode("utf-8")
@@ -769,7 +776,10 @@ class LMClient(LanguageModel):
                     decision,
                     error_code="MODEL_STREAM_INTERRUPTED",
                     error_data=error_data,
-                    retryable=policy
+                    # Content the core refused before any provider call fails
+                    # the same way on every attempt.
+                    retryable=not isinstance(error, _ModelInputError)
+                    and policy
                     in {
                         ActivationRecoveryPolicy.IDEMPOTENT_RETRY,
                         ActivationRecoveryPolicy.DURABLE_STEPS,
@@ -909,11 +919,24 @@ class LMClient(LanguageModel):
         """Delete a Gemini explicit context cache by resource name."""
         await self._rust_lm.delete_cache(name=name, provider=self._provider)
 
+    def _check_parts(self, request: GenerateRequest) -> None:
+        """Reads a request's parts as the model call will, so unreadable
+        content raises before a durable activation begins rather than
+        failing a started one. String-only requests skip it."""
+        if _rust_check_prompt is None or all(
+            isinstance(message.content, str) for message in request.messages
+        ):
+            return
+        _rust_check_prompt(self._build_prompt_messages(request))
+
     def _build_prompt_messages(self, request: GenerateRequest) -> List[Dict[str, Any]]:
         """Build message list for Rust."""
         messages = []
         for msg in request.messages:
-            msg_dict: Dict[str, Any] = {"role": msg.role.value, "content": msg.content}
+            msg_dict: Dict[str, Any] = {
+                "role": msg.role.value,
+                "content": content_to_wire(msg.content),
+            }
             if msg.tool_calls:
                 msg_dict["tool_calls"] = msg.tool_calls
             if msg.tool_call_id:

@@ -122,6 +122,8 @@ from .exceptions import (
     ApprovalRejectedError,
     ConfigurationError,
     ExecutionError,
+    FileTooLargeError,
+    InvalidDataContentError,
     InvalidMappingError,
     InvalidTimerError,
     RetryError,
@@ -129,6 +131,7 @@ from .exceptions import (
     TimerNotFoundError,
     ToolCannotPauseError,
     ToolPolicyError,
+    UnsupportedFunctionalityError,
     WaitingForUserInputException,
 )
 from .function import FunctionContext, FunctionRegistry, function
@@ -155,12 +158,14 @@ from .improvement import (
     EvaluationResult as ImprovementEvaluationResult,
 )
 from .lm import (
+    FilePart,
     LMCompleted,
     LMContentBlockCompleted,
     LMContentBlockDelta,
     LMContentBlockStarted,
     LMFailed,
     LMStarted,
+    TextPart,
 )
 from .lm import (
     Prompt as LMPrompt,
@@ -425,6 +430,9 @@ __all__ = [
     "LMFailed",
     "LMStarted",
     "LMPrompt",
+    # Message content parts
+    "TextPart",
+    "FilePart",
     # Base events
     "ApprovalRequested",
     "ApprovalResolved",
@@ -509,6 +517,9 @@ __all__ = [
     "ToolCannotPauseError",
     "ToolPolicyError",
     "ApprovalRejectedError",
+    "InvalidDataContentError",
+    "UnsupportedFunctionalityError",
+    "FileTooLargeError",
     "WaitingForUserInputException",
     # Sandbox components
     "InMemorySandbox",
