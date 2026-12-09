@@ -101,6 +101,16 @@ def _is_system_component(component: Any) -> bool:
     return metadata.get("source") == _BUILTIN_COMPONENT_SOURCE
 
 
+def _instance_metadata(agent: Any) -> dict[str, str]:
+    """An agent's key kind, and a resource's key name, as registered metadata."""
+    metadata: dict[str, str] = {}
+    if getattr(agent, "per", None):
+        metadata["per"] = agent.per
+    if getattr(agent, "key_name", None):
+        metadata["key_name"] = agent.key_name
+    return metadata
+
+
 class Worker(ExecutorMixin):
     """AGNT5 Worker for registering and executing the components.
 
@@ -726,9 +736,9 @@ class Worker(ExecutorMixin):
                 self._create_component_info(
                     name=agent.name,
                     component_type="agent",
-                    # The platform reads `per` to send calls to the agent into
-                    # per-user inboxes.
-                    metadata={"per": agent.per} if getattr(agent, "per", None) else {},
+                    # The platform reads `per` (and a resource's `key_name`)
+                    # to send calls to the agent into its instances' inboxes.
+                    metadata=_instance_metadata(agent),
                     config={
                         "model": agent.model,
                         "max_iterations": str(agent.max_iterations),

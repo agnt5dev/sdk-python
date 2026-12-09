@@ -102,6 +102,47 @@ def test_a_key_needs_an_agent_per_user():
         reviewer(triggers=[event("signup.done", key="user_id")])
 
 
+# EVT-23: a resource agent's key comes straight from the payload, from a
+# webhook or the backend, and names a thing, never a person.
+def test_a_resource_agent_routes_by_a_payload_field(fake_native_core):
+    agent = reviewer(
+        per="resource",
+        key_name="repo",
+        triggers=[
+            webhook("github", event="issues.opened", key="repository.full_name"),
+            event("issue.opened", key="repository.full_name", thread="issue.number"),
+        ],
+    )
+    worker = Worker(service_name="reviews", agents=[agent])
+    [component] = [c for c in worker._discover_components() if c.component_type == "agent"]
+    assert [(t.key_field, t.mapping_provider) for t in component.triggers] == [
+        ("repository.full_name", ""),
+        ("repository.full_name", ""),
+    ]
+
+
+def test_a_resource_agents_trigger_needs_a_key():
+    with pytest.raises(ValueError, match="names no key"):
+        reviewer(per="resource", key_name="repo", triggers=[event("issue.opened")])
+    with pytest.raises(ValueError, match="names no key"):
+        reviewer(
+            per="resource", key_name="repo", triggers=[webhook("github", event="issues.opened")]
+        )
+
+
+def test_a_resource_trigger_cannot_name_a_mapping():
+    with pytest.raises(ValueError, match="mapping"):
+        reviewer(
+            per="resource",
+            key_name="repo",
+            triggers=[
+                webhook(
+                    "github", event="issues.opened", key="repository.full_name", mapping="github"
+                )
+            ],
+        )
+
+
 def test_a_mapping_needs_a_key():
     with pytest.raises(ValueError, match="no key"):
         reviewer(per="user", triggers=[webhook("github", event="push", mapping="github")])

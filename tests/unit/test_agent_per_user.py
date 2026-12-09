@@ -25,23 +25,48 @@ def agent(name: str, **kwargs) -> Agent:
     return Agent(name=name, model="openai/gpt-test", instructions="Help", **kwargs)
 
 
-def test_per_accepts_user_only():
-    assert agent("support", per="user").per == "user"
+# INST-1: an agent declares one of five key kinds; which of them the platform
+# serves is the runtime's call, so the SDK accepts them all.
+def test_per_accepts_the_five_key_kinds():
+    for kind in ("user", "group", "agent", "task"):
+        declared = agent(f"by-{kind}", per=kind)
+        assert (declared.per, declared.key_name) == (kind, None)
+    triager = agent("triager", per="resource", key_name="repo")
+    assert (triager.per, triager.key_name) == ("resource", "repo")
     assert agent("digest").per is None
+
+
+def test_an_unknown_per_raises():
     with pytest.raises(ValueError, match="per must be"):
         agent("team", per="team")
 
 
+def test_a_resource_agent_needs_a_key_name():
+    with pytest.raises(ValueError, match="key_name"):
+        agent("triager", per="resource")
+    with pytest.raises(ValueError, match="key_name"):
+        agent("triager", per="resource", key_name="")
+
+
+def test_a_key_name_needs_a_resource_agent():
+    with pytest.raises(ValueError, match="key_name"):
+        agent("support", per="user", key_name="repo")
+    with pytest.raises(ValueError, match="key_name"):
+        agent("digest", key_name="repo")
+
+
 def test_the_worker_registers_per_in_the_component_metadata():
     support = agent("support", per="user")
+    triager = agent("triager", per="resource", key_name="repo")
     digest = agent("digest")
-    worker = Worker(service_name="assistants", agents=[support, digest])
+    worker = Worker(service_name="assistants", agents=[support, triager, digest])
     metadata = {
         component.name: dict(component.metadata)
         for component in worker._discover_components()
         if component.component_type == "agent"
     }
     assert metadata["support"] == {"per": "user"}
+    assert metadata["triager"] == {"per": "resource", "key_name": "repo"}
     assert metadata["digest"] == {}
 
 
