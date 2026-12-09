@@ -10,6 +10,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Added
 
 - Export `StateLoadError` and `StateConflictError` from `agnt5`. Both subclass `RuntimeError`, which earlier releases raised for the same failures.
+- `Agent(per=...)` (preview) takes `"group"`, `"resource"` with `key_name`, `"agent"` and `"task"`, besides `"user"`. A `per="resource"` agent keeps one instance for each thing it works on, such as a repository, and `key_name` says what its key names, such as `"repo"`; the worker registers both. `per="resource"` without `key_name`, `key_name` with any other `per`, or an unknown `per` raises `ValueError`. Each trigger on a `resource` agent names its key with `key`, read from the payload as is, and a `mapping` on one raises `ValueError`. The platform says at deploy which key kinds it serves, so a kind it doesn't serve yet fails the deploy rather than the declaration.
 
 ### Deprecated
 

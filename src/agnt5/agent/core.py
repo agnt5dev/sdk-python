@@ -198,11 +198,31 @@ def _check_triggers(agent: str, per: Optional[str], triggers: Sequence[TriggerSp
                     f"trigger {name!r} has no mapping; pass mapping, the provider "
                     f'whose verified mappings resolve key {trigger.key_field!r}, such as "github"'
                 )
-        elif trigger.key_field:
+        elif per == "resource":
+            if not trigger.key_field:
+                raise ValueError(
+                    f"agent {agent!r} keeps an instance per resource, but trigger "
+                    f"{name!r} names no key; pass key, the payload field that "
+                    "names the resource"
+                )
+            # A resource key names a thing, never a person, so it is read from
+            # the payload as is and no mapping to a user applies.
+            if trigger.mapping_provider:
+                raise ValueError(
+                    f"agent {agent!r} keeps an instance per resource, so trigger "
+                    f"{name!r} can't name mapping {trigger.mapping_provider!r}; "
+                    "a resource key is read from the payload as is, drop mapping"
+                )
+        elif per is None and trigger.key_field:
             raise ValueError(
                 f"agent {agent!r} keeps no instance per user, so trigger {name!r} "
                 'can\'t name a key; declare the agent with per="user" or drop key'
             )
+
+
+# The key kinds an agent can declare. Which of them the platform serves is the
+# runtime's call, so a kind's release needs no SDK release.
+_KEY_KINDS = ("user", "group", "resource", "agent", "task")
 
 
 class Agent:
@@ -273,6 +293,7 @@ class Agent:
         skills_dir: Optional[Union[str, Path]] = None,
         agents_md: Optional[AgentsMdSource] = None,
         per: Optional[str] = None,
+        key_name: Optional[str] = None,
         triggers: Optional[Sequence[TriggerSpec]] = None,
     ):
         """Initialize agent.
@@ -328,20 +349,37 @@ class Agent:
                 platform runs one turn at a time per user, taking every message
                 that arrived meanwhile. A run's input is then
                 ``{"conversation_id": ..., "inbox_items": [...]}``.
+                (Preview) ``"resource"`` keeps one instance for each thing
+                the agent works on, such as a repository, named by
+                ``key_name``. ``"group"``, ``"agent"`` and ``"task"`` are
+                accepted too; the platform says at deploy which key kinds it
+                serves.
+            key_name: For ``per="resource"`` only, and required with it: what
+                the key names, such as ``"repo"`` or ``"account"``.
             triggers: (Preview) Webhooks and events the agent takes, declared
                 with ``webhook()`` and ``event()``, as on a workflow. On an
                 agent declared ``per="user"``, each trigger names its user with
                 ``key``; a ``webhook()`` trigger also needs ``mapping``, since
-                a third party's payload can't name a user by itself.
+                a third party's payload can't name a user by itself. On a
+                ``per="resource"`` agent, each trigger names its key with
+                ``key`` and no ``mapping``.
 
         Raises:
-            ValueError: A trigger whose ``key`` doesn't fit the agent, such as
-                a ``per="user"`` agent's ``webhook()`` trigger with no
+            ValueError: An unknown ``per``; ``per="resource"`` without
+                ``key_name``, or ``key_name`` with any other ``per``; or a
+                trigger whose ``key`` doesn't fit the agent, such as a
+                ``per="user"`` agent's ``webhook()`` trigger with no
                 ``mapping``.
         """
-        if per not in (None, "user"):
-            raise ValueError(f'per must be "user" or None, got {per!r}')
+        if per is not None and per not in _KEY_KINDS:
+            kinds = ", ".join(f'"{kind}"' for kind in _KEY_KINDS)
+            raise ValueError(f"per must be one of {kinds} or None, got {per!r}")
+        if per == "resource" and not key_name:
+            raise ValueError('per="resource" needs key_name, what the key names, such as "repo"')
+        if per != "resource" and key_name is not None:
+            raise ValueError(f'key_name is for per="resource" only, got per={per!r}')
         self.per = per
+        self.key_name = key_name
         self.triggers: List[TriggerSpec] = list(triggers or [])
         _check_triggers(name, per, self.triggers)
         self.name = name
