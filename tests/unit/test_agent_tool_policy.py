@@ -273,19 +273,12 @@ STAMPED = {
 }
 
 
-async def run_turn(agent, transport, *, metadata=STAMPED, monkeypatch=None):
+async def run_turn(agent, transport, *, metadata=STAMPED):
     """Run one keyed agent turn through the hosted executor, as a worker does."""
     from types import SimpleNamespace
 
     from agnt5._serialization import serialize
     from agnt5.worker._executors import ExecutorMixin
-
-    if monkeypatch is not None:
-
-        async def no_runs_history(self):
-            return []
-
-        monkeypatch.setattr(AgentContext, "_load_from_runs_api", no_runs_history)
 
     class Executor(ExecutorMixin):
         def __init__(self, worker):
@@ -329,7 +322,7 @@ async def run_turn(agent, transport, *, metadata=STAMPED, monkeypatch=None):
 
 
 @pytest.mark.asyncio
-async def test_a_stamped_turn_holds_a_confirmation_tool_for_approval(monkeypatch):
+async def test_a_stamped_turn_holds_a_confirmation_tool_for_approval():
     request_review, read_pr, ran = review_tools()
     model = ToolCallingModel([call("call-1", "request_review", pr=42)])
     agent = Agent(
@@ -337,7 +330,7 @@ async def test_a_stamped_turn_holds_a_confirmation_tool_for_approval(monkeypatch
     )
     transport = PolicyTransport({"request_review": "approval_required"})
 
-    response, worker = await run_turn(agent, transport, monkeypatch=monkeypatch)
+    response, worker = await run_turn(agent, transport)
 
     assert ran == [], "the held call never ran"
     assert response.event_type == "workflow.paused"
@@ -355,7 +348,7 @@ async def test_a_stamped_turn_holds_a_confirmation_tool_for_approval(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_one_wait_names_every_held_call_and_the_others_still_run(monkeypatch):
+async def test_one_wait_names_every_held_call_and_the_others_still_run():
     request_review, read_pr, ran = review_tools()
     model = ToolCallingModel(
         [
@@ -369,7 +362,7 @@ async def test_one_wait_names_every_held_call_and_the_others_still_run(monkeypat
     )
     transport = PolicyTransport({"request_review": "approval_required"})
 
-    response, _worker = await run_turn(agent, transport, monkeypatch=monkeypatch)
+    response, _worker = await run_turn(agent, transport)
 
     assert ran == [("read_pr", 42)]
     assert response.metadata["approval_wait_id"] == "wait-1"
@@ -388,9 +381,7 @@ async def test_one_wait_names_every_held_call_and_the_others_still_run(monkeypat
     "missing",
     ["tool_policy", "tool_policy_v1", "dispatch_mode"],
 )
-async def test_without_the_policy_a_confirmation_tool_still_cannot_pause_here(
-    monkeypatch, missing
-):
+async def test_without_the_policy_a_confirmation_tool_still_cannot_pause_here(missing):
     request_review, read_pr, ran = review_tools()
     model = ToolCallingModel([call("call-1", "request_review", pr=42)])
     agent = Agent(
@@ -399,7 +390,7 @@ async def test_without_the_policy_a_confirmation_tool_still_cannot_pause_here(
     transport = PolicyTransport({"request_review": "approval_required"})
     metadata = {key: value for key, value in STAMPED.items() if key != missing}
 
-    response, worker = await run_turn(agent, transport, metadata=metadata, monkeypatch=monkeypatch)
+    response, worker = await run_turn(agent, transport, metadata=metadata)
 
     assert ran == []
     assert transport.commits == []
@@ -471,7 +462,7 @@ async def test_stamped_run_resumes_with_the_mode_off(monkeypatch):
     # Resumed after approval: the call's begin now executes it.
     transport = PolicyTransport()
 
-    response, worker = await run_turn(agent, transport, monkeypatch=monkeypatch)
+    response, worker = await run_turn(agent, transport)
 
     assert ran == [("request_review", 42)], "the approved call ran once"
     assert transport.commits == []
@@ -486,7 +477,7 @@ async def test_stamped_run_resumes_with_the_mode_off(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_held_call_declares_its_confirmation_on_its_begin(monkeypatch):
+async def test_a_held_call_declares_its_confirmation_on_its_begin():
     request_review, read_pr, _ran = review_tools()
     model = ToolCallingModel(
         [call("call-1", "request_review", pr=42), call("call-2", "read_pr", pr=42)]
@@ -496,7 +487,7 @@ async def test_a_held_call_declares_its_confirmation_on_its_begin(monkeypatch):
     )
     transport = PolicyTransport({"request_review": "approval_required"})
 
-    await run_turn(agent, transport, monkeypatch=monkeypatch)
+    await run_turn(agent, transport)
 
     declared = {
         begin.display_name: begin.requires_confirmation
@@ -543,13 +534,13 @@ def held_begins(transport):
 
 
 @pytest.mark.asyncio
-async def test_a_handoff_targets_confirmation_tool_is_held_in_the_keyed_agents_run(monkeypatch):
+async def test_a_handoff_targets_confirmation_tool_is_held_in_the_keyed_agents_run():
     reviewer, ran = reviewer_agent()
     model = ToolCallingModel([call("call-1", "transfer_to_reviewer", message="review 42")])
     agent = Agent(name="pr-followup", model=model, instructions="Follow up.", handoffs=[reviewer])
     transport = PolicyTransport({"request_review": "approval_required"})
 
-    response, _worker = await run_turn(agent, transport, monkeypatch=monkeypatch)
+    response, _worker = await run_turn(agent, transport)
 
     assert ran == [], "the handoff target's held call never ran"
     [begin] = held_begins(transport)
@@ -560,7 +551,7 @@ async def test_a_handoff_targets_confirmation_tool_is_held_in_the_keyed_agents_r
 
 
 @pytest.mark.asyncio
-async def test_an_agent_used_as_a_tool_holds_its_confirmation_tool(monkeypatch):
+async def test_an_agent_used_as_a_tool_holds_its_confirmation_tool():
     reviewer, ran = reviewer_agent()
     model = ToolCallingModel([call("call-1", "ask_reviewer", message="review 42")])
     agent = Agent(
@@ -568,7 +559,7 @@ async def test_an_agent_used_as_a_tool_holds_its_confirmation_tool(monkeypatch):
     )
     transport = PolicyTransport({"request_review": "approval_required"})
 
-    response, _worker = await run_turn(agent, transport, monkeypatch=monkeypatch)
+    response, _worker = await run_turn(agent, transport)
 
     assert ran == []
     [begin] = held_begins(transport)
@@ -579,7 +570,7 @@ async def test_an_agent_used_as_a_tool_holds_its_confirmation_tool(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_held_call_before_a_handoff_commits_its_wait(monkeypatch):
+async def test_a_held_call_before_a_handoff_commits_its_wait():
     request_review, read_pr, ran = review_tools()
     # The target has a tool so that it answers through generate, as the
     # scripted model only supports that.
@@ -601,7 +592,7 @@ async def test_a_held_call_before_a_handoff_commits_its_wait(monkeypatch):
     )
     transport = PolicyTransport({"request_review": "approval_required"})
 
-    response, _worker = await run_turn(agent, transport, monkeypatch=monkeypatch)
+    response, _worker = await run_turn(agent, transport)
 
     assert ran == []
     assert response.event_type == "workflow.paused", "the handoff waits for the approval"

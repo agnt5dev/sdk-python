@@ -186,12 +186,8 @@ def hosted(monkeypatch):
         self._default_model = None
         self._rust_lm = SimpleNamespace(generate=generate)
 
-    async def no_runs_history(self):
-        return []
-
     monkeypatch.setattr(LMClient, "__init__", init)
     monkeypatch.setattr(LMClient, "_convert_response", lambda self, response: response)
-    monkeypatch.setattr(AgentContext, "_load_from_runs_api", no_runs_history)
 
     @tool
     async def docs_shell(ctx, command: str) -> str:

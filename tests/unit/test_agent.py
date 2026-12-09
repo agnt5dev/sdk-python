@@ -998,7 +998,6 @@ def test_agent_registry_operations():
 async def test_gateway_managed_agent_context_uses_explicit_history_only():
     ctx = AgentContext(run_id="run-1", agent_name="managed", session_id="session-1")
     ctx._session_history_managed = True
-    ctx._load_from_runs_api = AsyncMock(side_effect=AssertionError("must not reload history"))
     ctx._load_from_entity_storage = AsyncMock(
         side_effect=AssertionError("must not reload legacy history")
     )
@@ -1006,7 +1005,6 @@ async def test_gateway_managed_agent_context_uses_explicit_history_only():
     assert await ctx.get_conversation_history() == []
     await ctx.save_conversation_history([Message.user("hello")])
 
-    ctx._load_from_runs_api.assert_not_awaited()
     ctx._load_from_entity_storage.assert_not_awaited()
 
 

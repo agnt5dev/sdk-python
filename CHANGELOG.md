@@ -7,13 +7,27 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
-### Security
+### Added
 
-- Stop publishing a workflow's webhook signing secret. `@workflow(webhook=True, webhook_secret="...")` put the secret in the workflow's component metadata, which the worker sent at registration and the serverless endpoint served to anyone from `GET /.well-known/agnt5`. Nothing in AGNT5 verified deliveries with it. The SDK now drops the value and never sends it. **Rotate any secret you passed as `webhook_secret`**: treat it as public, change it where the sender signs deliveries, then update the webhook integration in AGNT5.
+- Export `StateLoadError` and `StateConflictError` from `agnt5`. Both subclass `RuntimeError`, which earlier releases raised for the same failures.
 
 ### Deprecated
 
 - `workflow(webhook_secret=...)` is ignored and raises a `FutureWarning`, which Python shows by default; it will be removed in 0.18.0. To receive verified webhooks, store the signing secret on a webhook integration in AGNT5 and subscribe the workflow with `triggers=[webhook("<source>", event="<event>")]`. The gateway checks each delivery's signature against the integration's secret before it starts a run.
+
+### Removed
+
+- Agents no longer read session history from the gateway's `/v1/sessions/{id}/history`, which no AGNT5 service serves; any failure there was treated as no history. History comes from the AgentSession entity, or in a workflow from its state.
+
+### Fixed
+
+- A failed read of stored state now raises `StateLoadError` instead of returning an empty map, so nothing saves that empty map over the stored state and erases its other keys. This covers `ctx.state`, `ctx.session.state` and `ctx.user.state`, KV and working memory, conversation history and agent session history, and a resumed workflow whose dispatched `workflow_state` or durable-sleep continuation cannot be decoded. The stored state is unchanged and the read is safe to retry.
+- After any failed save of `ctx.state`, session or user state, KV memory or working memory, the next access reloads the stored state, so a later write cannot save the change that failed.
+- `ctx.state`, session and user state, KV memory and working memory save against the version they read, so a save made after another writer's raises `StateConflictError` instead of overwriting it; the next access reloads. Every other write, including workflow `ctx.state`, agent session history and `ctx.conversation`, is still last-writer-wins, as before; that is tracked separately.
+
+### Security
+
+- Stop publishing a workflow's webhook signing secret. `@workflow(webhook=True, webhook_secret="...")` put the secret in the workflow's component metadata, which the worker sent at registration and the serverless endpoint served to anyone from `GET /.well-known/agnt5`. Nothing in AGNT5 verified deliveries with it. The SDK now drops the value and never sends it. **Rotate any secret you passed as `webhook_secret`**: treat it as public, change it where the sender signs deliveries, then update the webhook integration in AGNT5.
 
 ## [0.17.0] - 2026-12-05
 
