@@ -7,6 +7,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Security
+
+- Stop publishing a workflow's webhook signing secret. `@workflow(webhook=True, webhook_secret="...")` put the secret in the workflow's component metadata, which the worker sent at registration and the serverless endpoint served to anyone from `GET /.well-known/agnt5`. Nothing in AGNT5 verified deliveries with it. The SDK now drops the value and never sends it. **Rotate any secret you passed as `webhook_secret`**: treat it as public, change it where the sender signs deliveries, then update the webhook integration in AGNT5.
+
+### Deprecated
+
+- `workflow(webhook_secret=...)` is ignored and raises a `FutureWarning`, which Python shows by default; it will be removed in 0.18.0. To receive verified webhooks, store the signing secret on a webhook integration in AGNT5 and subscribe the workflow with `triggers=[webhook("<source>", event="<event>")]`. The gateway checks each delivery's signature against the integration's secret before it starts a run.
+
 ## [0.17.0] - 2026-12-05
 
 ### Added
