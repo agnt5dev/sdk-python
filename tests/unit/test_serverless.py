@@ -194,6 +194,41 @@ async def test_serverless_invokes_python_workflow() -> None:
     assert body["output"] == {"message": "hello Ada"}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wants_ctx", [False, True])
+async def test_serverless_invokes_function_with_or_without_ctx(wants_ctx: bool) -> None:
+    if wants_ctx:
+
+        @function
+        async def shout(ctx, data: str) -> str:
+            return data.upper()
+
+    else:
+
+        @function
+        async def shout(data: str) -> str:
+            return data.upper()
+
+    app = serve(allow_unsigned=True, service_name="python-workerless")
+
+    status, body, _headers = await call_asgi(
+        app,
+        "POST",
+        "/agnt5/invoke",
+        {
+            "protocol_version": "workerless.v1",
+            "run_id": f"python-workerless-shout-{wants_ctx}",
+            "component_type": "function",
+            "component_name": "shout",
+            "input": {"data": "hi"},
+        },
+    )
+
+    assert status == 200
+    assert body["status"] == "completed", body
+    assert body["output"] == "HI"
+
+
 def test_serverless_wsgi_app_serves_manifest_and_signed_invoke() -> None:
     @workflow
     async def hello(ctx, name: str = "world") -> dict[str, str]:

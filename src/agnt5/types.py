@@ -209,6 +209,9 @@ class FunctionConfig:
     input_schema: Optional[Dict[str, Any]] = None
     output_schema: Optional[Dict[str, Any]] = None
     metadata: Optional[Dict[str, str]] = None
+    # Whether the handler takes a FunctionContext as its first argument. A
+    # handler written without `ctx` is called with its inputs only.
+    needs_context: bool = True
 
 
 @dataclass

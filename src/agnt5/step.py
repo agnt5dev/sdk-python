@@ -10,6 +10,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable
 
+from ._context_param import takes_context
 from ._retry_utils import parse_backoff_policy, parse_retry_policy
 from ._schema_utils import extract_function_schemas
 from .context import Context, set_current_context
@@ -65,7 +66,8 @@ def step(
     A step awaits durable admission before running its handler and durable
     completion before returning its result. It emits no separate function
     checkpoints and is not registered for standalone invocation. A first
-    parameter named ``ctx`` receives a :class:`StepContext`; other parameters
+    parameter named ``ctx``, ``context`` or ``_ctx``, or annotated with a context
+    type, receives a :class:`StepContext`; other parameters
     are supplied by the caller. Sync handlers run in an executor thread.
 
     Use an explicit ``key=`` in ``ctx.step`` for parallel or repeated work.
@@ -84,12 +86,11 @@ def step(
         step_name = name if name is not None else handler.__name__
         if not isinstance(step_name, str) or not step_name.strip():
             raise ValueError("step name must not be empty")
-        parameters = list(inspect.signature(handler).parameters.values())
         input_schema, output_schema = extract_function_schemas(handler)
         config = StepConfig(
             name=step_name,
             handler=handler,
-            needs_context=bool(parameters) and parameters[0].name == "ctx",
+            needs_context=takes_context(handler),
             retries=retry_policy,
             backoff=backoff_policy,
             timeout_ms=timeout_ms,

@@ -25,6 +25,7 @@ from typing import (
 
 from docstring_parser import parse as parse_docstring
 
+from ._context_param import context_parameter_name
 from ._serialization import deserialize, serialize, serialize_to_str
 from ._telemetry import setup_module_logger, truncate_span_attribute_value
 from .activation import (
@@ -358,9 +359,10 @@ def _extract_schema_from_function(func: Callable) -> Dict[str, Any]:
         for param_doc in parsed_doc.params:
             param_descriptions[param_doc.arg_name] = param_doc.description or ""
 
+    context_param = context_parameter_name(func)
     for param_name, param in sig.parameters.items():
-        # Skip 'ctx' parameter (Context is auto-injected)
-        if param_name == "ctx":
+        # The context is injected, not supplied by the model.
+        if param_name == context_param:
             continue
 
         # Get type annotation

@@ -435,7 +435,7 @@ async def test_a_function_cancelled_mid_run_writes_nothing_more(monkeypatch):
         is_streaming=False,
         component_name="embed_docs",
     )
-    config = SimpleNamespace(name="embed_docs", handler=handler, retries=None, timeout_ms=None)
+    config = SimpleNamespace(name="embed_docs", handler=handler, retries=None, timeout_ms=None, needs_context=True)
     result = await dispatch(Executor(worker)._execute_function(config, request.input_data, request))
     assert result is None
     await settle(0.08)

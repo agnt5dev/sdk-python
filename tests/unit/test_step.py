@@ -104,6 +104,25 @@ class JournalTransport:
         )
 
 
+@pytest.mark.asyncio
+async def test_step_passes_context_to_a_renamed_context_parameter():
+    transport = JournalTransport()
+    context, _entity, _probe = workflow_context(transport)
+
+    @step
+    async def untyped(context, value: int) -> int:
+        assert isinstance(context, StepContext)
+        return value + 1
+
+    @step
+    async def typed(c: StepContext, value: int) -> int:
+        assert isinstance(c, StepContext)
+        return value + 2
+
+    assert await context.step(untyped, 1, key="untyped") == 2
+    assert await context.step(typed, 1, key="typed") == 3
+
+
 def workflow_context(transport, mode="pull", run_id="run-1", client=None):
     metadata = {
         "project_id": "project-1",

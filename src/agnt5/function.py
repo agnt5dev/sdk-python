@@ -9,6 +9,7 @@ import time
 import uuid
 from typing import Any, Callable, Optional, TypeVar, Union, cast
 
+from ._context_param import takes_context
 from ._ids import generate_cid
 from ._retry_utils import parse_backoff_policy, parse_retry_policy
 from ._schema_utils import extract_function_metadata, extract_function_schemas
@@ -156,8 +157,7 @@ def function(
     def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
         func_name = name or func.__name__
         sig = inspect.signature(func)
-        params = list(sig.parameters.values())
-        needs_context = bool(params) and params[0].name == "ctx"
+        needs_context = takes_context(func)
 
         # Async generators should NOT be wrapped - they need to be returned as-is
         if inspect.iscoroutinefunction(func) or inspect.isasyncgenfunction(func):
@@ -185,6 +185,7 @@ def function(
             input_schema=input_schema,
             output_schema=output_schema,
             metadata=metadata,
+            needs_context=needs_context,
         )
         FunctionRegistry.register(config)
 

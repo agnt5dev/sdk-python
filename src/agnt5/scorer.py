@@ -26,6 +26,7 @@ import json
 from dataclasses import asdict, dataclass, is_dataclass
 from typing import Any, Callable, Dict, List, Optional, TypeVar
 
+from ._context_param import takes_context
 from .context import Context
 from .eval.types import ScorerRequest, ScorerResult
 
@@ -991,11 +992,7 @@ async def run_scorer(
         )
 
     # Call the scorer
-    sig = inspect.signature(scorer_config.handler)
-    params = list(sig.parameters.values())
-    needs_context = bool(params) and params[0].name == "ctx"
-
-    if needs_context:
+    if takes_context(scorer_config.handler):
         result = await scorer_config.handler(ctx, request)
     else:
         result = await scorer_config.handler(request)

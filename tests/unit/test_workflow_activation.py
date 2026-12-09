@@ -507,6 +507,30 @@ async def test_function_form_replay_skips_registered_function():
 
 
 @pytest.mark.asyncio
+async def test_keyed_steps_gathered_replace_batch_on_the_activation_path():
+    """The fan-out that replaces ctx.batch() gives each item its own stable key."""
+    transport = WorkflowActivationTransport()
+    context, entity, _events = activation_context(transport)
+    items = [{"x": 1}, {"x": 2}, {"x": 3}]
+
+    @function
+    async def double(x: int) -> int:
+        return x * 2
+
+    results = await asyncio.gather(
+        *(context.step(double, **item, key=f"item-{i}") for i, item in enumerate(items))
+    )
+
+    assert results == [2, 4, 6]
+    assert sorted(request.stable_key for request in transport.begin_requests) == [
+        "step:double:item-0",
+        "step:double:item-1",
+        "step:double:item-2",
+    ]
+    assert [entity.get_completed_step(f"step:double:item-{i}") for i in range(3)] == [2, 4, 6]
+
+
+@pytest.mark.asyncio
 async def test_function_form_does_not_memoize_when_completion_ack_is_lost():
     transport = WorkflowActivationTransport()
     transport.complete_error = ActivationError(
