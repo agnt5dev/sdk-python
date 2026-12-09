@@ -2547,7 +2547,7 @@ def workflow(
             the signing secret on a webhook integration and subscribe with
             ``triggers=[webhook(source, event=...)]``.
 
-            .. deprecated:: 0.17.0
+            .. deprecated:: 0.17.1
                 Removed in 0.18.0.
         triggers: Typed trigger declarations such as event("user.created")
 
