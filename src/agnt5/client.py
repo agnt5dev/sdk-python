@@ -43,6 +43,36 @@ def _with_idempotency_key(
     return headers
 
 
+def _calling_run() -> tuple[Optional[str], Optional[str]]:
+    """The run this call is made from, and that run's root, when it is made
+    from inside a run; otherwise ``(None, None)``."""
+    from ._telemetry import get_current_run_id
+    from .context import get_current_context
+
+    ctx = get_current_context()
+    run_id = (ctx.run_id if ctx is not None else None) or get_current_run_id()
+    if not run_id:
+        return None, None
+    root_run_id = (ctx.metadata.get("root_run_id") if ctx is not None else None) or run_id
+    return run_id, root_run_id
+
+
+def _with_calling_run(headers: Dict[str, str]) -> Dict[str, str]:
+    """Name the run a call is made from, as the gateway reads it.
+
+    A per-user agent runs one run at a time, so a run that waits on its own
+    instance would wait forever; the gateway refuses that call at once when it
+    can tell the caller is that instance's active run. Headers the caller set
+    themselves win.
+    """
+    run_id, root_run_id = _calling_run()
+    if run_id:
+        headers.setdefault("X-Parent-Run-ID", run_id)
+    if root_run_id:
+        headers.setdefault("X-Root-Run-ID", root_run_id)
+    return headers
+
+
 def _response_wait_ms(seconds: float) -> int:
     import math
 
@@ -381,6 +411,7 @@ class Client:
         if headers:
             request_headers.update(headers)
         _with_idempotency_key(request_headers, idempotency_key)
+        _with_calling_run(request_headers)
 
         # Make request with auth and session headers
         request_headers["X-AGNT5-Wait-Timeout-Ms"] = str(wait_ms)
@@ -545,13 +576,15 @@ class Client:
             request_body = input_data
 
         # Make request with auth headers
-        request_headers = _with_idempotency_key(
-            self._build_headers(
-                tenant_override=tenant,
-                deployment_id=deployment_id,
-                include_ambient_deployment_id=False,
-            ),
-            idempotency_key,
+        request_headers = _with_calling_run(
+            _with_idempotency_key(
+                self._build_headers(
+                    tenant_override=tenant,
+                    deployment_id=deployment_id,
+                    include_ambient_deployment_id=False,
+                ),
+                idempotency_key,
+            )
         )
         response = self._client.post(
             url,
@@ -986,13 +1019,15 @@ class Client:
         url = urljoin(self.gateway_url + "/", f"v1/{component_type}s/{component}/stream")
 
         # Use streaming request with auth headers
-        request_headers = _with_idempotency_key(
-            self._build_headers(
-                tenant_override=tenant,
-                deployment_id=deployment_id,
-                include_ambient_deployment_id=False,
-            ),
-            idempotency_key,
+        request_headers = _with_calling_run(
+            _with_idempotency_key(
+                self._build_headers(
+                    tenant_override=tenant,
+                    deployment_id=deployment_id,
+                    include_ambient_deployment_id=False,
+                ),
+                idempotency_key,
+            )
         )
         request_headers["X-AGNT5-Wait-Timeout-Ms"] = str(wait_ms)
         with self._client.stream(
@@ -1141,15 +1176,17 @@ class Client:
         url = urljoin(self.gateway_url + "/", f"v1/{component_type}s/{component}/stream")
 
         # Use streaming request with auth and session headers
-        request_headers = _with_idempotency_key(
-            self._build_headers(
-                session_id=session_id,
-                user_id=user_id,
-                tenant_override=tenant,
-                deployment_id=deployment_id,
-                include_ambient_deployment_id=False,
-            ),
-            idempotency_key,
+        request_headers = _with_calling_run(
+            _with_idempotency_key(
+                self._build_headers(
+                    session_id=session_id,
+                    user_id=user_id,
+                    tenant_override=tenant,
+                    deployment_id=deployment_id,
+                    include_ambient_deployment_id=False,
+                ),
+                idempotency_key,
+            )
         )
         request_headers["X-AGNT5-Wait-Timeout-Ms"] = str(wait_ms)
         with self._client.stream(
@@ -2257,15 +2294,17 @@ class AsyncClient:
         client = await self._ensure_client()
         url = urljoin(self.gateway_url + "/", f"v1/{component_type}s/{component}/run")
 
-        request_headers = _with_idempotency_key(
-            self._build_headers(
-                session_id=session_id,
-                user_id=user_id,
-                tenant_override=tenant,
-                deployment_id=deployment_id,
-                include_ambient_deployment_id=False,
-            ),
-            idempotency_key,
+        request_headers = _with_calling_run(
+            _with_idempotency_key(
+                self._build_headers(
+                    session_id=session_id,
+                    user_id=user_id,
+                    tenant_override=tenant,
+                    deployment_id=deployment_id,
+                    include_ambient_deployment_id=False,
+                ),
+                idempotency_key,
+            )
         )
         request_headers["X-AGNT5-Wait-Timeout-Ms"] = str(wait_ms)
         response = await client.post(
@@ -2373,15 +2412,17 @@ class AsyncClient:
         client = await self._ensure_client()
         url = urljoin(self.gateway_url + "/", f"v1/{component_type}s/{component}/stream")
 
-        request_headers = _with_idempotency_key(
-            self._build_headers(
-                session_id=session_id,
-                user_id=user_id,
-                tenant_override=tenant,
-                deployment_id=deployment_id,
-                include_ambient_deployment_id=False,
-            ),
-            idempotency_key,
+        request_headers = _with_calling_run(
+            _with_idempotency_key(
+                self._build_headers(
+                    session_id=session_id,
+                    user_id=user_id,
+                    tenant_override=tenant,
+                    deployment_id=deployment_id,
+                    include_ambient_deployment_id=False,
+                ),
+                idempotency_key,
+            )
         )
         request_headers["X-AGNT5-Wait-Timeout-Ms"] = str(wait_ms)
         async with client.stream(
@@ -2492,13 +2533,15 @@ class AsyncClient:
         else:
             request_body = input_data
 
-        request_headers = _with_idempotency_key(
-            self._build_headers(
-                tenant_override=tenant,
-                deployment_id=deployment_id,
-                include_ambient_deployment_id=False,
-            ),
-            idempotency_key,
+        request_headers = _with_calling_run(
+            _with_idempotency_key(
+                self._build_headers(
+                    tenant_override=tenant,
+                    deployment_id=deployment_id,
+                    include_ambient_deployment_id=False,
+                ),
+                idempotency_key,
+            )
         )
         response = await client.post(
             url,
@@ -2655,13 +2698,15 @@ class AsyncClient:
         timeout = max(self.timeout, wait_timeout + 10.0) if timeout is None else timeout
         client = await self._ensure_client()
         url = urljoin(self.gateway_url + "/", f"v1/{component_type}s/{component}/stream")
-        headers = _with_idempotency_key(
-            self._build_headers(
-                tenant_override=tenant,
-                deployment_id=deployment_id,
-                include_ambient_deployment_id=False,
-            ),
-            idempotency_key,
+        headers = _with_calling_run(
+            _with_idempotency_key(
+                self._build_headers(
+                    tenant_override=tenant,
+                    deployment_id=deployment_id,
+                    include_ambient_deployment_id=False,
+                ),
+                idempotency_key,
+            )
         )
         headers["X-AGNT5-Wait-Timeout-Ms"] = str(wait_ms)
         async with client.stream(
