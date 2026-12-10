@@ -9,6 +9,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `Client.run`, `Client.submit`, `Client.stream` and `Client.stream_events`, sync and async, called from inside a run, send that run's id as `X-Parent-Run-ID` and its root's as `X-Root-Run-ID`, so the called run links to its caller. The gateway uses them to refuse at once, with 409 `SELF_CALL_WOULD_DEADLOCK`, a run that would wait on its own per-user agent instance, which runs one run at a time. Headers passed in `headers=` win.
+- `RunResponse.item_id`: for a per-user agent, the id of the message the call added to the user's instance. When the call's wait ends before a run answers it, the response is in progress (`queued` or `pending`) with `item_id`, and `run_id` once a run has taken the message. A gateway that answers `accepted` for such a message gives `RunStatus.ACCEPTED`, in progress, where it used to give `UNKNOWN` with status code 500.
 - Export `StateLoadError` and `StateConflictError` from `agnt5`. Both subclass `RuntimeError`, which earlier releases raised for the same failures.
 - `Agent(per=...)` (preview) takes `"group"`, `"resource"` with `key_name`, `"agent"` and `"task"`, besides `"user"`. A `per="resource"` agent keeps one instance for each thing it works on, such as a repository, and `key_name` says what its key names, such as `"repo"`; the worker registers both. `per="resource"` without `key_name`, `key_name` with any other `per`, or an unknown `per` raises `ValueError`. Each trigger on a `resource` agent names its key with `key`, read from the payload as is, and a `mapping` on one raises `ValueError`. The platform says at deploy which key kinds it serves, so a kind it doesn't serve yet fails the deploy rather than the declaration.
 

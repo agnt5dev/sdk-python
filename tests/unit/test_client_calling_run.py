@@ -1,0 +1,180 @@
+"""A call made from inside a run names that run, and a per-user agent's
+answer keeps the id of the message it accepted."""
+
+from __future__ import annotations
+
+import json
+
+import httpx
+import pytest
+
+from agnt5._telemetry import run_scope
+from agnt5.client import AsyncClient, Client
+from agnt5.context import Context, _current_context, set_current_context
+from agnt5.responses import RunStatus, parse_run_response
+
+RUN_ANSWER = {"run_id": "run-2", "status": "completed", "output": "ok"}
+SUBMIT_ANSWER = {"run_id": "run-2", "status": "queued"}
+STREAM_BODY = 'event: run.completed\nid: done\ndata: {"output_data": "ok"}\n\n'
+
+
+def _gateway(seen: list[httpx.Request]):
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        path = request.url.path
+        if path.endswith("/submit"):
+            return httpx.Response(202, json=SUBMIT_ANSWER)
+        if path.endswith("/stream"):
+            return httpx.Response(
+                200, text=STREAM_BODY, headers={"content-type": "text/event-stream"}
+            )
+        return httpx.Response(200, json=RUN_ANSWER)
+
+    return handler
+
+
+def _sync_client(seen: list[httpx.Request]) -> Client:
+    client = Client("http://gateway.test")
+    client.close()
+    client._client = httpx.Client(transport=httpx.MockTransport(_gateway(seen)))
+    return client
+
+
+def _calls(client: Client) -> None:
+    client.run("support", {"message": "hi"}, component_type="agent")
+    client.submit("support", {"message": "hi"}, component_type="agent")
+    list(client.stream_events("support", {"message": "hi"}, component_type="agent"))
+
+
+class _InRun:
+    """Make the calls inside a run's context, as a handler would."""
+
+    def __init__(self, run_id: str, root_run_id: str | None = None) -> None:
+        metadata = {"root_run_id": root_run_id} if root_run_id else {}
+        self._ctx = Context(
+            run_id=run_id,
+            correlation_id="corr-1",
+            parent_correlation_id="",
+            trace_metadata=metadata,
+        )
+
+    def __enter__(self) -> None:
+        self._token = set_current_context(self._ctx)
+
+    def __exit__(self, *_: object) -> None:
+        _current_context.reset(self._token)
+
+
+def test_a_call_from_inside_a_run_names_the_run_and_its_root() -> None:
+    seen: list[httpx.Request] = []
+    client = _sync_client(seen)
+    try:
+        with _InRun("run-1", root_run_id="run-0"):
+            _calls(client)
+    finally:
+        client.close()
+    assert len(seen) == 3
+    for request in seen:
+        assert request.headers["X-Parent-Run-ID"] == "run-1", request.url
+        assert request.headers["X-Root-Run-ID"] == "run-0", request.url
+
+
+def test_a_run_with_no_known_root_is_its_own_root() -> None:
+    seen: list[httpx.Request] = []
+    client = _sync_client(seen)
+    try:
+        with run_scope("run-1"):
+            client.run("support", {"message": "hi"}, component_type="agent")
+    finally:
+        client.close()
+    assert seen[0].headers["X-Parent-Run-ID"] == "run-1"
+    assert seen[0].headers["X-Root-Run-ID"] == "run-1"
+
+
+def test_a_call_from_outside_a_run_names_none() -> None:
+    seen: list[httpx.Request] = []
+    client = _sync_client(seen)
+    try:
+        _calls(client)
+    finally:
+        client.close()
+    for request in seen:
+        assert "X-Parent-Run-ID" not in request.headers
+        assert "X-Root-Run-ID" not in request.headers
+
+
+def test_headers_the_caller_sets_win() -> None:
+    seen: list[httpx.Request] = []
+    client = _sync_client(seen)
+    try:
+        with _InRun("run-1"):
+            client.run(
+                "support",
+                {"message": "hi"},
+                component_type="agent",
+                headers={"X-Parent-Run-ID": "run-9"},
+            )
+    finally:
+        client.close()
+    assert seen[0].headers["X-Parent-Run-ID"] == "run-9"
+
+
+def test_headers_the_caller_sets_win_whatever_their_case() -> None:
+    seen: list[httpx.Request] = []
+    client = _sync_client(seen)
+    try:
+        with _InRun("run-1"):
+            client.run(
+                "support",
+                {"message": "hi"},
+                component_type="agent",
+                headers={"x-parent-run-id": "run-9", "x-root-run-id": "run-8"},
+            )
+    finally:
+        client.close()
+    assert seen[0].headers.get_list("x-parent-run-id") == ["run-9"]
+    assert seen[0].headers.get_list("x-root-run-id") == ["run-8"]
+
+
+@pytest.mark.asyncio
+async def test_an_async_call_from_inside_a_run_names_the_run() -> None:
+    seen: list[httpx.Request] = []
+    client = AsyncClient("http://gateway.test")
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(_gateway(seen)))
+    try:
+        with _InRun("run-1", root_run_id="run-0"):
+            await client.run("support", {"message": "hi"}, component_type="agent")
+            await client.submit("support", {"message": "hi"}, component_type="agent")
+            async for _ in client.stream_events(
+                "support", {"message": "hi"}, component_type="agent"
+            ):
+                pass
+    finally:
+        await client.close()
+    assert len(seen) == 3
+    for request in seen:
+        assert request.headers["X-Parent-Run-ID"] == "run-1", request.url
+        assert request.headers["X-Root-Run-ID"] == "run-0", request.url
+
+
+def test_a_per_user_agents_answer_keeps_its_message_id() -> None:
+    queued = parse_run_response({"status": "queued", "item_id": "item-1"})
+    assert queued.item_id == "item-1"
+    assert queued.run_id == ""
+    assert queued.status == RunStatus.QUEUED
+    assert queued.is_pending
+
+    pending = parse_run_response({"status": "pending", "item_id": "item-1", "run_id": "run-2"})
+    assert (pending.item_id, pending.run_id) == ("item-1", "run-2")
+    assert pending.is_pending
+
+    # A gateway from before keyed runs waited answered `accepted`: it is a
+    # message still in progress, not a failure or an empty success.
+    accepted = parse_run_response({"status": "accepted", "item_id": "item-1"})
+    assert accepted.status == RunStatus.ACCEPTED
+    assert accepted.status_code == 202
+    assert accepted.is_pending
+    assert not accepted.is_success
+
+    plain = parse_run_response(json.loads(json.dumps(RUN_ANSWER)))
+    assert plain.item_id is None

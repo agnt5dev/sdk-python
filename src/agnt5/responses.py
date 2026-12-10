@@ -19,6 +19,9 @@ class RunStatus(str, Enum):
     """Run execution status values."""
 
     PENDING = "pending"
+    # A message a per-user agent's instance accepted, which no run has taken
+    # yet; it waits behind the instance's active run.
+    ACCEPTED = "accepted"
     ENQUEUED = "enqueued"
     QUEUED = "queued"
     STARTED = "started"
@@ -42,6 +45,7 @@ _PAUSED_STATUSES = (
 )
 _IN_PROGRESS_STATUSES = (
     "pending",
+    "accepted",
     "enqueued",
     "queued",
     "running",
@@ -112,7 +116,12 @@ class RunResponse(Generic[T]):
         ```
 
     Attributes:
-        run_id: Unique identifier for this execution run.
+        run_id: Unique identifier for this execution run. Empty while a
+            per-user agent's message waits for a run to take it.
+        item_id: For a per-user agent, the id of the message the call added
+            to the user's instance. The run that takes it answers the call; if
+            the wait ends first, status is ``queued`` or ``pending`` and
+            ``run_id`` names the run once one has taken the message.
         status_code: HTTP-style status code: 200=completed, 202=in-progress, 500=failed.
         status: Granular execution status.
         output: The function/workflow output (None if not completed or failed).
@@ -145,6 +154,7 @@ class RunResponse(Generic[T]):
     metadata: Optional[Dict[str, Any]] = None
     _raw: Dict[str, Any] = field(default_factory=dict, repr=False)
     output_ref: Optional[OutputRef] = None
+    item_id: Optional[str] = None
 
     @property
     def has_output_ref(self) -> bool:
@@ -579,6 +589,7 @@ def parse_run_response(data: Dict[str, Any]) -> RunResponse[Any]:
         session_id=data.get("session_id"),
         metadata=data.get("metadata"),
         _raw=data,
+        item_id=data.get("item_id"),
     )
 
 
