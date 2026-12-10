@@ -291,11 +291,16 @@ class KeyKindMismatchError(AgentInstanceError):
 
     code = "KEY_KIND_MISMATCH"
 
-    def __init__(self, key_kind: str) -> None:
+    def __init__(
+        self, key_kind: str, *, agent: str | None = None, key: str | None = None
+    ) -> None:
         self.key_kind = key_kind
+        the_key = "The key" if key is None else f"The key {key!r}"
+        the_agent = "this agent" if agent is None else f"agent {agent!r}"
         super().__init__(
-            f"The key doesn't fit this agent's key kind, {key_kind!r}. Reach a 'user' "
-            "agent with .user(user_id), and an agent of any other kind with .instance(key)."
+            f"{the_key} doesn't fit {the_agent}, whose key kind is {key_kind!r}. Reach a "
+            "'user' agent with .user(user_id), and an agent of any other kind with "
+            ".instance(key)."
         )
 
 

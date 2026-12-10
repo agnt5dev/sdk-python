@@ -355,6 +355,18 @@ def test_a_key_kind_mismatch_raises_key_kind_mismatch_error(mode: str) -> None:
     assert error.key_kind == "resource"
     assert error.code == "KEY_KIND_MISMATCH"
     assert error.retryable is False
+    assert "'triager'" in str(error)
+    assert "'u_1'" in str(error)
+    assert "'resource'" in str(error)
+
+
+def test_key_kind_mismatch_error_names_what_it_is_given() -> None:
+    error = KeyKindMismatchError("user", agent="support", key="acme/api")
+    assert error.key_kind == "user"
+    assert "'support'" in str(error) and "'acme/api'" in str(error) and "'user'" in str(error)
+    bare = KeyKindMismatchError("resource")
+    assert bare.key_kind == "resource"
+    assert "'resource'" in str(bare)
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -435,6 +447,8 @@ def test_another_refusal_raises_agent_instance_error_with_its_code(
     assert error.code == code
     assert error.retryable is retryable
     assert "the gateway says why" in str(error)
+    assert "'triager'" in str(error)
+    assert "'acme/api'" in str(error)
 
 
 @pytest.mark.parametrize("mode", MODES)

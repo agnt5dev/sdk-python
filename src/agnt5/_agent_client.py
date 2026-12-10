@@ -86,7 +86,7 @@ def _body(content: str | Mapping[str, Any]) -> Any:
     raise TypeError(f"content must be a string or a mapping, not {type(content).__name__}")
 
 
-def _refusal(response: httpx.Response) -> AgentInstanceError:
+def _refusal(response: httpx.Response, agent: str, key: str) -> AgentInstanceError:
     status = response.status_code
     try:
         body = response.json()
@@ -98,7 +98,7 @@ def _refusal(response: httpx.Response) -> AgentInstanceError:
     code = code if isinstance(code, str) and code else None
 
     if code == "KEY_KIND_MISMATCH":
-        return KeyKindMismatchError(str(body.get("key_kind") or "unknown"))
+        return KeyKindMismatchError(str(body.get("key_kind") or "unknown"), agent=agent, key=key)
     if code in _UNAVAILABLE_REASONS:
         return AgentInstancesUnavailableError(_UNAVAILABLE_REASONS[code])
     error = body.get("error")
@@ -108,7 +108,7 @@ def _refusal(response: httpx.Response) -> AgentInstanceError:
         # why, such as COMPONENT_NOT_FOUND for an agent it doesn't know.
         return AgentInstancesUnavailableError("unsupported_runtime")
 
-    message = f"The gateway refused the event with HTTP {status}"
+    message = f"The gateway refused the event for agent {agent!r}, key {key!r}, with HTTP {status}"
     if error:
         message = f"{message}: {error}"
     return AgentInstanceError(message, code=code, retryable=status >= 500 or status == 429)
@@ -147,7 +147,7 @@ class _InstanceHandle:
     def _accepted(self, response: httpx.Response) -> AcceptedEvent:
         if response.is_success:
             return AcceptedEvent(event_id=response.json()["event_id"])
-        raise _refusal(response)
+        raise _refusal(response, self._name, self._key)
 
 
 class AgentProxy:
