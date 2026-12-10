@@ -282,6 +282,23 @@ class AgentInstancesUnavailableError(AgentInstanceError):
         )
 
 
+class KeyKindMismatchError(AgentInstanceError):
+    """The key doesn't fit the agent's key kind.
+
+    ``key_kind`` is the agent's own kind, such as ``"resource"`` or
+    ``"user"``. Not retryable.
+    """
+
+    code = "KEY_KIND_MISMATCH"
+
+    def __init__(self, key_kind: str) -> None:
+        self.key_kind = key_kind
+        super().__init__(
+            f"The key doesn't fit this agent's key kind, {key_kind!r}. Reach a 'user' "
+            "agent with .user(user_id), and an agent of any other kind with .instance(key)."
+        )
+
+
 # The API's error code for each reason. No API call answers "not_an_instance"
 # (it is decided in the run), so it has a code of its own here.
 _INSTANCES_UNAVAILABLE_CODES = {

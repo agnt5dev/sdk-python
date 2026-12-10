@@ -50,6 +50,7 @@ from .agent import (
     load_agents_md,
     resolve_skills,
 )
+from .agent_client import AcceptedEvent
 from .batch import (
     BatchConfig,
     BatchError,
@@ -126,6 +127,7 @@ from .exceptions import (
     InvalidDataContentError,
     InvalidMappingError,
     InvalidTimerError,
+    KeyKindMismatchError,
     RetryError,
     StateConflictError,
     StateLoadError,
@@ -458,6 +460,7 @@ __all__ = [
     "StateChanged",
     "Timeout",
     # Client
+    "AcceptedEvent",
     "AsyncClient",
     "AsyncMappings",
     "Client",
@@ -503,6 +506,7 @@ __all__ = [
     "AgentEventError",
     "AgentInstanceError",
     "AgentInstancesUnavailableError",
+    "KeyKindMismatchError",
     "InvalidMappingError",
     "InvalidTimerError",
     "TimerAlreadyTakenError",

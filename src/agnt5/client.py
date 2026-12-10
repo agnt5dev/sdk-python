@@ -14,6 +14,7 @@ from urllib.parse import quote, urljoin
 
 import httpx
 
+from .agent_client import AgentProxy, AsyncAgentProxy
 from .mappings import AsyncMappings, Mappings
 from .responses import (
     EvalResponse,
@@ -1319,6 +1320,20 @@ class Client:
             ```
         """
         return WorkflowProxy(self, workflow_name)
+
+    def agent(self, name: str) -> AgentProxy:
+        """A keyed agent, to reach its instances (preview). Sends nothing.
+
+        Example:
+            ```python
+            repo = client.agent("reviewer").instance("acme/api")
+            repo.send("Review the open pull requests")
+
+            alex = client.agent("support").user("u_123")
+            alex.send({"message": "Where is my order?"}, thread_id="order-42")
+            ```
+        """
+        return AgentProxy(self, name)
 
     def session(self, session_type: str, key: str) -> "SessionProxy":
         """Get a proxy for a session entity (OpenAI/ADK-style API).
@@ -2683,6 +2698,11 @@ class AsyncClient:
     def workflow(self, workflow_name: str) -> "AsyncWorkflowProxy":
         """Get an asynchronous workflow proxy."""
         return AsyncWorkflowProxy(self, workflow_name)
+
+    def agent(self, name: str) -> AsyncAgentProxy:
+        """A keyed agent, to reach its instances (preview). Sends nothing;
+        ``send`` on its handles is awaited."""
+        return AsyncAgentProxy(self, name)
 
     async def stream(
         self,
