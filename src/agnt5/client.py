@@ -14,7 +14,7 @@ from urllib.parse import quote, urljoin
 
 import httpx
 
-from .agent_client import AgentProxy, AsyncAgentProxy
+from ._agent_client import AgentProxy, AsyncAgentProxy
 from .mappings import AsyncMappings, Mappings
 from .responses import (
     EvalResponse,
@@ -1324,14 +1324,11 @@ class Client:
     def agent(self, name: str) -> AgentProxy:
         """A keyed agent, to reach its instances (preview). Sends nothing.
 
-        Example:
-            ```python
-            repo = client.agent("reviewer").instance("acme/api")
-            repo.send("Review the open pull requests")
-
-            alex = client.agent("support").user("u_123")
-            alex.send({"message": "Where is my order?"}, thread_id="order-42")
-            ```
+        ``.instance(key)`` names one of its instances, such as the instance
+        for the repository ``"acme/api"``, and ``.user(user_id)`` a ``user``
+        agent's instance for one user. ``send(content)`` on either adds an
+        event to that instance and returns an ``AcceptedEvent`` once the
+        gateway accepts it.
         """
         return AgentProxy(self, name)
 

@@ -4,12 +4,16 @@
 instances and ``.user(user_id)`` a ``user`` agent's instance for that user.
 Getting a handle sends nothing; ``send`` adds an event to the instance's
 inbox and returns once the gateway has accepted it, without waiting for a run.
+
+The sync and async handles share everything but the HTTP call: the request
+is built and the answer read in ``_InstanceHandle``, so the two can't drift.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, ClassVar
 from urllib.parse import quote, urljoin
 from uuid import uuid4
 
@@ -53,12 +57,12 @@ _UNAVAILABLE_REASONS = {
 }
 
 
-def _trimmed(key: str, name: str) -> str:
+def _trimmed(key: str, argument: str) -> str:
     if not isinstance(key, str):
-        raise TypeError(f"{name} must be a string, not {type(key).__name__}")
+        raise TypeError(f"{argument} must be a string, not {type(key).__name__}")
     trimmed = key.strip()
     if not trimmed:
-        raise ValueError(f"{name} must not be empty")
+        raise ValueError(f"{argument} must not be empty")
     return trimmed
 
 
@@ -72,7 +76,7 @@ def _segment(key: str) -> str:
     return segment
 
 
-def _body(content: Union[str, Mapping[str, Any]]) -> Any:
+def _body(content: str | Mapping[str, Any]) -> Any:
     # The gateway makes a string the event's {"message": ...} and takes a
     # mapping as the event's data, so both go as they are.
     if isinstance(content, str):
@@ -80,29 +84,6 @@ def _body(content: Union[str, Mapping[str, Any]]) -> Any:
     if isinstance(content, Mapping):
         return dict(content)
     raise TypeError(f"content must be a string or a mapping, not {type(content).__name__}")
-
-
-def _request(
-    client: Union["Client", "AsyncClient"],
-    path: str,
-    content: Union[str, Mapping[str, Any]],
-    thread_id: Optional[str],
-    idempotency_key: Optional[str],
-) -> Tuple[str, Dict[str, str], Any]:
-    body = _body(content)
-    # An event isn't pinned to the deployment this code runs in, as a run
-    # isn't: only a deployment the client was given names one.
-    headers = client._build_headers(session_id=thread_id, include_ambient_deployment_id=False)
-    # One key for the whole call, made before the request, so sending the
-    # same request again is the same event.
-    headers["Idempotency-Key"] = idempotency_key if idempotency_key is not None else uuid4().hex
-    return urljoin(client.gateway_url + "/", path), headers, body
-
-
-def _accepted(response: httpx.Response) -> AcceptedEvent:
-    if response.is_success:
-        return AcceptedEvent(event_id=response.json()["event_id"])
-    raise _refusal(response)
 
 
 def _refusal(response: httpx.Response) -> AgentInstanceError:
@@ -133,14 +114,50 @@ def _refusal(response: httpx.Response) -> AgentInstanceError:
     return AgentInstanceError(message, code=code, retryable=status >= 500 or status == 429)
 
 
+class _InstanceHandle:
+    """Everything an instance handle does but the HTTP call, for both clients."""
+
+    _route: ClassVar[str] = "instances"
+
+    def __init__(self, client: Client | AsyncClient, name: str, key: str) -> None:
+        self._client = client
+        self._name = name
+        self._key = key
+
+    def _request_parts(
+        self,
+        content: str | Mapping[str, Any],
+        thread_id: str | None,
+        idempotency_key: str | None,
+    ) -> tuple[str, dict[str, str], Any]:
+        """The URL, headers and JSON body of one ``send``."""
+        body = _body(content)
+        # The agent's name goes as it does on every other route.
+        path = f"v1/agents/{self._name}/{self._route}/{_segment(self._key)}/events"
+        # An event isn't pinned to the deployment this code runs in, as a run
+        # isn't: only a deployment the client was given names one.
+        headers = self._client._build_headers(
+            session_id=thread_id, include_ambient_deployment_id=False
+        )
+        # One key for the whole call, made before the request, so sending the
+        # same request again is the same event.
+        headers["Idempotency-Key"] = idempotency_key if idempotency_key is not None else uuid4().hex
+        return urljoin(self._client.gateway_url + "/", path), headers, body
+
+    def _accepted(self, response: httpx.Response) -> AcceptedEvent:
+        if response.is_success:
+            return AcceptedEvent(event_id=response.json()["event_id"])
+        raise _refusal(response)
+
+
 class AgentProxy:
     """A keyed agent, through ``Client``. Getting one sends nothing."""
 
-    def __init__(self, client: "Client", name: str) -> None:
+    def __init__(self, client: Client, name: str) -> None:
         self._client = client
         self._name = name
 
-    def instance(self, key: str) -> "AgentInstanceProxy":
+    def instance(self, key: str) -> AgentInstanceProxy:
         """The agent's instance for ``key``, such as a repository.
 
         Surrounding whitespace is trimmed. Sends nothing, so a key that
@@ -152,7 +169,7 @@ class AgentProxy:
         """
         return AgentInstanceProxy(self._client, self._name, _trimmed(key, "key"))
 
-    def user(self, user_id: str) -> "AgentUserProxy":
+    def user(self, user_id: str) -> AgentUserProxy:
         """A ``user`` agent's instance for ``user_id``. Sends nothing.
 
         Raises:
@@ -161,26 +178,20 @@ class AgentProxy:
         return AgentUserProxy(self._client, self._name, _trimmed(user_id, "user_id"))
 
 
-class AgentInstanceProxy:
+class AgentInstanceProxy(_InstanceHandle):
     """One instance of a keyed agent, through ``Client``."""
 
-    _route = "instances"
+    _client: Client
 
-    def __init__(self, client: "Client", name: str, key: str) -> None:
-        self._client = client
-        self._name = name
-        self._key = key
-
-    def _path(self) -> str:
-        # The agent's name goes as it does on every other route.
-        return f"v1/agents/{self._name}/{self._route}/{_segment(self._key)}/events"
+    def __init__(self, client: Client, name: str, key: str) -> None:
+        super().__init__(client, name, key)
 
     def send(
         self,
-        content: Union[str, Mapping[str, Any]],
+        content: str | Mapping[str, Any],
         *,
-        thread_id: Optional[str] = None,
-        idempotency_key: Optional[str] = None,
+        thread_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> AcceptedEvent:
         """Send an event to the instance (preview).
 
@@ -204,10 +215,8 @@ class AgentInstanceProxy:
             AgentInstanceError: Any other refusal, with the API's ``code``;
                 ``retryable`` for a 429 or a 5xx.
         """
-        url, headers, body = _request(
-            self._client, self._path(), content, thread_id, idempotency_key
-        )
-        return _accepted(self._client._client.post(url, json=body, headers=headers))
+        url, headers, body = self._request_parts(content, thread_id, idempotency_key)
+        return self._accepted(self._client._client.post(url, json=body, headers=headers))
 
 
 class AgentUserProxy(AgentInstanceProxy):
@@ -219,45 +228,38 @@ class AgentUserProxy(AgentInstanceProxy):
 class AsyncAgentProxy:
     """A keyed agent, through ``AsyncClient``. Getting one sends nothing."""
 
-    def __init__(self, client: "AsyncClient", name: str) -> None:
+    def __init__(self, client: AsyncClient, name: str) -> None:
         self._client = client
         self._name = name
 
-    def instance(self, key: str) -> "AsyncAgentInstanceProxy":
+    def instance(self, key: str) -> AsyncAgentInstanceProxy:
         """The agent's instance for ``key``, as ``AgentProxy.instance``."""
         return AsyncAgentInstanceProxy(self._client, self._name, _trimmed(key, "key"))
 
-    def user(self, user_id: str) -> "AsyncAgentUserProxy":
+    def user(self, user_id: str) -> AsyncAgentUserProxy:
         """A ``user`` agent's instance for ``user_id``, as ``AgentProxy.user``."""
         return AsyncAgentUserProxy(self._client, self._name, _trimmed(user_id, "user_id"))
 
 
-class AsyncAgentInstanceProxy:
+class AsyncAgentInstanceProxy(_InstanceHandle):
     """One instance of a keyed agent, through ``AsyncClient``."""
 
-    _route = "instances"
+    _client: AsyncClient
 
-    def __init__(self, client: "AsyncClient", name: str, key: str) -> None:
-        self._client = client
-        self._name = name
-        self._key = key
-
-    def _path(self) -> str:
-        return f"v1/agents/{self._name}/{self._route}/{_segment(self._key)}/events"
+    def __init__(self, client: AsyncClient, name: str, key: str) -> None:
+        super().__init__(client, name, key)
 
     async def send(
         self,
-        content: Union[str, Mapping[str, Any]],
+        content: str | Mapping[str, Any],
         *,
-        thread_id: Optional[str] = None,
-        idempotency_key: Optional[str] = None,
+        thread_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> AcceptedEvent:
         """Send an event to the instance (preview), as ``AgentInstanceProxy.send``."""
-        url, headers, body = _request(
-            self._client, self._path(), content, thread_id, idempotency_key
-        )
+        url, headers, body = self._request_parts(content, thread_id, idempotency_key)
         http = await self._client._ensure_client()
-        return _accepted(await http.post(url, json=body, headers=headers))
+        return self._accepted(await http.post(url, json=body, headers=headers))
 
 
 class AsyncAgentUserProxy(AsyncAgentInstanceProxy):

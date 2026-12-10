@@ -13,7 +13,7 @@ import httpx
 import pytest
 
 import agnt5
-from agnt5.agent_client import (
+from agnt5._agent_client import (
     AcceptedEvent,
     AgentInstanceProxy,
     AgentProxy,
@@ -277,7 +277,7 @@ def test_one_send_generates_one_key_and_sends_it(
 ) -> None:
     import uuid
 
-    import agnt5.agent_client as agent_client
+    import agnt5._agent_client as agent_client
 
     made: list[str] = []
 
@@ -304,7 +304,7 @@ def test_a_generated_key_is_a_uuid4_hex_and_new_for_each_send(mode: str) -> None
 
 @pytest.mark.parametrize("mode", MODES)
 def test_a_callers_key_generates_none(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    import agnt5.agent_client as agent_client
+    import agnt5._agent_client as agent_client
 
     def uuid4() -> None:
         raise AssertionError("a caller's key must not be replaced")
