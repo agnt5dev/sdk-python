@@ -1601,15 +1601,19 @@ class WorkflowContext(Context):
         }
         if options:
             checkpoint_metadata["options"] = _json.dumps(options)
-        if checkpoint_state:
-            checkpoint_metadata["checkpoint_state"] = _json.dumps(checkpoint_state)
-        # Include step events for replay on resume
+        # Send only what resume reads. The runtime counts pause metadata several
+        # times against its record size limit, so anything extra here makes
+        # long workflows fail at the pause after their work is done.
         if self._workflow_entity._step_events:
-            checkpoint_metadata["step_events"] = _json.dumps(self._workflow_entity._step_events)
-        # Include workflow state snapshot
-        if hasattr(self, "_workflow_entity") and self._workflow_entity._state is not None:
-            if self._workflow_entity._state.has_changes():
-                state_snapshot = self._workflow_entity._state.get_state_snapshot()
+            checkpoint_metadata["step_events"] = _json.dumps(
+                self._workflow_entity.resume_step_events()
+            )
+        # Send the state whenever there is any, not only when this attempt
+        # changed it: a resumed run that pauses again would otherwise lose it.
+        # Snapshot now, after running steps drained, not at the top of the pause.
+        if self._workflow_entity._state is not None:
+            state_snapshot = self._workflow_entity._state.get_state_snapshot()
+            if state_snapshot:
                 checkpoint_metadata["workflow_state"] = _json.dumps(state_snapshot)
 
         workflow_paused = Paused(
@@ -1880,6 +1884,18 @@ class WorkflowEntity:
         )
         self._completed_steps[step_name] = result
         logger.debug("Recorded step completion: %s", step_name)
+
+    def resume_step_events(self) -> list[Dict[str, Any]]:
+        """Recorded steps as a pause saves them: what replay needs, no inputs.
+
+        Resume replays a step from its name and result. Inputs often repeat
+        earlier results, such as a report step given the research results, so
+        saving them would double the pause record for no use.
+        """
+        return [
+            {key: value for key, value in event.items() if key != "input"}
+            for event in self._step_events
+        ]
 
     def get_completed_step(self, step_name: str) -> Optional[Any]:
         """
