@@ -332,6 +332,48 @@ result = await agent.run("Explain custom API configuration")
 
 **For most use cases**, the basic parameters (`temperature`, `max_tokens`, `top_p`) are sufficient.
 
+### Sending Events to an Agent's Instances (preview)
+
+An agent declared with `per=` keeps one instance for each key: one per user with `per="user"`, or one per thing it works on with `per="resource"`, such as a repository. Your backend reaches an instance through `Client.agent(name)` or `AsyncClient.agent(name)`, and `send` adds an event to it:
+
+```python
+from agnt5 import AsyncClient, Client
+
+client = Client()
+
+# A per="resource" agent: the instance for one repository.
+accepted = client.agent("triager").instance("acme/api").send("A new issue was opened")
+print(accepted.event_id)
+
+# A per="user" agent: the instance for one of your users.
+client.agent("support").user("u_123").send(
+    {"message": "Where is my order?"},
+    thread_id="order-42",
+    idempotency_key="order-42-question-1",
+)
+
+# AsyncClient: the same handles, and send is awaited.
+async def notify() -> None:
+    async with AsyncClient() as async_client:
+        await async_client.agent("triager").instance("acme/api").send("A new issue was opened")
+```
+
+- `agent()`, `instance(key)` and `user(user_id)` send nothing. A key is trimmed, and one that is empty after trimming raises `ValueError`.
+- `send(content, *, thread_id=None, idempotency_key=None)` returns an `AcceptedEvent` with the event's `event_id` once the gateway accepts it. It doesn't wait for a run. The instance is created on its first event.
+- A string `content` becomes the event's `{"message": content}`, and a mapping is the event's data.
+- `thread_id` is the thread the event joins; without one it joins the instance's ongoing thread.
+- `idempotency_key` is the event's id, so sending it again adds nothing. Without one, the SDK makes one for the call.
+
+`send` raises, from `agnt5`:
+
+| Error | When |
+| --- | --- |
+| `KeyKindMismatchError` | The key doesn't fit the agent's key kind, such as `.user(...)` on a `per="resource"` agent. Its `key_kind` is the agent's kind. |
+| `AgentInstancesUnavailableError` | The agent keeps no instances (`reason="not_keyed"`), the project doesn't have them (`"instances_not_enabled"`), or the runtime doesn't serve this call (`"unsupported_runtime"`). |
+| `AgentInstanceError` | Any other refusal, with the gateway's `code`, such as `COMPONENT_NOT_FOUND` for an agent it doesn't know or `INBOX_FULL`. `retryable` is true for a 429 or a 5xx. |
+
+All three are `AgentInstanceError`s with `code` and `retryable`.
+
 ## Common Patterns
 
 ### Research Agent Pattern

@@ -130,6 +130,7 @@ keys.
 | `ctx.state` | Durable workflow and component state |
 | `ctx.memory` | Conversation and application memory |
 | `Client` / `AsyncClient` | Invoke and observe deployed components |
+| `Client.agent` / `AsyncClient.agent` | Send events to a keyed agent's instances (preview); see [docs/agent.md](docs/agent.md#sending-events-to-an-agents-instances-preview) |
 | `Worker` | Register components and serve runtime dispatch |
 
 Functions called inside workflow steps honor their declared retry and backoff
