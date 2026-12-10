@@ -120,11 +120,13 @@ def _refusal(response: httpx.Response) -> AgentInstanceError:
         return KeyKindMismatchError(str(body.get("key_kind") or "unknown"))
     if code in _UNAVAILABLE_REASONS:
         return AgentInstancesUnavailableError(_UNAVAILABLE_REASONS[code])
-    if status == 404 and code is None:
-        # A runtime older than the events route has no such path at all.
+    error = body.get("error")
+    if status == 404 and code is None and not error:
+        # A runtime older than the events route has no such path, and answers
+        # with its bare not-found. A gateway that serves the route always says
+        # why, such as COMPONENT_NOT_FOUND for an agent it doesn't know.
         return AgentInstancesUnavailableError("unsupported_runtime")
 
-    error = body.get("error")
     message = f"The gateway refused the event with HTTP {status}"
     if error:
         message = f"{message}: {error}"

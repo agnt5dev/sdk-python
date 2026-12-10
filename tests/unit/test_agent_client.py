@@ -361,7 +361,7 @@ def test_a_key_kind_mismatch_raises_key_kind_mismatch_error(mode: str) -> None:
 @pytest.mark.parametrize(
     ("status", "code", "reason"),
     [
-        (400, "INSTANCES_NOT_ENABLED", "instances_not_enabled"),
+        (404, "INSTANCES_NOT_ENABLED", "instances_not_enabled"),
         (400, "NOT_A_PER_USER_AGENT", "not_keyed"),
         (501, "AGENT_INSTANCES_UNSUPPORTED", "unsupported_runtime"),
     ],
@@ -379,36 +379,49 @@ def test_an_unavailable_code_raises_agent_instances_unavailable_error(
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize(
     "body",
-    [{"text": "Not Found"}, {}, {"json": {"error": "no route"}}],
-    ids=["text", "empty", "json-without-code"],
+    [{"text": "Not Found"}, {}, {"json": ["not", "an", "object"]}, {"json": {"path": "/v1"}}],
+    ids=["text", "empty", "json-not-an-object", "json-without-error"],
 )
-def test_a_404_for_the_route_is_an_unsupported_runtime(mode: str, body: dict[str, Any]) -> None:
+def test_a_bare_404_for_the_route_is_an_unsupported_runtime(
+    mode: str, body: dict[str, Any]
+) -> None:
     with pytest.raises(AgentInstancesUnavailableError) as raised:
         _send(mode, _answering(httpx.Response(404, **body)), _repo, "hello")
     assert raised.value.reason == "unsupported_runtime"
 
 
 @pytest.mark.parametrize("mode", MODES)
-def test_a_404_naming_another_code_is_that_code(mode: str) -> None:
-    response = _refusal(404, error_code="AGENT_NOT_FOUND")
+def test_a_404_for_an_unknown_agent_is_component_not_found(mode: str) -> None:
+    response = _refusal(404, error_code="COMPONENT_NOT_FOUND")
     with pytest.raises(AgentInstanceError) as raised:
         _send(mode, _answering(response), _repo, "hello")
-    assert not isinstance(raised.value, AgentInstancesUnavailableError)
-    assert raised.value.code == "AGENT_NOT_FOUND"
+    assert type(raised.value) is AgentInstanceError
+    assert raised.value.code == "COMPONENT_NOT_FOUND"
     assert raised.value.retryable is False
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_a_404_with_an_error_but_no_code_is_a_plain_refusal(mode: str) -> None:
+    response = httpx.Response(404, json={"error": "agent 'triagr' not found"})
+    with pytest.raises(AgentInstanceError) as raised:
+        _send(mode, _answering(response), _repo, "hello")
+    assert type(raised.value) is AgentInstanceError
+    assert raised.value.code == AgentInstanceError.code
+    assert raised.value.retryable is False
+    assert "agent 'triagr' not found" in str(raised.value)
 
 
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize(
     ("status", "code", "retryable"),
     [
-        (400, "INVALID_INSTANCE_REQUEST", False),
+        (400, "INVALID_INBOX_ITEM", False),
         (409, "IDEMPOTENCY_KEY_CONFLICT", False),
-        (413, "EVENT_TOO_LARGE", False),
-        (410, "INSTANCE_DELETED", False),
+        (413, "REQUEST_TOO_LARGE", False),
         (429, "INBOX_FULL", True),
         (503, "INBOX_UNAVAILABLE", True),
-        (500, "INTERNAL", True),
+        (503, "AGENT_INSTANCES_SETTING_UNAVAILABLE", True),
+        (500, "INBOX_APPEND_FAILED", True),
     ],
 )
 def test_another_refusal_raises_agent_instance_error_with_its_code(
