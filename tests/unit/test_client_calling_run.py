@@ -119,6 +119,23 @@ def test_headers_the_caller_sets_win() -> None:
     assert seen[0].headers["X-Parent-Run-ID"] == "run-9"
 
 
+def test_headers_the_caller_sets_win_whatever_their_case() -> None:
+    seen: list[httpx.Request] = []
+    client = _sync_client(seen)
+    try:
+        with _InRun("run-1"):
+            client.run(
+                "support",
+                {"message": "hi"},
+                component_type="agent",
+                headers={"x-parent-run-id": "run-9", "x-root-run-id": "run-8"},
+            )
+    finally:
+        client.close()
+    assert seen[0].headers.get_list("x-parent-run-id") == ["run-9"]
+    assert seen[0].headers.get_list("x-root-run-id") == ["run-8"]
+
+
 @pytest.mark.asyncio
 async def test_an_async_call_from_inside_a_run_names_the_run() -> None:
     seen: list[httpx.Request] = []

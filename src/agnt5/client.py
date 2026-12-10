@@ -66,10 +66,13 @@ def _with_calling_run(headers: Dict[str, str]) -> Dict[str, str]:
     themselves win.
     """
     run_id, root_run_id = _calling_run()
-    if run_id:
-        headers.setdefault("X-Parent-Run-ID", run_id)
-    if root_run_id:
-        headers.setdefault("X-Root-Run-ID", root_run_id)
+    # Header names are case-insensitive, so a caller's "x-parent-run-id" must
+    # stop us adding a second, conflicting "X-Parent-Run-ID".
+    present = {name.lower() for name in headers}
+    if run_id and "x-parent-run-id" not in present:
+        headers["X-Parent-Run-ID"] = run_id
+    if root_run_id and "x-root-run-id" not in present:
+        headers["X-Root-Run-ID"] = root_run_id
     return headers
 
 
