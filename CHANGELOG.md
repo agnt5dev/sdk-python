@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-12-10
+
 ### Added
 
 - `Client.run`, `Client.submit`, `Client.stream` and `Client.stream_events`, sync and async, called from inside a run, send that run's id as `X-Parent-Run-ID` and its root's as `X-Root-Run-ID`, so the called run links to its caller. The gateway uses them to refuse at once, with 409 `SELF_CALL_WOULD_DEADLOCK`, a run that would wait on its own per-user agent instance, which runs one run at a time. Headers passed in `headers=` win.
