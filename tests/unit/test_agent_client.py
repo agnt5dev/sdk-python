@@ -179,6 +179,24 @@ def test_every_reserved_character_in_a_key_is_encoded(mode: str) -> None:
 
 
 @pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize(
+    ("pick", "path"),
+    [
+        (lambda c: c.agent("triager").instance("."), b"/v1/agents/triager/instances/%2E/events"),
+        (
+            lambda c: c.agent("triager").instance(".."),
+            b"/v1/agents/triager/instances/%2E%2E/events",
+        ),
+        (lambda c: c.agent("support").user(".."), b"/v1/agents/support/users/%2E%2E/events"),
+    ],
+)
+def test_a_dot_only_key_stays_its_own_segment(mode: str, pick: Any, path: bytes) -> None:
+    seen: list[httpx.Request] = []
+    _send(mode, _accepting(seen), pick, "hello")
+    assert seen[0].url.raw_path == path
+
+
+@pytest.mark.parametrize("mode", MODES)
 def test_a_keys_surrounding_whitespace_is_trimmed(mode: str) -> None:
     seen: list[httpx.Request] = []
     _send(mode, _accepting(seen), lambda c: c.agent("triager").instance("  acme/api \n"), "hi")

@@ -62,6 +62,16 @@ def _trimmed(key: str, name: str) -> str:
     return trimmed
 
 
+def _segment(key: str) -> str:
+    # The key may hold "/", so it is one encoded path segment; the gateway
+    # decodes it. quote() leaves "." and "..", which URL joining would drop
+    # as dot segments, so a dot-only key is encoded too.
+    segment = quote(key, safe="")
+    if segment in (".", ".."):
+        segment = segment.replace(".", "%2E")
+    return segment
+
+
 def _body(content: Union[str, Mapping[str, Any]]) -> Any:
     # The gateway makes a string the event's {"message": ...} and takes a
     # mapping as the event's data, so both go as they are.
@@ -160,9 +170,8 @@ class AgentInstanceProxy:
         self._key = key
 
     def _path(self) -> str:
-        # The key may hold "/", so it is one encoded path segment; the gateway
-        # decodes it. The agent's name goes as it does on every other route.
-        return f"v1/agents/{self._name}/{self._route}/{quote(self._key, safe='')}/events"
+        # The agent's name goes as it does on every other route.
+        return f"v1/agents/{self._name}/{self._route}/{_segment(self._key)}/events"
 
     def send(
         self,
@@ -232,7 +241,7 @@ class AsyncAgentInstanceProxy:
         self._key = key
 
     def _path(self) -> str:
-        return f"v1/agents/{self._name}/{self._route}/{quote(self._key, safe='')}/events"
+        return f"v1/agents/{self._name}/{self._route}/{_segment(self._key)}/events"
 
     async def send(
         self,
