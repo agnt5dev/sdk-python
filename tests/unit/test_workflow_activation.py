@@ -25,7 +25,7 @@ from agnt5.exceptions import (
 from agnt5.function import FunctionContext, FunctionRegistry, function
 from agnt5.lm import GenerateRequest, GenerateResponse, LMClient
 from agnt5.lm.events import LMCompleted, LMContentBlockDelta
-from agnt5.workflow import WorkflowContext, WorkflowEntity
+from agnt5.workflow import WorkflowContext, WorkflowEntity, WorkflowState
 
 
 @pytest.fixture(autouse=True)
@@ -1200,3 +1200,53 @@ async def test_function_replay_does_not_repeat_lifecycle_checkpoints(checkpoint_
     assert executed == [True]
     assert len(worker.events) == 2
     assert entity.get_completed_step("step:blocked:blocked") == {"value": 42}
+
+
+@pytest.mark.asyncio
+async def test_pause_checkpoint_leaves_out_step_inputs_resume_never_reads():
+    # Resume replays a step from its name and result alone. Step inputs often
+    # repeat earlier results (a report step takes the research results), and
+    # the runtime counts pause metadata several times against its record
+    # limit, so sending inputs made long workflows fail at the pause.
+    transport = WorkflowActivationTransport()
+    context, entity, _events = activation_context(transport)
+    research = {"notes": "x" * 4096}
+    entity.record_step_completion("step:research", "research", {"topic": "t"}, research)
+    entity.record_step_completion("step:report", "write_report", research, "the report")
+
+    with pytest.raises(WaitingForUserInputException) as caught:
+        await context.wait_for_user("Publish?")
+
+    step_events = json.loads(caught.value.checkpoint_metadata["step_events"])
+    assert step_events == [
+        {"step_name": "step:research", "handler_name": "research", "result": research},
+        {"step_name": "step:report", "handler_name": "write_report", "result": "the report"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_pause_checkpoint_sends_workflow_state_once():
+    transport = WorkflowActivationTransport()
+    context, _entity, _events = activation_context(transport)
+    context.state.set("stage", "deploy")
+
+    with pytest.raises(WaitingForUserInputException) as caught:
+        await context.wait_for_user("Continue?")
+
+    metadata = caught.value.checkpoint_metadata
+    assert json.loads(metadata["workflow_state"]) == {"stage": "deploy"}
+    assert "checkpoint_state" not in metadata
+
+
+@pytest.mark.asyncio
+async def test_pause_checkpoint_keeps_state_restored_on_resume():
+    # A resumed run starts from the saved state with no new changes. Its next
+    # pause must still carry that state, or the run after it starts empty.
+    transport = WorkflowActivationTransport()
+    context, entity, _events = activation_context(transport)
+    entity._state = WorkflowState({"stage": "deploy"}, entity)
+
+    with pytest.raises(WaitingForUserInputException) as caught:
+        await context.wait_for_user("Continue?")
+
+    assert json.loads(caught.value.checkpoint_metadata["workflow_state"]) == {"stage": "deploy"}
