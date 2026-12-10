@@ -291,9 +291,7 @@ class KeyKindMismatchError(AgentInstanceError):
 
     code = "KEY_KIND_MISMATCH"
 
-    def __init__(
-        self, key_kind: str, *, agent: str | None = None, key: str | None = None
-    ) -> None:
+    def __init__(self, key_kind: str, *, agent: str | None = None, key: str | None = None) -> None:
         self.key_kind = key_kind
         the_key = "The key" if key is None else f"The key {key!r}"
         the_agent = "this agent" if agent is None else f"agent {agent!r}"
