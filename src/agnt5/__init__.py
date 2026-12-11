@@ -17,6 +17,14 @@ if not _agnt5_logger.handlers:
 
 from . import chat, eval, events, improvement, lm, serverless
 from ._agent_client import AcceptedEvent
+from ._outbox import (
+    AsyncOutbox,
+    Message,
+    MessageAttempt,
+    MessageDelivery,
+    MessageStatus,
+    Outbox,
+)
 from ._telemetry import get_logger, set_log_level
 from .activation import (
     ActivationEvidence,
@@ -130,6 +138,8 @@ from .exceptions import (
     InvalidMappingError,
     InvalidTimerError,
     KeyKindMismatchError,
+    MessageNotFoundError,
+    MessageNotRetryableError,
     RetryError,
     SendRefusedError,
     StateConflictError,
@@ -465,6 +475,12 @@ __all__ = [
     "Timeout",
     # Client
     "AcceptedEvent",
+    "AsyncOutbox",
+    "Message",
+    "MessageAttempt",
+    "MessageDelivery",
+    "MessageStatus",
+    "Outbox",
     "AsyncClient",
     "AsyncMappings",
     "Client",
@@ -512,6 +528,8 @@ __all__ = [
     "AgentInstancesUnavailableError",
     "AgentOutboxError",
     "SendRefusedError",
+    "MessageNotFoundError",
+    "MessageNotRetryableError",
     "KeyKindMismatchError",
     "InvalidMappingError",
     "InvalidTimerError",

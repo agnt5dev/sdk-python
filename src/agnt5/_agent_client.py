@@ -27,6 +27,7 @@ from .exceptions import (
 )
 
 if TYPE_CHECKING:
+    from ._outbox import AsyncOutbox, Outbox
     from .client import AsyncClient, Client
 
 __all__ = [
@@ -86,7 +87,9 @@ def _body(content: str | Mapping[str, Any]) -> Any:
     raise TypeError(f"content must be a string or a mapping, not {type(content).__name__}")
 
 
-def _refusal(response: httpx.Response, agent: str, key: str) -> AgentInstanceError:
+def _refusal(
+    response: httpx.Response, agent: str, key: str, *, what: str = "the event"
+) -> AgentInstanceError:
     status = response.status_code
     try:
         body = response.json()
@@ -108,7 +111,7 @@ def _refusal(response: httpx.Response, agent: str, key: str) -> AgentInstanceErr
         # why, such as COMPONENT_NOT_FOUND for an agent it doesn't know.
         return AgentInstancesUnavailableError("unsupported_runtime")
 
-    message = f"The gateway refused the event for agent {agent!r}, key {key!r}, with HTTP {status}"
+    message = f"The gateway refused {what} for agent {agent!r}, key {key!r}, with HTTP {status}"
     if error:
         message = f"{message}: {error}"
     return AgentInstanceError(message, code=code, retryable=status >= 500 or status == 429)
@@ -143,6 +146,9 @@ class _InstanceHandle:
         # same request again is the same event.
         headers["Idempotency-Key"] = idempotency_key if idempotency_key is not None else uuid4().hex
         return urljoin(self._client.gateway_url + "/", path), headers, body
+
+    def _outbox_parts(self) -> tuple[Any, str, str, str]:
+        return self._client, self._name, self._key, self._route
 
     def _accepted(self, response: httpx.Response) -> AcceptedEvent:
         if response.is_success:
@@ -219,6 +225,15 @@ class AgentInstanceProxy(_InstanceHandle):
         return self._accepted(self._client._client.post(url, json=body, headers=headers))
 
 
+    @property
+    def outbox(self) -> Outbox:
+        """The messages this instance sent (preview): ``list``, ``get`` and
+        ``retry``. A user handle's outbox is its ``user`` instance's."""
+        from ._outbox import Outbox
+
+        return Outbox(*self._outbox_parts())
+
+
 class AgentUserProxy(AgentInstanceProxy):
     """A ``user`` agent's instance for one user, through ``Client``."""
 
@@ -260,6 +275,15 @@ class AsyncAgentInstanceProxy(_InstanceHandle):
         url, headers, body = self._request_parts(content, thread_id, idempotency_key)
         http = await self._client._ensure_client()
         return self._accepted(await http.post(url, json=body, headers=headers))
+
+
+    @property
+    def outbox(self) -> AsyncOutbox:
+        """The messages this instance sent (preview), as
+        ``AgentInstanceProxy.outbox``; its calls are awaited."""
+        from ._outbox import AsyncOutbox
+
+        return AsyncOutbox(*self._outbox_parts())
 
 
 class AsyncAgentUserProxy(AsyncAgentInstanceProxy):

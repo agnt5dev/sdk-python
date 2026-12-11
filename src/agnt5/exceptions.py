@@ -384,6 +384,43 @@ class SendRefusedError(AgentOutboxError):
         )
 
 
+class MessageNotFoundError(AgentOutboxError):
+    """The instance has no message with this id: it never had one, its
+    history expired, or the instance was deleted. Not retryable.
+
+    ``code`` is the API's ``error_code``: ``"MESSAGE_NOT_FOUND"``, or
+    ``"MESSAGE_EXPIRED"`` for one whose history the retention rule dropped.
+    """
+
+    def __init__(self, message_id: str, *, code: str = "MESSAGE_NOT_FOUND") -> None:
+        self.message_id = message_id
+        super().__init__(
+            f"The instance has no message {message_id!r}: it never sent one with that id, "
+            "or its history is no longer kept (an instance keeps its last 20 messages, "
+            "and older ones for 7 days after they end).",
+            code=code,
+            retryable=False,
+        )
+
+
+class MessageNotRetryableError(AgentOutboxError):
+    """``retry`` on a message that can't be retried: Queued, Sending,
+    Delivered, or Undeliverable for a reason other than ``no_destination``.
+    ``status`` is the message's status. Not retryable.
+    """
+
+    code = "MESSAGE_NOT_RETRYABLE"
+
+    def __init__(self, message_id: str, status: str) -> None:
+        self.message_id = message_id
+        self.status = status
+        super().__init__(
+            f"Message {message_id!r} is {status} and can't be retried. Only a failed or "
+            "partly failed message, or an undeliverable one with no destination, can be.",
+            retryable=False,
+        )
+
+
 class AgentEventError(AGNT5Error):
     """A timer, cron or event request the runtime refused.
 
