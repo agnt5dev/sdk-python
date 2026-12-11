@@ -446,3 +446,146 @@ def instance_context(state_engine):
         )
 
     return make
+
+
+# -- Keyed agents' file memory ------------------------------------------------
+
+
+class ScriptedMemoryModel:
+    """A model that answers each call from a script of tool calls, then with
+    text, and keeps every request it got. Built lazily so the conftest
+    imports nothing from the SDK at collection time."""
+
+    def __new__(cls, tool_calls=None, *, final_text="done"):
+        from agnt5.lm import GenerateResponse, LanguageModel, TokenUsage
+
+        class _Scripted(LanguageModel):
+            def __init__(self) -> None:
+                self.tool_calls = list(tool_calls or [])
+                self.requests = []
+
+            async def generate(self, request):
+                self.requests.append(request)
+                calls = self.tool_calls.pop(0) if self.tool_calls else None
+                return GenerateResponse(
+                    text=final_text if calls is None else "",
+                    tool_calls=calls,
+                    usage=TokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+                )
+
+            async def stream(self, request):  # pragma: no cover - generate is used
+                raise NotImplementedError
+                yield
+
+        return _Scripted()
+
+
+@pytest.fixture
+def scripted_model():
+    """Make a model that answers from a script of tool calls, then with text."""
+    return ScriptedMemoryModel
+
+
+@pytest.fixture
+def instance_turn(instance_context):
+    """Run code as an instance run of a keyed agent: the worker's instance
+    turn is entered for the context's run and thread, as the executor does
+    for a run that carries inbox items, and left afterwards."""
+    import contextlib
+
+    from agnt5.agent.instance_tools import current_instance_turn, enter_instance_turn
+
+    @contextlib.contextmanager
+    def enter(*, thread_id: str = "thread-1", stamped: bool = True, **context_options):
+        ctx = instance_context(stamped=stamped, **context_options)
+        token = enter_instance_turn(ctx.run_id, thread_id)
+        try:
+            yield ctx
+        finally:
+            current_instance_turn.reset(token)
+
+    return enter
+
+
+class ReplayActivations:
+    """An activation transport that keeps each completed step's output and
+    replays it on the next begin, as the runtime answers a later attempt."""
+
+    def __init__(self):
+        self.outputs = {}
+        self.begun = []
+
+    async def begin(self, request):
+        from agnt5.activation import ActivationDecision, ActivationDecisionKind, activation_id
+
+        aid = activation_id(
+            request.project_id,
+            request.run_id,
+            request.parent_activation_id,
+            request.kind,
+            request.stable_key,
+        )
+        self.begun.append(request.stable_key)
+        if aid in self.outputs:
+            return ActivationDecision(
+                kind=ActivationDecisionKind.REPLAY,
+                activation_id=aid,
+                attempt=1,
+                accepted_journal_offset=2,
+                replay_output=self.outputs[aid],
+            )
+        return ActivationDecision(
+            kind=ActivationDecisionKind.EXECUTE,
+            activation_id=aid,
+            attempt=1,
+            accepted_journal_offset=1,
+            fence_token=b"fence",
+        )
+
+    async def complete(self, **request):
+        from agnt5.activation import ActivationCompletionReceipt
+
+        self.outputs[request["activation_id"]] = request["output"]
+        return ActivationCompletionReceipt(
+            activation_id=request["activation_id"],
+            attempt=request["attempt"],
+            accepted_journal_offset=2,
+        )
+
+    async def fail(self, **request):
+        from agnt5.activation import ActivationFailureReceipt
+
+        return ActivationFailureReceipt(
+            activation_id=request["activation_id"],
+            attempt=request["attempt"],
+            accepted_journal_offset=2,
+            status="FAILED",
+        )
+
+
+@pytest.fixture
+def replay_activations():
+    return ReplayActivations()
+
+
+@pytest.fixture
+def durable_instance_turn(instance_turn, replay_activations):
+    """An instance run whose steps are recorded: each entry is a new attempt
+    of the same run, and steps the earlier attempts completed replay."""
+    import base64
+    import contextlib
+
+    from agnt5.activation import ActivationClient
+
+    @contextlib.contextmanager
+    def enter(**options):
+        with instance_turn(
+            durable_activation_v1="true",
+            activation_artifact_sha256=base64.b64encode(b"a" * 32).decode(),
+            activation_definition_version="v1",
+            **options,
+        ) as ctx:
+            ctx._activation_client = ActivationClient(replay_activations)
+            yield ctx
+
+    return enter

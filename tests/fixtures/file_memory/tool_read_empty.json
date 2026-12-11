@@ -1,0 +1,18 @@
+{
+  "description": "memory_read of an empty file says so (HMEM-14).",
+  "state": [
+    {
+      "key": "memory/notes.md",
+      "value": ""
+    }
+  ],
+  "calls": [
+    {
+      "tool": "memory_read",
+      "arguments": {
+        "path": "memory/notes.md"
+      },
+      "result": "memory/notes.md is empty."
+    }
+  ]
+}

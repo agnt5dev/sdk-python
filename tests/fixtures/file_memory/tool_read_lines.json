@@ -1,0 +1,44 @@
+{
+  "description": "memory_read with offset and limit returns those lines, numbered from 1, and the file's line count; past the end, the count (HMEM-14).",
+  "state": [
+    {
+      "key": "memory/notes.md",
+      "value": "one\ntwo\nthree\nfour\n"
+    }
+  ],
+  "calls": [
+    {
+      "tool": "memory_read",
+      "arguments": {
+        "path": "memory/notes.md",
+        "offset": 2,
+        "limit": 2
+      },
+      "result": "memory/notes.md, lines 2 to 3 of 4:\n2\ttwo\n3\tthree"
+    },
+    {
+      "tool": "memory_read",
+      "arguments": {
+        "path": "memory/notes.md",
+        "offset": 3
+      },
+      "result": "memory/notes.md, lines 3 to 4 of 4:\n3\tthree\n4\tfour"
+    },
+    {
+      "tool": "memory_read",
+      "arguments": {
+        "path": "memory/notes.md",
+        "limit": 1
+      },
+      "result": "memory/notes.md, lines 1 to 1 of 4:\n1\tone"
+    },
+    {
+      "tool": "memory_read",
+      "arguments": {
+        "path": "memory/notes.md",
+        "offset": 9
+      },
+      "result": "memory/notes.md has 4 lines."
+    }
+  ]
+}

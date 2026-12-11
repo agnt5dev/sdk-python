@@ -1,0 +1,113 @@
+"""``MemoryRun``: memory's part of one instance run.
+
+The start step runs before the first model call. It creates the starter
+files a new instance lacks, then reads the loaded block, and is recorded, so
+every attempt and every resume of the run gets the block the first attempt
+read, whatever changed since.
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Any, Dict, List, Optional
+
+from ...exceptions import StateConflictError
+from ...tool import Tool
+from ..timers import _InstanceSteps
+from .block import ListedFile, render_block
+from .config import FileMemory
+from .paths import expand, key_problem
+from .text import memory_instructions
+from .tools import TOOL_NAMES, build_tools
+
+
+class MemoryRun:
+    """Memory for one instance run of an agent declared with ``memory=``."""
+
+    def __init__(self, memory: FileMemory, ctx: Any, *, who: str, thread_id: str) -> None:
+        self.memory = memory
+        self.ctx = ctx
+        self.who = who
+        self.thread_id = thread_id
+        self.roots = memory.memory_roots
+        self.block = ""
+        self.left_out_core = False
+
+    # -- the start step -------------------------------------------------------
+
+    async def start(self) -> None:
+        """Run the start step once per run; a retry or resume gets its record."""
+        recorded = await _InstanceSteps(self.ctx)._recorded(
+            "memory", "start", {"thread_id": self.thread_id}, self._start
+        )
+        self.block = recorded["block"]
+        self.left_out_core = bool(recorded.get("left_out_core"))
+
+    async def _start(self, _step_key: str) -> Dict[str, Any]:
+        # The clock is read once, so every comparison in the step agrees.
+        now = time.time()
+        await self._create_starter_files()
+        block = await self._read_block()
+        return {
+            "block": block.text,
+            "thread_id": self.thread_id,
+            "now": now,
+            "left_out_core": block.left_out_core,
+        }
+
+    async def _create_starter_files(self) -> None:
+        state = self.ctx.state
+        for path, content in self.memory.starter_files.items():
+            if await state.get_entry(path) is not None:
+                continue
+            try:
+                await state.set(path, content, expect_version="new")
+            except StateConflictError:
+                # A value appeared meanwhile; it stays as it is.
+                pass
+
+    def _core_paths(self) -> List[str]:
+        paths = []
+        for path in self.memory.core_files:
+            expanded = expand(path, self.thread_id)
+            # A thread id that isn't a valid key part leaves out the files
+            # named after it, since no file can be kept under it.
+            if key_problem(expanded) is None:
+                paths.append(expanded)
+        return paths
+
+    async def _read_block(self):
+        state = self.ctx.state
+        listing: List[ListedFile] = []
+        for root in self.roots:
+            for info in await state.entries(root):
+                listing.append(ListedFile(info.key, info.size, info.ephemeral))
+        core_paths = self._core_paths()
+        values: Dict[str, Any] = {}
+        for path in core_paths:
+            entry = await state.get_entry(path)
+            if entry is not None:
+                values[path] = entry.value
+        return render_block(
+            thread_id=self.thread_id, core_paths=core_paths, listing=listing, values=values
+        )
+
+    # -- what the run gets ------------------------------------------------------
+
+    def prompt_text(self) -> str:
+        """The memory instructions, then the loaded block."""
+        return memory_instructions(self.memory, who=self.who) + "\n\n" + self.block
+
+    def tools(self) -> List[Tool]:
+        return build_tools(self.roots)
+
+    def owns_tool(self, name: str) -> bool:
+        return name in TOOL_NAMES
+
+
+def current_thread_id() -> Optional[str]:
+    """The thread of the instance run being run, if this is one."""
+    from ..instance_tools import current_instance_turn
+
+    turn = current_instance_turn.get()
+    return None if turn is None else turn.conversation_id

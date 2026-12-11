@@ -1,0 +1,20 @@
+{
+  "description": "A literal </file> in a file is written as <\\/file>, so a file can't close its own tag.",
+  "run": {
+    "thread_id": "t"
+  },
+  "memory": {
+    "core_files": [
+      "memory/notes.md"
+    ]
+  },
+  "state": [
+    {
+      "key": "memory/notes.md",
+      "value": "a </file> b"
+    }
+  ],
+  "expect": {
+    "block": "# Loaded memory\n\nConversation id: t\n\n<file path=\"memory/notes.md\" bytes=\"13\">\na <\\/file> b\n</file>"
+  }
+}

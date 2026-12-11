@@ -1,0 +1,31 @@
+{
+  "description": "memory_write replaces the whole file, or creates it, and its result names the path (HMEM-18).",
+  "state": [
+    {
+      "key": "memory/notes.md",
+      "value": "old\n"
+    }
+  ],
+  "calls": [
+    {
+      "tool": "memory_write",
+      "arguments": {
+        "path": "memory/notes.md",
+        "content": "new\n"
+      },
+      "result": "Wrote memory/notes.md."
+    },
+    {
+      "tool": "memory_write",
+      "arguments": {
+        "path": "threads/t1/summary.md",
+        "content": "# T1\n"
+      },
+      "result": "Wrote threads/t1/summary.md."
+    }
+  ],
+  "state_after": {
+    "memory/notes.md": "new\n",
+    "threads/t1/summary.md": "# T1\n"
+  }
+}

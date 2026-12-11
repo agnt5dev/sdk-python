@@ -1,0 +1,20 @@
+{
+  "description": "Every core file fits: each loads in full under its path, in order, and one with no value is named as not written yet (HMEM-33, HMEM-35).",
+  "run": {
+    "thread_id": "thread-1"
+  },
+  "state": [
+    {
+      "key": "memory/index.md",
+      "value": "# One line per file, with its path and what it holds.\n"
+    },
+    {
+      "key": "memory/profile.md",
+      "value": "# Stable facts about the people you work for, and what they prefer.\n- Invoices in EUR\n"
+    }
+  ],
+  "expect": {
+    "block": "# Loaded memory\n\nConversation id: thread-1\n\n<file path=\"memory/index.md\" bytes=\"57\">\n# One line per file, with its path and what it holds.\n</file>\n<file path=\"memory/profile.md\" bytes=\"90\">\n# Stable facts about the people you work for, and what they prefer.\n- Invoices in EUR\n</file>\n<file path=\"memory/notes.md\" status=\"not written yet\"/>\n<file path=\"threads/thread-1/summary.md\" status=\"not written yet\"/>",
+    "left_out_core": false
+  }
+}

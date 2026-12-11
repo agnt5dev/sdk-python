@@ -1,0 +1,23 @@
+{
+  "description": "memory_edit replaces the one occurrence of old_text, and its result names the path (HMEM-16).",
+  "state": [
+    {
+      "key": "memory/profile.md",
+      "value": "# Stable facts about the people you work for, and what they prefer.\n- Invoices in EUR\n"
+    }
+  ],
+  "calls": [
+    {
+      "tool": "memory_edit",
+      "arguments": {
+        "path": "memory/profile.md",
+        "old_text": "EUR",
+        "new_text": "USD"
+      },
+      "result": "Edited memory/profile.md."
+    }
+  ],
+  "state_after": {
+    "memory/profile.md": "# Stable facts about the people you work for, and what they prefer.\n- Invoices in USD\n"
+  }
+}

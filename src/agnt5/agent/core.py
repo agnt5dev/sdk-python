@@ -359,6 +359,8 @@ class Agent:
         key_name: Optional[str] = None,
         triggers: Optional[Sequence[TriggerSpec]] = None,
         approval_expiry: timedelta = _DEFAULT_APPROVAL_EXPIRY,
+        *,
+        memory: Optional[Any] = None,
     ):
         """Initialize agent.
 
@@ -431,13 +433,19 @@ class Agent:
                 requests is good for, 72 hours by default and at least one
                 minute. A request nobody answers in time expires, and the
                 call returns ``{"error": "expired"}`` to the model.
+            memory: (Preview) A ``FileMemory`` gives the model of each of the
+                agent's instance runs files it keeps in the instance's
+                durable state: six file tools after the agent's own, and the
+                memory instructions and loaded files after its prompt. Needs
+                ``per=``. ``None`` keeps the agent as it is.
 
         Raises:
             ValueError: An unknown ``per``; ``per="resource"`` without
                 ``key_name``, or ``key_name`` with any other ``per``; or a
                 trigger whose ``key`` doesn't fit the agent, such as a
                 ``per="user"`` agent's ``webhook()`` trigger with no
-                ``mapping``.
+                ``mapping``. ``memory`` without ``per``, or a tool, handoff
+                or built-in tool named like one of memory's file tools.
             ConfigurationError: ``approval_expiry`` is under one minute.
             TypeError: ``approval_expiry`` isn't a ``timedelta``.
         """
@@ -581,9 +589,75 @@ class Agent:
                 self.tools[handoff_tool.name] = handoff_tool
                 self.logger.debug(f"Added handoff tool '{handoff_tool.name}'")
 
+        # Checked once every tool is registered, and before the agent is,
+        # so a mistake registers nothing.
+        self.memory = memory
+        if memory is not None:
+            self._check_memory(memory)
+
         # Auto-register agent in registry (similar to Entity auto-registration)
         AgentRegistry.register(self)
         self.logger.debug(f"Auto-registered agent '{self.name}'")
+
+    def _check_memory(self, memory: Any) -> None:
+        from .file_memory import FileMemory
+        from .file_memory.tools import TOOL_NAMES
+
+        if not isinstance(memory, FileMemory):
+            raise TypeError(f"memory must be a FileMemory, not {type(memory).__name__}")
+        if self.per is None:
+            raise ValueError(
+                "memory needs a keyed agent: declare it with per=..., so each instance has "
+                "durable state to keep its files in"
+            )
+        taken = set(self.tools) | built_in_tool_names(self._built_in_tools)
+        for name in TOOL_NAMES:
+            if name in taken:
+                raise ValueError(
+                    f"the tool {name!r} has the name of one of memory's file tools; "
+                    "rename it, or declare the agent without memory"
+                )
+
+    async def _start_memory(self, context: Any) -> Optional[Any]:
+        """Memory's part of this run, started, or ``None`` when memory doesn't
+        act: no ``memory=``, or a run that isn't this agent's own instance
+        run with durable state."""
+        if self.memory is None:
+            return None
+        from .file_memory.run import MemoryRun, current_thread_id
+
+        thread_id = current_thread_id()
+        metadata = getattr(context, "_trace_metadata", None) or {}
+        # A run whose state isn't durable would keep the files for one run
+        # only, so memory waits for the durable stamp.
+        if thread_id is None or not is_durable_run(metadata):
+            return None
+        if not _runs_own_instance(context, self.name):
+            return None
+        from .file_memory.text import who_for
+
+        memory_run = MemoryRun(
+            self.memory, context, who=who_for(self.per, self.key_name), thread_id=thread_id
+        )
+        await memory_run.start()
+        return memory_run
+
+    def _tools_for_run(self, memory_run: Optional[Any]) -> Dict[str, Tool]:
+        """The tools the model gets in this run: the agent's own, then
+        memory's file tools in an instance run with memory."""
+        if memory_run is None:
+            return self.tools
+        tools = dict(self.tools)
+        for memory_tool in memory_run.tools():
+            tools[memory_tool.name] = memory_tool
+        return tools
+
+    def _tool_result_text(self, tool_name: str, result: Any, memory_run: Optional[Any]) -> str:
+        """The text the model reads for a tool's result. A memory tool's
+        result is already the text, so it isn't JSON-encoded."""
+        if memory_run is not None and memory_run.owns_tool(tool_name) and isinstance(result, str):
+            return result
+        return _serialize_tool_result(result)
 
     @property
     def cumulative_cost_usd(self) -> float:
@@ -901,7 +975,9 @@ class Agent:
             return active.activation_id
         return generate_cid()
 
-    def _emits_tool_lifecycle(self, context: Any, tool_name: str) -> bool:
+    def _emits_tool_lifecycle(
+        self, context: Any, tool_name: str, tools: Optional[Dict[str, Tool]] = None
+    ) -> bool:
         """Whether the agent loop emits tool_call.* for this tool.
 
         A tool that runs through a TOOL activation is journaled by the runtime;
@@ -909,7 +985,7 @@ class Agent:
         them to the platform.
         """
 
-        tool = self.tools.get(tool_name)
+        tool = (self.tools if tools is None else tools).get(tool_name)
         return tool is None or not tool._activation_enabled(context)
 
     def _render_prompt(
@@ -937,12 +1013,18 @@ class Agent:
 
         return rendered
 
-    def _compose_system_prompt(self, context_vars: Optional[Dict[str, Any]] = None) -> str:
+    def _compose_system_prompt(
+        self,
+        context_vars: Optional[Dict[str, Any]] = None,
+        *,
+        memory_text: Optional[str] = None,
+    ) -> str:
         """Render instructions and append the on-demand skills catalog.
 
         Single choke point for system-prompt assembly so every request path
         carries the same context. The catalog is empty for skill-less agents,
-        leaving their prompt byte-for-byte unchanged.
+        leaving their prompt byte-for-byte unchanged. ``memory_text``, in an
+        instance run with memory, comes last.
         """
         rendered = self._render_prompt(self.instructions, context_vars)
         blocks = [rendered]
@@ -950,6 +1032,8 @@ class Agent:
             blocks.append(self._agents_md_guidance)
         if self._skills_catalog:
             blocks.append(self._skills_catalog)
+        if memory_text:
+            blocks.append(memory_text)
         return "\n\n".join(blocks)
 
     def _detect_memory_scope(
@@ -1312,6 +1396,11 @@ class Agent:
                 yield before_agent_result
                 return
 
+            # Memory's start step, before the first model call: its tools
+            # and prompt text for this run, or none.
+            memory_run = await self._start_memory(context)
+            run_tools = self._tools_for_run(memory_run)
+
             # Build conversation messages
             messages: List[Message] = []
 
@@ -1366,7 +1455,9 @@ class Agent:
                 import time as _time
 
                 # Render system prompt
-                rendered_instructions = self._compose_system_prompt(prompt_context)
+                rendered_instructions = self._compose_system_prompt(
+                    prompt_context, memory_text=memory_run.prompt_text() if memory_run else None
+                )
 
                 # Reasoning loop
                 for iteration in range(self.max_iterations):
@@ -1394,7 +1485,7 @@ class Agent:
                             description=tool.description,
                             parameters=tool.input_schema,
                         )
-                        for tool in self.tools.values()
+                        for tool in run_tools.values()
                     ]
 
                     # Build request
@@ -1546,7 +1637,7 @@ class Agent:
                             # A tool that runs through a TOOL activation is
                             # journaled by the runtime; only yield to stream
                             # consumers in that case.
-                            emit_tool_lifecycle = self._emits_tool_lifecycle(context, tool_name)
+                            emit_tool_lifecycle = self._emits_tool_lifecycle(context, tool_name, run_tools)
                             tool_started_event = ToolCallStarted(
                                 name=tool_name,
                                 correlation_id=tool_correlation_id,
@@ -1566,7 +1657,7 @@ class Agent:
 
                             try:
                                 tool_args = json.loads(tool_args_str)
-                                tool = self.tools.get(tool_name)
+                                tool = run_tools.get(tool_name)
 
                                 if not tool:
                                     result_text = f"Error: Tool '{tool_name}' not found"
@@ -1668,7 +1759,7 @@ class Agent:
                                         yield agent_result
                                         return
 
-                                    result_text = _serialize_tool_result(result)
+                                    result_text = self._tool_result_text(tool_name, result, memory_run)
 
                                 tool_results.append({
                                     "tool": tool_name,
@@ -2373,6 +2464,10 @@ class Agent:
             # Set context after the start ACK for propagation to tools and LM calls.
             token = set_current_context(context)
             try:
+                # Memory's start step, before the first model call.
+                memory_run = await self._start_memory(context)
+                run_tools = self._tools_for_run(memory_run)
+
                 # Build conversation messages
                 messages: List[Message] = []
 
@@ -2416,7 +2511,10 @@ class Agent:
                     # The caller (run()) yields Event.agent_started which the worker processes
 
                     # Render system prompt with context variables
-                    rendered_instructions = self._compose_system_prompt(prompt_context)
+                    rendered_instructions = self._compose_system_prompt(
+                        prompt_context,
+                        memory_text=memory_run.prompt_text() if memory_run else None,
+                    )
                     if prompt_context:
                         self.logger.debug(f"Rendered system prompt with {len(prompt_context)} context variables")
 
@@ -2448,7 +2546,7 @@ class Agent:
                                 description=tool.description,
                                 parameters=tool.input_schema,
                             )
-                            for tool in self.tools.values()
+                            for tool in run_tools.values()
                         ]
 
                         # Convert messages to dict format for lm.generate()
@@ -2529,7 +2627,7 @@ class Agent:
                                 # Generate correlation ID for this tool call
                                 tool_correlation_id = f"tool-{secrets.token_hex(5)}"
                                 tool_start_time = _time.time()
-                                emit_tool_lifecycle = self._emits_tool_lifecycle(context, tool_name)
+                                emit_tool_lifecycle = self._emits_tool_lifecycle(context, tool_name, run_tools)
 
                                 # Emit tool call started event
                                 self.logger.debug(f" Tool call started: {tool_name}, context={context is not None}, correlation_id={tool_correlation_id}")
@@ -2552,7 +2650,7 @@ class Agent:
                                     tool_args = json.loads(tool_args_str)
 
                                     # Get tool
-                                    tool = self.tools.get(tool_name)
+                                    tool = run_tools.get(tool_name)
                                     if not tool:
                                         result_text = f"Error: Tool '{tool_name}' not found"
                                     else:
@@ -2605,7 +2703,7 @@ class Agent:
                                                 handoff_metadata=result,
                                             )
 
-                                        result_text = _serialize_tool_result(result)
+                                        result_text = self._tool_result_text(tool_name, result, memory_run)
 
                                     tool_results.append(
                                         {"tool": tool_name, "result": result_text, "error": None}
@@ -2942,6 +3040,14 @@ class Agent:
         # Set agent as parent for iteration events (no agent.started emit since this is a continuation)
         original_agent_parent = context.set_as_parent(agent_correlation_id)
 
+        # Memory's start step is recorded, so a resumed run gets the block
+        # its first attempt read.
+        memory_run = await self._start_memory(context)
+        run_tools = self._tools_for_run(memory_run)
+        system_prompt = self._compose_system_prompt(
+            memory_text=memory_run.prompt_text() if memory_run else None
+        )
+
         # Prepare tool definitions
         tool_defs = [
             ToolDefinition(
@@ -2949,7 +3055,7 @@ class Agent:
                 description=tool.description or f"Tool: {name}",
                 parameters=tool.input_schema if hasattr(tool, "input_schema") else {},
             )
-            for name, tool in self.tools.items()
+            for name, tool in run_tools.items()
         ]
 
         # Main iteration loop (continue from specified iteration)
@@ -2958,7 +3064,7 @@ class Agent:
 
             request = GenerateRequest(
                 model=self.model if self._language_model is None else "mock-model",
-                system_prompt=self._compose_system_prompt(),
+                system_prompt=system_prompt,
                 messages=messages,
                 tools=tool_defs if tool_defs else [],
             )
@@ -3005,7 +3111,7 @@ class Agent:
                         tool_args = json.loads(tool_args_str)
 
                         # Get tool
-                        tool = self.tools.get(tool_name)
+                        tool = run_tools.get(tool_name)
                         if not tool:
                             result_text = f"Error: Tool '{tool_name}' not found"
                         else:
@@ -3041,7 +3147,7 @@ class Agent:
                                     handoff_metadata=result,
                                 )
 
-                            result_text = _serialize_tool_result(result)
+                            result_text = self._tool_result_text(tool_name, result, memory_run)
 
                         tool_results.append(
                             {"tool": tool_name, "result": result_text, "error": None}
