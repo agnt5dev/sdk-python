@@ -48,7 +48,15 @@ def event_content(key: str) -> dict:
 
 
 def is_memory_event(item: Any) -> bool:
-    """Whether an inbox item is an event of memory's cron or timer."""
+    """Whether an inbox item is an event of memory's cron or timer.
+
+    A fired cron or timer event doesn't carry the key that set it yet, so
+    memory tells its own by what it can see. A cron's event arrives on the
+    "cron" channel, on a thread the runtime names for the cron and the
+    occurrence (``cron:agnt5-memory-consolidate:...``). A timer's arrives as
+    a "followup" on the thread that set it, so only the key in its content
+    marks it. Once fired events carry their key, that key alone decides.
+    """
     if not isinstance(item, Mapping):
         return False
     content = item.get("content")
