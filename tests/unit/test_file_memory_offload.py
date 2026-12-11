@@ -231,3 +231,28 @@ async def test_a_string_result_is_saved_with_its_lines(state_engine, instance_co
     pointer = await offloader.tool_result("lookup", "c2", rows)
     key = pointer.split("saved to ")[1].split(". ")[0]
     assert state_engine.run(RUN)["ephemeral"][key] == rows
+
+
+async def test_custom_roots_still_reach_offloaded_results(scripted_model, instance_turn):
+    # A layout whose roots leave out offload/ keeps offloading on, so the
+    # model must be able to read what its pointers name.
+    custom = {"roots": ("memory/", "threads/"), "starter_files": {}, "core_files": ()}
+    assert FileMemory(**custom).memory_roots == ("memory/", "threads/", "outside/", "offload/")
+    model = scripted_model([[call("c1", "lookup", order_id="4412")]])
+    with instance_turn() as ctx:
+        await agent_with_lookup(model, 50_000, **custom).run("hello", context=ctx)
+        pointer = tool_message(model.requests[1], "c1")
+        key = pointer.split("saved to ")[1].split(". ")[0]
+        from agnt5.agent.file_memory.run import MemoryRun
+
+        run = MemoryRun(FileMemory(**custom), ctx, who="the user", thread_id="thread-1")
+        read = next(t for t in run.tools() if t.name == "memory_read")
+        text = await read.handler(ctx, path=key, offset=1, limit=1)
+    assert text.startswith(f"{key}, lines 1 to 1")
+
+
+def test_with_offloading_off_custom_roots_stay_as_given():
+    memory = FileMemory(
+        roots=("memory/", "threads/"), starter_files={}, core_files=(), offload=None
+    )
+    assert memory.memory_roots == ("memory/", "threads/", "outside/")

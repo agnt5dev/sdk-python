@@ -69,5 +69,7 @@ def test_the_defaults_and_a_custom_layout_pass():
 
 
 def test_outside_is_always_a_root():
-    assert FileMemory(roots=("notes/",)).memory_roots == ("notes/", "outside/")
+    assert FileMemory(roots=("notes/",), offload=None).memory_roots == ("notes/", "outside/")
+    # While offloading is on, the model can read what a pointer names.
+    assert FileMemory(roots=("notes/",)).memory_roots == ("notes/", "outside/", "offload/")
     assert FileMemory().memory_roots == ("memory/", "threads/", "outside/", "offload/")

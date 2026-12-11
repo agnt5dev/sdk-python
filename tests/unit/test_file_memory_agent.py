@@ -323,7 +323,7 @@ def test_the_workers_registration_says_the_agent_has_memory(scripted_model):
     )
     metadata = _instance_metadata(agent)
     assert json.loads(metadata["memory"]) == {
-        "roots": ["notes/", "outside/"],
+        "roots": ["notes/", "outside/", "offload/"],
         "consolidation_cron": "0 4 * * 1",
     }
     AgentRegistry.clear()

@@ -34,7 +34,9 @@ DEFAULT_CORE_FILES: Sequence[str] = (
 #: model must be able to read it.
 OUTSIDE_ROOT = "outside/"
 
-DEFAULT_ROOTS: Sequence[str] = ("memory/", "threads/", OUTSIDE_ROOT, "offload/")
+OFFLOAD_ROOT = "offload/"
+
+DEFAULT_ROOTS: Sequence[str] = ("memory/", "threads/", OUTSIDE_ROOT, OFFLOAD_ROOT)
 
 
 # The cron grammar agent instance crons take: five fields of numbers, "*",
@@ -175,7 +177,7 @@ class FileMemory:
         core_files: The files the loaded block holds, in order.
             ``{thread_id}`` is the run's thread id. ``()`` loads no file.
         roots: The key prefixes the file tools reach. ``outside/`` is
-            always added.
+            always added, and ``offload/`` while offloading is on.
         budget_tokens: The loaded block's budget, counted as one token per
             4 bytes of UTF-8.
         consolidation: The consolidation schedule and model. ``None`` sets
@@ -255,6 +257,12 @@ class FileMemory:
 
     @property
     def memory_roots(self) -> tuple:
-        """The roots the tools reach, ``outside/`` included, in order."""
+        """The roots the tools reach, in order: the given ones, then
+        ``outside/``, then ``offload/`` while offloading is on, since the
+        model must be able to read what a pointer names."""
         roots = tuple(self.roots)
-        return roots if OUTSIDE_ROOT in roots else roots + (OUTSIDE_ROOT,)
+        if OUTSIDE_ROOT not in roots:
+            roots += (OUTSIDE_ROOT,)
+        if self.offload is not None and OFFLOAD_ROOT not in roots:
+            roots += (OFFLOAD_ROOT,)
+        return roots
