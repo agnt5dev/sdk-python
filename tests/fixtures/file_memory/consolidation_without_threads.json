@@ -1,0 +1,16 @@
+{
+  "description": "Without a threads/ root, the step about conversation summaries is left out and the rest renumbered (HMEM-58).",
+  "memory": {
+    "roots": [
+      "memory/"
+    ],
+    "core_files": [
+      "memory/index.md",
+      "memory/profile.md",
+      "memory/notes.md"
+    ]
+  },
+  "expect": {
+    "consolidation_instructions": "# Consolidation\n\nThis is a consolidation run. No one is waiting for a reply, and you have only the memory tools. Make memory smaller, correct and easy to use:\n\n1. Read memory/index.md and the files it lists.\n2. Merge notes that say the same thing into one.\n3. Remove facts that are stale, or that newer notes contradict. When two notes disagree, keep the newer one.\n4. Keep memory/profile.md to stable facts about the people you work for and what they prefer.\n5. Rewrite memory/index.md with one line for each file: its path and what it holds.\n\nLeave untrusted files alone: they are deleted on their own. Don't add facts that aren't already in memory. When you're done, reply with one line saying what you changed."
+  }
+}

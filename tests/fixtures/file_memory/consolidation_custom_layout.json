@@ -1,0 +1,17 @@
+{
+  "description": "Without memory/index.md and memory/profile.md, the steps that name them are left out (HMEM-58).",
+  "memory": {
+    "roots": [
+      "notes/"
+    ],
+    "starter_files": {
+      "notes/main.md": "# Main notes\n"
+    },
+    "core_files": [
+      "notes/main.md"
+    ]
+  },
+  "expect": {
+    "consolidation_instructions": "# Consolidation\n\nThis is a consolidation run. No one is waiting for a reply, and you have only the memory tools. Make memory smaller, correct and easy to use:\n\n1. Merge notes that say the same thing into one.\n2. Remove facts that are stale, or that newer notes contradict. When two notes disagree, keep the newer one.\n\nLeave untrusted files alone: they are deleted on their own. Don't add facts that aren't already in memory. When you're done, reply with one line saying what you changed."
+  }
+}

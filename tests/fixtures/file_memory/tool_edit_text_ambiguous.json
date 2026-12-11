@@ -1,0 +1,27 @@
+{
+  "description": "memory_edit whose old_text appears more than once changes nothing, and gives the count (HMEM-25).",
+  "state": [
+    {
+      "key": "memory/notes.md",
+      "value": "# What you learned: corrections, facts and decisions.\n- Ships from Berlin\n- Ships from Berlin\n"
+    }
+  ],
+  "calls": [
+    {
+      "tool": "memory_edit",
+      "arguments": {
+        "path": "memory/notes.md",
+        "old_text": "Berlin",
+        "new_text": "Hamburg"
+      },
+      "answer": {
+        "reason": "text_ambiguous",
+        "message": "the text to replace occurs 2 times in \"memory/notes.md\"; it must occur once"
+      },
+      "result": "The text to replace appears 2 times in memory/notes.md. Include more of the surrounding text so it appears once. Nothing changed."
+    }
+  ],
+  "state_after": {
+    "memory/notes.md": "# What you learned: corrections, facts and decisions.\n- Ships from Berlin\n- Ships from Berlin\n"
+  }
+}

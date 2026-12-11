@@ -1,0 +1,43 @@
+{
+  "description": "memory_edit and memory_append of a value that isn't text change nothing, and point to memory_write (HMEM-27).",
+  "state": [
+    {
+      "key": "memory/prefs.json",
+      "value": {
+        "currency": "EUR"
+      }
+    }
+  ],
+  "calls": [
+    {
+      "tool": "memory_edit",
+      "arguments": {
+        "path": "memory/prefs.json",
+        "old_text": "EUR",
+        "new_text": "USD"
+      },
+      "answer": {
+        "reason": "not_text",
+        "message": "the value of \"memory/prefs.json\" isn't text, so it can't be edited or appended to"
+      },
+      "result": "memory/prefs.json isn't text, so it can't be edited or appended to. Use memory_write to replace it. Nothing changed."
+    },
+    {
+      "tool": "memory_append",
+      "arguments": {
+        "path": "memory/prefs.json",
+        "text": "more"
+      },
+      "answer": {
+        "reason": "not_text",
+        "message": "the value of \"memory/prefs.json\" isn't text, so it can't be edited or appended to"
+      },
+      "result": "memory/prefs.json isn't text, so it can't be edited or appended to. Use memory_write to replace it. Nothing changed."
+    }
+  ],
+  "state_after": {
+    "memory/prefs.json": {
+      "currency": "EUR"
+    }
+  }
+}

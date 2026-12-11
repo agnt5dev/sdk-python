@@ -1268,11 +1268,21 @@ class ExecutorMixin:
 
         async def execute(ctx: AgentContext, input_dict: dict, req: Any):
             # A per-user agent's turn: its tools can schedule follow-ups in it.
+            message_input = input_dict
             if isinstance(input_dict.get("inbox_items"), list):
                 from ..agent.instance_tools import enter_instance_turn
 
-                enter_instance_turn(ctx.run_id, str(input_dict.get("conversation_id") or ""))
-            user_message = _agent_user_message(input_dict)
+                enter_instance_turn(
+                    ctx.run_id,
+                    str(input_dict.get("conversation_id") or ""),
+                    items=input_dict["inbox_items"],
+                )
+                if not input_dict.get("message"):
+                    # An event too large for the prompt reaches the model as a
+                    # pointer; the run's recorded input keeps it whole.
+                    items = await agent._offload_items(ctx, input_dict["inbox_items"])
+                    message_input = {**input_dict, "inbox_items": items}
+            user_message = _agent_user_message(message_input)
             if not user_message:
                 raise ValueError(_agent_missing_message_error(input_dict))
 

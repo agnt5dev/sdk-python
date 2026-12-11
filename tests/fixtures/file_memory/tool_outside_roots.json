@@ -1,0 +1,60 @@
+{
+  "description": "A file tool call whose path isn't under a memory root reads and changes nothing, and its result names the roots (HMEM-13).",
+  "state": [
+    {
+      "key": "orders/4412",
+      "value": "kept"
+    }
+  ],
+  "calls": [
+    {
+      "tool": "memory_read",
+      "arguments": {
+        "path": "orders/4412"
+      },
+      "result": "orders/4412 isn't in your memory. Paths start with one of: memory/, threads/, outside/, offload/. Nothing changed."
+    },
+    {
+      "tool": "memory_edit",
+      "arguments": {
+        "path": "orders/4412",
+        "old_text": "kept",
+        "new_text": "gone"
+      },
+      "result": "orders/4412 isn't in your memory. Paths start with one of: memory/, threads/, outside/, offload/. Nothing changed."
+    },
+    {
+      "tool": "memory_append",
+      "arguments": {
+        "path": "orders/4412",
+        "text": "x"
+      },
+      "result": "orders/4412 isn't in your memory. Paths start with one of: memory/, threads/, outside/, offload/. Nothing changed."
+    },
+    {
+      "tool": "memory_write",
+      "arguments": {
+        "path": "orders/4412",
+        "content": "x"
+      },
+      "result": "orders/4412 isn't in your memory. Paths start with one of: memory/, threads/, outside/, offload/. Nothing changed."
+    },
+    {
+      "tool": "memory_list",
+      "arguments": {
+        "prefix": "orders/4412"
+      },
+      "result": "orders/4412 isn't in your memory. Paths start with one of: memory/, threads/, outside/, offload/. Nothing changed."
+    },
+    {
+      "tool": "memory_delete",
+      "arguments": {
+        "path": "orders/4412"
+      },
+      "result": "orders/4412 isn't in your memory. Paths start with one of: memory/, threads/, outside/, offload/. Nothing changed."
+    }
+  ],
+  "state_after": {
+    "orders/4412": "kept"
+  }
+}

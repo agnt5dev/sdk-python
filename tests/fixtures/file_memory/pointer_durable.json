@@ -1,0 +1,37 @@
+{
+  "description": "With Offload(durable=True) the result is a durable value, and the pointer names its version and says it is kept (HMEM-76, trusted case).",
+  "memory": {
+    "offload": {
+      "durable": true
+    }
+  },
+  "run": {
+    "run_id": "61676e35-0100-8000-8000-0000000000a1"
+  },
+  "state": [
+    {
+      "key": "memory/notes.md",
+      "value": "n"
+    }
+  ],
+  "offloads": [
+    {
+      "tool": "lookup",
+      "tool_call_id": "call_1",
+      "text": {
+        "repeat": "0123456789abcdef\n",
+        "times": 1200
+      },
+      "pointer": "The result of lookup was 20,400 bytes, too large to show here, so it was saved to offload/lookup-5d371d492e6a (version 2). It is kept. Read it with memory_read; offset and limit read it in parts. It starts:\n\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123"
+    }
+  ],
+  "saved": {
+    "offload/lookup-5d371d492e6a": {
+      "text": {
+        "repeat": "0123456789abcdef\n",
+        "times": 1200
+      },
+      "ephemeral": false
+    }
+  }
+}

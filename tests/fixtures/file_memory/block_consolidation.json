@@ -1,0 +1,17 @@
+{
+  "description": "A consolidation run's block marks the run and loads no conversation's files (HMEM-34).",
+  "run": {
+    "thread_id": "cron:agnt5-memory-consolidate:2026-12-13T03:00:00Z",
+    "consolidation": true
+  },
+  "state": [
+    {
+      "key": "memory/index.md",
+      "value": "# One line per file, with its path and what it holds.\n"
+    }
+  ],
+  "expect": {
+    "block": "# Loaded memory\n\nConversation id: cron:agnt5-memory-consolidate:2026-12-13T03:00:00Z (consolidation)\n\n<file path=\"memory/index.md\" bytes=\"57\">\n# One line per file, with its path and what it holds.\n</file>\n<file path=\"memory/profile.md\" status=\"not written yet\"/>\n<file path=\"memory/notes.md\" status=\"not written yet\"/>",
+    "left_out_core": false
+  }
+}

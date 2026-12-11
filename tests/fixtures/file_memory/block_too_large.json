@@ -1,0 +1,27 @@
+{
+  "description": "A core file that would take the block past the budget isn't loaded, and is named as too large to read with memory_read; later core files that fit still load (HMEM-38, HMEM-39).",
+  "memory": {
+    "budget_tokens": 120
+  },
+  "run": {
+    "thread_id": "thread-1"
+  },
+  "state": [
+    {
+      "key": "memory/index.md",
+      "value": "# One line per file, with its path and what it holds.\n"
+    },
+    {
+      "key": "memory/profile.md",
+      "value": "# Stable facts about the people you work for, and what they prefer.\n- xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"
+    },
+    {
+      "key": "memory/notes.md",
+      "value": "# What you learned: corrections, facts and decisions.\n- EUR\n"
+    }
+  ],
+  "expect": {
+    "block": "# Loaded memory\n\nConversation id: thread-1\n\n<file path=\"memory/index.md\" bytes=\"57\">\n# One line per file, with its path and what it holds.\n</file>\n<file path=\"memory/profile.md\" bytes=\"375\" status=\"not loaded: too large for this prompt; read it with memory_read\"/>\n<file path=\"memory/notes.md\" bytes=\"64\">\n# What you learned: corrections, facts and decisions.\n- EUR\n</file>\n<file path=\"threads/thread-1/summary.md\" status=\"not written yet\"/>",
+    "left_out_core": true
+  }
+}

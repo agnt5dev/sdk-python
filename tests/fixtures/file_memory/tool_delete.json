@@ -1,0 +1,26 @@
+{
+  "description": "memory_delete removes the file; deleting one that doesn't exist changes nothing and says so (HMEM-20).",
+  "state": [
+    {
+      "key": "memory/topics/old.md",
+      "value": "x"
+    }
+  ],
+  "calls": [
+    {
+      "tool": "memory_delete",
+      "arguments": {
+        "path": "memory/topics/old.md"
+      },
+      "result": "Deleted memory/topics/old.md."
+    },
+    {
+      "tool": "memory_delete",
+      "arguments": {
+        "path": "memory/topics/old.md"
+      },
+      "result": "memory/topics/old.md doesn't exist, so nothing was deleted."
+    }
+  ],
+  "state_after": {}
+}

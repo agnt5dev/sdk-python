@@ -1,0 +1,31 @@
+{
+  "description": "memory_append adds text at the end, or creates the file with it, and its result names the path (HMEM-17).",
+  "state": [
+    {
+      "key": "memory/notes.md",
+      "value": "a\n"
+    }
+  ],
+  "calls": [
+    {
+      "tool": "memory_append",
+      "arguments": {
+        "path": "memory/notes.md",
+        "text": "b\n"
+      },
+      "result": "Appended to memory/notes.md."
+    },
+    {
+      "tool": "memory_append",
+      "arguments": {
+        "path": "memory/topics/x.md",
+        "text": "new\n"
+      },
+      "result": "Appended to memory/topics/x.md."
+    }
+  ],
+  "state_after": {
+    "memory/notes.md": "a\nb\n",
+    "memory/topics/x.md": "new\n"
+  }
+}

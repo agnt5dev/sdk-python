@@ -6,6 +6,7 @@ Supports functions, entities, workflows, agents, and tools.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from typing import Any, Literal
 
@@ -109,6 +110,17 @@ def _instance_metadata(agent: Any) -> dict[str, str]:
         metadata["per"] = agent.per
     if getattr(agent, "key_name", None):
         metadata["key_name"] = agent.key_name
+    memory = getattr(agent, "memory", None)
+    if memory is not None:
+        # Studio shows an agent with memory its files and consolidation
+        # panel. Metadata values are strings, so this one is JSON.
+        consolidation = memory.consolidation
+        metadata["memory"] = json.dumps(
+            {
+                "roots": list(memory.memory_roots),
+                "consolidation_cron": consolidation.cron if consolidation else None,
+            }
+        )
     return metadata
 
 

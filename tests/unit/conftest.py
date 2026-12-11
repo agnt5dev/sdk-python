@@ -270,9 +270,9 @@ class FakeStateEngine:
         op, key = request["op"], request["key"]
 
         def answer(outcome, *, reason=None, value_version=None, current_version=None,
-                   limit=None, ephemeral=False, landed=key):
+                   limit=None, ephemeral=False, landed=key, message=None):
             return SimpleNamespace(
-                outcome=outcome, reason=reason, message=reason or "", key=landed,
+                outcome=outcome, reason=reason, message=message or reason or "", key=landed,
                 value_version=value_version, state_version=self.state_version,
                 current_version=current_version, limit=limit, ephemeral=ephemeral,
                 offset=self.offset,
@@ -330,7 +330,11 @@ class FakeStateEngine:
             if found == 0:
                 return refused("text_not_found")
             if found > 1:
-                return refused("text_ambiguous")
+                # The runtime's message carries the count, as memory's result does.
+                return refused(
+                    "text_ambiguous",
+                    message=f"the text to replace occurs {found} times in {key!r}; it must occur once",
+                )
             new = current.replace(request["old_text"], request["new_text"], 1)
         elif op == "append":
             if has_value and not isinstance(current, str):
@@ -341,7 +345,11 @@ class FakeStateEngine:
 
         size = len(json.dumps(new, separators=(",", ":")))
         if size > self.VALUE_LIMIT:
-            return refused("value_limit", limit="value_limit")
+            return refused(
+                "value_limit", limit="value_limit",
+                message=f"the value for {key!r} would be {size} bytes, past the value limit "
+                f"of {self.VALUE_LIMIT} bytes",
+            )
         if ephemeral:
             ephemeral_values[key] = new
             run["count"] += 1
@@ -388,9 +396,83 @@ class FakeStateEngine:
         )
 
 
+class FakeSchedules:
+    """An agent instance's crons and timers, as the runtime keeps them,
+    behind the native worker's calls. ``cron_answer`` is the next cron
+    set's answer, or the error it raises; ``timer_error`` the next timer
+    set's error."""
+
+    def __init__(self) -> None:
+        self.crons: dict = {}
+        self.timers: dict = {}
+        self.calls: list = []
+        self.cron_answer = None
+        self.timer_error = None
+
+    @staticmethod
+    def _native_cron(run_id, key, cron, timezone, content, thread_id, missed, version):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            key=key, cron=cron, timezone=timezone, content=content, thread_id=thread_id,
+            missed=missed, version=version, next_occurrence_ns=None, last_fired_ns=None,
+            set_by_run_id=run_id, set_at_ns=0, state="active",
+        )
+
+    async def set_instance_cron_async(
+        self, run_id, metadata, key, cron, timezone, content, thread_id, missed, step_key
+    ):
+        import json
+        from types import SimpleNamespace
+
+        self.calls.append(("cron_set", key, cron, timezone, json.loads(content), thread_id, missed))
+        if self.cron_answer is not None:
+            answer, self.cron_answer = self.cron_answer, None
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+        current = self.crons.get(key)
+        version = 1 if current is None else current.version + 1
+        native = self._native_cron(run_id, key, cron, timezone, bytes(content), thread_id,
+                                   missed, version)
+        self.crons[key] = native
+        return SimpleNamespace(outcome="set", cron=native, reason=None, limit=None,
+                               size_bytes=None, limit_bytes=None)
+
+    async def cancel_instance_cron_async(self, run_id, metadata, key, step_key):
+        from types import SimpleNamespace
+
+        self.calls.append(("cron_cancel", key))
+        native = self.crons.pop(key, None)
+        return SimpleNamespace(outcome="not_found" if native is None else "cancelled", cron=native)
+
+    async def list_instance_crons_async(self, run_id, metadata):
+        self.calls.append(("cron_list",))
+        return list(self.crons.values())
+
+    async def set_instance_timer_async(
+        self, run_id, metadata, key, delay_ms, content, step_key, thread_id
+    ):
+        import json
+        from types import SimpleNamespace
+
+        self.calls.append(("timer_set", key, delay_ms, json.loads(content), thread_id))
+        if self.timer_error is not None:
+            error, self.timer_error = self.timer_error, None
+            raise error
+        native = SimpleNamespace(
+            timer_id=f"timer-{len(self.calls)}", key=key, state="pending", due_at_ns=delay_ms,
+            thread_id=thread_id, content=content, set_at_ns=0, set_by_run_id=run_id,
+            event_id=None, taken_by_run_id=None,
+        )
+        self.timers[key] = native
+        return native
+
+
 class FakeStateWorker:
-    """A native worker whose instance-state calls go to a ``FakeStateEngine``
-    and whose event calls do nothing."""
+    """A native worker whose instance-state calls go to a ``FakeStateEngine``,
+    whose cron and timer calls go to the engine's ``schedules`` when it has
+    them, and whose other event calls do nothing."""
 
     def __init__(self, engine: FakeStateEngine) -> None:
         self.engine = engine
@@ -400,6 +482,9 @@ class FakeStateWorker:
         self.instance_state_history_async = engine.instance_state_history_async
 
     def __getattr__(self, name):
+        schedules = getattr(self.engine, "schedules", None)
+        if schedules is not None and hasattr(schedules, name):
+            return getattr(schedules, name)
         if name.endswith("_async"):
 
             async def ignored(*_args, **_kwargs):
@@ -412,6 +497,13 @@ class FakeStateWorker:
 @pytest.fixture
 def state_engine() -> FakeStateEngine:
     return FakeStateEngine()
+
+
+@pytest.fixture
+def schedules(state_engine) -> "FakeSchedules":
+    """Give the fake worker crons and timers, and return them."""
+    state_engine.schedules = FakeSchedules()
+    return state_engine.schedules
 
 
 @pytest.fixture
@@ -446,3 +538,148 @@ def instance_context(state_engine):
         )
 
     return make
+
+
+# -- Keyed agents' file memory ------------------------------------------------
+
+
+class ScriptedMemoryModel:
+    """A model that answers each call from a script of tool calls, then with
+    text, and keeps every request it got. Built lazily so the conftest
+    imports nothing from the SDK at collection time."""
+
+    def __new__(cls, tool_calls=None, *, final_text="done"):
+        from agnt5.lm import GenerateResponse, LanguageModel, TokenUsage
+
+        class _Scripted(LanguageModel):
+            def __init__(self) -> None:
+                self.tool_calls = list(tool_calls or [])
+                self.requests = []
+
+            async def generate(self, request):
+                self.requests.append(request)
+                calls = self.tool_calls.pop(0) if self.tool_calls else None
+                return GenerateResponse(
+                    text=final_text if calls is None else "",
+                    tool_calls=calls,
+                    usage=TokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+                )
+
+            async def stream(self, request):  # pragma: no cover - generate is used
+                raise NotImplementedError
+                yield
+
+        return _Scripted()
+
+
+@pytest.fixture
+def scripted_model():
+    """Make a model that answers from a script of tool calls, then with text."""
+    return ScriptedMemoryModel
+
+
+@pytest.fixture
+def instance_turn(instance_context):
+    """Run code as an instance run of a keyed agent: the worker's instance
+    turn is entered for the context's run and thread, as the executor does
+    for a run that carries inbox items, and left afterwards."""
+    import contextlib
+
+    from agnt5.agent.instance_tools import current_instance_turn, enter_instance_turn
+
+    @contextlib.contextmanager
+    def enter(
+        *, thread_id: str = "thread-1", stamped: bool = True, items=(), **context_options
+    ):
+        ctx = instance_context(stamped=stamped, **context_options)
+        token = enter_instance_turn(ctx.run_id, thread_id, items=items)
+        try:
+            yield ctx
+        finally:
+            current_instance_turn.reset(token)
+
+    return enter
+
+
+class ReplayActivations:
+    """An activation transport that keeps each completed step's output and
+    replays it on the next begin, as the runtime answers a later attempt."""
+
+    def __init__(self):
+        self.outputs = {}
+        self.begun = []
+
+    async def begin(self, request):
+        from agnt5.activation import ActivationDecision, ActivationDecisionKind, activation_id
+
+        aid = activation_id(
+            request.project_id,
+            request.run_id,
+            request.parent_activation_id,
+            request.kind,
+            request.stable_key,
+        )
+        self.begun.append(request.stable_key)
+        if aid in self.outputs:
+            return ActivationDecision(
+                kind=ActivationDecisionKind.REPLAY,
+                activation_id=aid,
+                attempt=1,
+                accepted_journal_offset=2,
+                replay_output=self.outputs[aid],
+            )
+        return ActivationDecision(
+            kind=ActivationDecisionKind.EXECUTE,
+            activation_id=aid,
+            attempt=1,
+            accepted_journal_offset=1,
+            fence_token=b"fence",
+        )
+
+    async def complete(self, **request):
+        from agnt5.activation import ActivationCompletionReceipt
+
+        self.outputs[request["activation_id"]] = request["output"]
+        return ActivationCompletionReceipt(
+            activation_id=request["activation_id"],
+            attempt=request["attempt"],
+            accepted_journal_offset=2,
+        )
+
+    async def fail(self, **request):
+        from agnt5.activation import ActivationFailureReceipt
+
+        return ActivationFailureReceipt(
+            activation_id=request["activation_id"],
+            attempt=request["attempt"],
+            accepted_journal_offset=2,
+            status="FAILED",
+        )
+
+
+@pytest.fixture
+def replay_activations():
+    return ReplayActivations()
+
+
+@pytest.fixture
+def durable_instance_turn(instance_turn, replay_activations):
+    """An instance run whose steps are recorded: each entry is a new attempt
+    of the same run, and steps the earlier attempts completed replay."""
+    import base64
+    import contextlib
+
+    from agnt5.activation import ActivationClient
+
+    @contextlib.contextmanager
+    def enter(**options):
+        with instance_turn(
+            durable_activation_v1="true",
+            activation_artifact_sha256=base64.b64encode(b"a" * 32).decode(),
+            activation_definition_version="v1",
+            **options,
+        ) as ctx:
+            ctx._activation_client = ActivationClient(replay_activations)
+            yield ctx
+
+    return enter

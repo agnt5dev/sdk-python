@@ -1,0 +1,228 @@
+{
+  "description": "The block lists at most 50 other files, sorted by path, then says how many more there are (HMEM-36).",
+  "run": {
+    "thread_id": "thread-1"
+  },
+  "state": [
+    {
+      "key": "memory/index.md",
+      "value": "# One line per file, with its path and what it holds.\n"
+    },
+    {
+      "key": "memory/topics/t00.md",
+      "value": "# Topic 0\n"
+    },
+    {
+      "key": "memory/topics/t01.md",
+      "value": "# Topic 1\n"
+    },
+    {
+      "key": "memory/topics/t02.md",
+      "value": "# Topic 2\n"
+    },
+    {
+      "key": "memory/topics/t03.md",
+      "value": "# Topic 3\n"
+    },
+    {
+      "key": "memory/topics/t04.md",
+      "value": "# Topic 4\n"
+    },
+    {
+      "key": "memory/topics/t05.md",
+      "value": "# Topic 5\n"
+    },
+    {
+      "key": "memory/topics/t06.md",
+      "value": "# Topic 6\n"
+    },
+    {
+      "key": "memory/topics/t07.md",
+      "value": "# Topic 7\n"
+    },
+    {
+      "key": "memory/topics/t08.md",
+      "value": "# Topic 8\n"
+    },
+    {
+      "key": "memory/topics/t09.md",
+      "value": "# Topic 9\n"
+    },
+    {
+      "key": "memory/topics/t10.md",
+      "value": "# Topic 10\n"
+    },
+    {
+      "key": "memory/topics/t11.md",
+      "value": "# Topic 11\n"
+    },
+    {
+      "key": "memory/topics/t12.md",
+      "value": "# Topic 12\n"
+    },
+    {
+      "key": "memory/topics/t13.md",
+      "value": "# Topic 13\n"
+    },
+    {
+      "key": "memory/topics/t14.md",
+      "value": "# Topic 14\n"
+    },
+    {
+      "key": "memory/topics/t15.md",
+      "value": "# Topic 15\n"
+    },
+    {
+      "key": "memory/topics/t16.md",
+      "value": "# Topic 16\n"
+    },
+    {
+      "key": "memory/topics/t17.md",
+      "value": "# Topic 17\n"
+    },
+    {
+      "key": "memory/topics/t18.md",
+      "value": "# Topic 18\n"
+    },
+    {
+      "key": "memory/topics/t19.md",
+      "value": "# Topic 19\n"
+    },
+    {
+      "key": "memory/topics/t20.md",
+      "value": "# Topic 20\n"
+    },
+    {
+      "key": "memory/topics/t21.md",
+      "value": "# Topic 21\n"
+    },
+    {
+      "key": "memory/topics/t22.md",
+      "value": "# Topic 22\n"
+    },
+    {
+      "key": "memory/topics/t23.md",
+      "value": "# Topic 23\n"
+    },
+    {
+      "key": "memory/topics/t24.md",
+      "value": "# Topic 24\n"
+    },
+    {
+      "key": "memory/topics/t25.md",
+      "value": "# Topic 25\n"
+    },
+    {
+      "key": "memory/topics/t26.md",
+      "value": "# Topic 26\n"
+    },
+    {
+      "key": "memory/topics/t27.md",
+      "value": "# Topic 27\n"
+    },
+    {
+      "key": "memory/topics/t28.md",
+      "value": "# Topic 28\n"
+    },
+    {
+      "key": "memory/topics/t29.md",
+      "value": "# Topic 29\n"
+    },
+    {
+      "key": "memory/topics/t30.md",
+      "value": "# Topic 30\n"
+    },
+    {
+      "key": "memory/topics/t31.md",
+      "value": "# Topic 31\n"
+    },
+    {
+      "key": "memory/topics/t32.md",
+      "value": "# Topic 32\n"
+    },
+    {
+      "key": "memory/topics/t33.md",
+      "value": "# Topic 33\n"
+    },
+    {
+      "key": "memory/topics/t34.md",
+      "value": "# Topic 34\n"
+    },
+    {
+      "key": "memory/topics/t35.md",
+      "value": "# Topic 35\n"
+    },
+    {
+      "key": "memory/topics/t36.md",
+      "value": "# Topic 36\n"
+    },
+    {
+      "key": "memory/topics/t37.md",
+      "value": "# Topic 37\n"
+    },
+    {
+      "key": "memory/topics/t38.md",
+      "value": "# Topic 38\n"
+    },
+    {
+      "key": "memory/topics/t39.md",
+      "value": "# Topic 39\n"
+    },
+    {
+      "key": "memory/topics/t40.md",
+      "value": "# Topic 40\n"
+    },
+    {
+      "key": "memory/topics/t41.md",
+      "value": "# Topic 41\n"
+    },
+    {
+      "key": "memory/topics/t42.md",
+      "value": "# Topic 42\n"
+    },
+    {
+      "key": "memory/topics/t43.md",
+      "value": "# Topic 43\n"
+    },
+    {
+      "key": "memory/topics/t44.md",
+      "value": "# Topic 44\n"
+    },
+    {
+      "key": "memory/topics/t45.md",
+      "value": "# Topic 45\n"
+    },
+    {
+      "key": "memory/topics/t46.md",
+      "value": "# Topic 46\n"
+    },
+    {
+      "key": "memory/topics/t47.md",
+      "value": "# Topic 47\n"
+    },
+    {
+      "key": "memory/topics/t48.md",
+      "value": "# Topic 48\n"
+    },
+    {
+      "key": "memory/topics/t49.md",
+      "value": "# Topic 49\n"
+    },
+    {
+      "key": "memory/topics/t50.md",
+      "value": "# Topic 50\n"
+    },
+    {
+      "key": "memory/topics/t51.md",
+      "value": "# Topic 51\n"
+    },
+    {
+      "key": "memory/topics/t52.md",
+      "value": "# Topic 52\n"
+    }
+  ],
+  "expect": {
+    "block": "# Loaded memory\n\nConversation id: thread-1\n\n<file path=\"memory/index.md\" bytes=\"57\">\n# One line per file, with its path and what it holds.\n</file>\n<file path=\"memory/profile.md\" status=\"not written yet\"/>\n<file path=\"memory/notes.md\" status=\"not written yet\"/>\n<file path=\"threads/thread-1/summary.md\" status=\"not written yet\"/>\n\nOther files, not named in memory/index.md:\n- memory/topics/t00.md, 13 bytes\n- memory/topics/t01.md, 13 bytes\n- memory/topics/t02.md, 13 bytes\n- memory/topics/t03.md, 13 bytes\n- memory/topics/t04.md, 13 bytes\n- memory/topics/t05.md, 13 bytes\n- memory/topics/t06.md, 13 bytes\n- memory/topics/t07.md, 13 bytes\n- memory/topics/t08.md, 13 bytes\n- memory/topics/t09.md, 13 bytes\n- memory/topics/t10.md, 14 bytes\n- memory/topics/t11.md, 14 bytes\n- memory/topics/t12.md, 14 bytes\n- memory/topics/t13.md, 14 bytes\n- memory/topics/t14.md, 14 bytes\n- memory/topics/t15.md, 14 bytes\n- memory/topics/t16.md, 14 bytes\n- memory/topics/t17.md, 14 bytes\n- memory/topics/t18.md, 14 bytes\n- memory/topics/t19.md, 14 bytes\n- memory/topics/t20.md, 14 bytes\n- memory/topics/t21.md, 14 bytes\n- memory/topics/t22.md, 14 bytes\n- memory/topics/t23.md, 14 bytes\n- memory/topics/t24.md, 14 bytes\n- memory/topics/t25.md, 14 bytes\n- memory/topics/t26.md, 14 bytes\n- memory/topics/t27.md, 14 bytes\n- memory/topics/t28.md, 14 bytes\n- memory/topics/t29.md, 14 bytes\n- memory/topics/t30.md, 14 bytes\n- memory/topics/t31.md, 14 bytes\n- memory/topics/t32.md, 14 bytes\n- memory/topics/t33.md, 14 bytes\n- memory/topics/t34.md, 14 bytes\n- memory/topics/t35.md, 14 bytes\n- memory/topics/t36.md, 14 bytes\n- memory/topics/t37.md, 14 bytes\n- memory/topics/t38.md, 14 bytes\n- memory/topics/t39.md, 14 bytes\n- memory/topics/t40.md, 14 bytes\n- memory/topics/t41.md, 14 bytes\n- memory/topics/t42.md, 14 bytes\n- memory/topics/t43.md, 14 bytes\n- memory/topics/t44.md, 14 bytes\n- memory/topics/t45.md, 14 bytes\n- memory/topics/t46.md, 14 bytes\n- memory/topics/t47.md, 14 bytes\n- memory/topics/t48.md, 14 bytes\n- memory/topics/t49.md, 14 bytes\n3 more files not listed. Use memory_list to see them.",
+    "left_out_core": false
+  }
+}
