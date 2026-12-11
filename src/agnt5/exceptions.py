@@ -371,6 +371,55 @@ class KeyKindMismatchError(AgentInstanceError):
         )
 
 
+class InvalidInstanceRequestError(AgentInstanceError):
+    """The runtime refused a key, event, principal, role or list in the request.
+
+    ``reason`` says what it refused, such as ``"invalid_principals"`` for a
+    list it doesn't accept or ``"user_instance_principals"`` for principals
+    on a ``user`` instance, whose one principal is its user. A key or an
+    event the runtime refuses has ``code`` ``"INVALID_INBOX_ITEM"`` and
+    ``reason`` ``"invalid_inbox_item"``. Not retryable.
+    """
+
+    code = "INVALID_INSTANCE_REQUEST"
+
+    def __init__(self, message: str, *, reason: str, code: Optional[str] = None) -> None:
+        self.reason = reason
+        super().__init__(message, code=code)
+
+
+class InstanceExistsError(AgentInstanceError):
+    """``create`` named a key that already has a live instance.
+
+    Nothing changed. ``generation`` is the live instance's generation.
+    Replace its principals with ``set_principals`` instead. Not retryable.
+    """
+
+    code = "INSTANCE_EXISTS"
+
+    def __init__(self, generation: int, *, agent: str, key: str) -> None:
+        self.generation = generation
+        super().__init__(
+            f"Agent {agent!r} already has an instance for {key!r} (generation "
+            f"{generation}). Replace its principals with set_principals instead."
+        )
+
+
+class InstanceNotFoundError(AgentInstanceError):
+    """The key has no instance yet. Not retryable as it stands.
+
+    Create the instance with ``create``, or send it an event, first.
+    """
+
+    code = "INSTANCE_NOT_FOUND"
+
+    def __init__(self, *, agent: str, key: str) -> None:
+        super().__init__(
+            f"Agent {agent!r} has no instance for {key!r}. Create it with create(), "
+            "or send it an event, first."
+        )
+
+
 # The API's error code for each reason. No API call answers "not_an_instance"
 # (it is decided in the run), so it has a code of its own here.
 _INSTANCES_UNAVAILABLE_CODES = {
