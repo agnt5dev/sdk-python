@@ -6,6 +6,7 @@ the iteration as a reader-only display parent instead; ownership is untouched.
 """
 
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -349,9 +350,24 @@ async def test_durable_model_activation_points_at_its_iteration():
         with patch("agnt5.lm.client.RustLanguageModel") as rust:
             instance = MagicMock()
             instance.generate = AsyncMock(return_value=response)
+
+            async def stream_iter(**kwargs):
+                yield SimpleNamespace(
+                    chunk_type="completed",
+                    block_type=None,
+                    index=0,
+                    text="done",
+                    model="gpt-4o-mini",
+                    usage=response.usage,
+                    finish_reason="stop",
+                    tool_calls=None,
+                    citations=[],
+                )
+
+            instance.stream_iter = stream_iter
             rust.return_value = instance
-            # A model callback routes the loop through generate(); the streaming
-            # route is covered by the tool tests and by the stream helper.
+            # The agent streams the call, its model callback applied inside
+            # the call's durable record.
             agent = Agent(
                 name="writer",
                 model="openai/gpt-4o-mini",

@@ -1369,7 +1369,9 @@ class ExecutorMixin:
                                         final_output = event.output_data.get("output", "")
                                         final_tool_calls = event.output_data.get("tool_calls", [])
                                         final_citations = event.output_data.get("citations") or []
-                                        handoff_to = event.output_data.get("handoff_to")
+                                    # The agent names its handoff target on
+                                    # the event, not in the output data.
+                                    handoff_to = getattr(event, "handoff_to", None)
                                 continue
 
                             # Agent._run_core() persists tool lifecycle and LM

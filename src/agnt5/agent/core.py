@@ -45,12 +45,16 @@ from ..callbacks import (
 from ..context import Context, get_current_context, set_current_context
 from ..events import Event
 from ..exceptions import (
+    ActivationError,
     AgentInstanceError,
     ChildAgentDepthError,
     ConfigurationError,
+    ExecutionError,
+    MaxIterationsExceededError,
     ToolCannotPauseError,
     WaitingForUserInputException,
     _ApprovalPending,
+    _RecordedError,
 )
 from ..lm import (
     BuiltInTool,
@@ -63,6 +67,7 @@ from ..lm import (
     ToolDefinition,
     built_in_tool_names,
 )
+from ..lm.client import _model_call_hook, _model_call_is_durable, _ModelCallHook
 from ..lm.events import (
     LMCompleted,
     LMContentBlockCompleted,
@@ -166,6 +171,136 @@ class _StreamedLMResponse:
     tool_calls: List[Dict[str, Any]]
     usage: Optional[Dict[str, int]] = None
     citations: List[Citation] = field(default_factory=list)
+    finish_reason: Optional[str] = None
+
+
+#: Finish reasons providers give for a reply that hit its output token limit:
+#: OpenAI's ``length``, Anthropic's and Bedrock's ``max_tokens``, Gemini's
+#: ``MAX_TOKENS``, and the Responses API's ``max_output_tokens``.
+_TOKEN_LIMIT_FINISH_REASONS = frozenset({"length", "max_tokens", "max_output_tokens"})
+
+#: What the model reads for each call of a reply cut off at the token limit.
+_NOT_RUN_AFTER_PAUSE_RESULT = (
+    "Error: this call did not run. The run paused for a person's answer at an "
+    "earlier call in the same reply, before reaching it. Make the call again if "
+    "you still need it."
+)
+
+_CUT_OFF_CALL_RESULT = (
+    "Error: your reply reached the output token limit before it ended, so this "
+    "call may be incomplete and was not run. Make the call again, with a shorter "
+    "reply if you can."
+)
+
+
+def _cut_off_at_token_limit(finish_reason: Optional[str]) -> bool:
+    """Whether a reply stopped because it reached its output token limit."""
+    return bool(finish_reason) and finish_reason.lower() in _TOKEN_LIMIT_FINISH_REASONS
+
+
+@dataclass
+class _ResumeState:
+    """Where a resumed agent run picks up: the transcript so far, the next
+    iteration, and what the run had gathered before it paused."""
+
+    messages: List[Message]
+    iteration: int
+    all_tool_calls: List[Dict[str, Any]]
+    all_citations: List[Citation]
+
+
+def _message_to_dict(message: Message) -> Dict[str, Any]:
+    """A message as a paused run saves it, keeping the tool call fields a
+    provider needs to pair each tool result with its call."""
+    data: Dict[str, Any] = {"role": message.role.value, "content": message.content}
+    if message.tool_calls:
+        data["tool_calls"] = message.tool_calls
+    if message.tool_call_id:
+        data["tool_call_id"] = message.tool_call_id
+    return data
+
+
+def _message_from_dict(data: Dict[str, Any]) -> Message:
+    return Message(
+        role=lm.MessageRole(data["role"]),
+        content=data.get("content", ""),
+        tool_calls=data.get("tool_calls") or None,
+        tool_call_id=data.get("tool_call_id") or None,
+    )
+
+
+def _history_tool_call(call: Dict[str, Any]) -> Dict[str, Any]:
+    """A tool call in the shape the agent's own replies use. History in the
+    OpenAI shape nests the name and arguments under ``function``."""
+    function = call.get("function")
+    if isinstance(function, dict):
+        return {
+            "id": call.get("id"),
+            "name": function.get("name"),
+            "arguments": function.get("arguments", "{}"),
+        }
+    return dict(call)
+
+
+def _history_result_text(content: Any) -> str:
+    """A tool result's content, which a provider takes as text."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    return json.dumps(content, default=str)
+
+
+def _messages_from_history(history: List[Any]) -> List[Message]:
+    """Messages for a run's explicit ``history``, which may be dicts.
+
+    An assistant message keeps its tool calls, and a tool result its call
+    id, when the history holds both a call and its result: a provider pairs
+    them and refuses either one alone. Saved history often keeps an
+    assistant message's calls without their results, so those calls are
+    dropped and the message keeps only its text, and a result whose call
+    isn't in the history is kept as plain text.
+    """
+    results = {
+        entry.get("tool_call_id")
+        for entry in history
+        if isinstance(entry, dict) and entry.get("tool_call_id")
+    }
+    paired: set = set()
+    for entry in history:
+        if isinstance(entry, dict) and entry.get("role") == "assistant":
+            calls = [_history_tool_call(c) for c in entry.get("tool_calls") or []]
+            if calls and all(c.get("id") in results for c in calls):
+                paired.update(c["id"] for c in calls)
+
+    messages: List[Message] = []
+    for entry in history:
+        if not isinstance(entry, dict):
+            # A Message, or something that stands for one.
+            messages.append(entry)
+            continue
+        role = entry.get("role", "user")
+        call_id = entry.get("tool_call_id")
+        if call_id and call_id in paired:
+            messages.append(Message.tool_result(call_id, _history_result_text(entry.get("content"))))
+            continue
+        # Other content goes to the message as it is, so a list of text and
+        # file parts keeps its files. A reply that only made calls has none.
+        content = entry.get("content")
+        if content is None:
+            content = ""
+        if call_id or role == "tool":
+            # A result whose call isn't in the history: kept as its text.
+            messages.append(Message.user(_history_result_text(content)))
+        elif role == "assistant":
+            calls = [_history_tool_call(c) for c in entry.get("tool_calls") or []]
+            kept = calls if calls and all(c.get("id") in paired for c in calls) else None
+            messages.append(Message.assistant(content, tool_calls=kept))
+        elif role == "system":
+            messages.append(Message.system(content))
+        else:
+            messages.append(Message.user(content))
+    return messages
 
 
 #: How deep child agents (handoffs and agents used as tools) nest in one run,
@@ -189,6 +324,20 @@ def _runs_own_instance(ctx: Any, name: str) -> bool:
             root = root.parent_context
         run_agent = getattr(root, "_agent_name", None)
     return run_agent == name
+
+
+def _fails_the_run(error: Exception) -> bool:
+    """Whether a tool call's error ends the run instead of going to the model.
+
+    A tool's own error is a result the model can act on. An error from
+    recording the call is not: the call may have run, or this worker may no
+    longer own the run, so the model must not be told the tool failed and
+    asked to carry on.
+    """
+
+    return isinstance(error, ActivationError) or bool(
+        getattr(error, "_agnt5_checkpoint_failure", False)
+    )
 
 
 def _child_result(result: AgentResult) -> Dict[str, Any]:
@@ -831,6 +980,13 @@ class Agent:
             request.config.reasoning_effort = self.reasoning_effort
         if self.cache is not None:
             request.config.cache = self.cache
+        if request.config.recovery_policy is None:
+            # Asking the model again changes nothing outside the run, so a
+            # call cut short by a lost worker or a provider error runs again
+            # when the run is retried. Left at the model default, the run
+            # could never get past that call. A before-model callback can
+            # still set another policy.
+            request.config.recovery_policy = "idempotent_retry"
         if include_built_in_tools and self._built_in_tools:
             request.config.built_in_tools = list(self._built_in_tools)
 
@@ -1044,6 +1200,11 @@ class Agent:
                     failure_error_code="CHILD_FAILED",
                     failure_retryable=True,
                     failure_external_outcome_certainty="UNKNOWN",
+                    # The calling agent hands this failure to its model and goes
+                    # on, so it is final: a replay raises it again instead of
+                    # running the child a second time, and a required child that
+                    # failed no longer holds the run open.
+                    failure_is_result=True,
                 )
                 return result
         finally:
@@ -1307,80 +1468,82 @@ class Agent:
             )
         return response
 
-    async def _generate_with_callbacks(
+    async def _before_model(
         self,
-        context: Context,
+        callback_context: ModelCallbackContext,
         request: GenerateRequest,
-        iteration: int,
-        messages: List[Message],
-        tool_definitions: List[ToolDefinition],
-        display_parent_correlation_id: str = "",
-    ) -> GenerateResponse:
-        callback_context = ModelCallbackContext(
-            agent=self,
-            context=context,
-            iteration=iteration,
-            messages=messages,
-            tool_definitions=tool_definitions,
-        )
-
-        response: Optional[GenerateResponse] = None
+    ) -> Optional[GenerateResponse]:
+        """Run the before-model callback: it may change ``request`` in place,
+        and a response it returns answers instead of the model."""
         before = self.callbacks.before_model
-        if before is not None:
-            raw_result = await self._maybe_await_callback(before(callback_context, request))
-            has_value, value = self._callback_value(raw_result)
-            if has_value:
-                response = self._validate_model_response(value)
+        if before is None:
+            return None
+        raw_result = await self._maybe_await_callback(before(callback_context, request))
+        has_value, value = self._callback_value(raw_result)
+        return self._validate_model_response(value) if has_value else None
 
-        if response is None:
-            response = await self._call_model_generate(
-                request, display_parent_correlation_id
-            )
-            self._track_llm_cost(response, context)
-
+    async def _after_model(
+        self,
+        callback_context: ModelCallbackContext,
+        request: GenerateRequest,
+        response: GenerateResponse,
+    ) -> GenerateResponse:
+        """Run the after-model callback: a response it returns replaces the model's."""
         after = self.callbacks.after_model
-        if after is not None:
-            raw_result = await self._maybe_await_callback(after(callback_context, request, response))
-            has_value, value = self._callback_value(raw_result)
-            if has_value:
-                response = self._validate_model_response(value)
-
-        return response
+        if after is None:
+            return response
+        raw_result = await self._maybe_await_callback(after(callback_context, request, response))
+        has_value, value = self._callback_value(raw_result)
+        return self._validate_model_response(value) if has_value else response
 
     async def _invoke_tool_with_callbacks(
         self,
         callback_context: ToolCallbackContext,
         display_parent_correlation_id: str = "",
     ) -> Any:
+        """Run one tool call the model made, with the agent's tool callbacks.
+
+        The callbacks run inside the call's durable record: what the record
+        keeps is what the model reads, whether the tool ran or ``before_tool``
+        answered for it. A replay returns that without running the tool or
+        either callback again, so it can't show the model something else.
+        """
         before = self.callbacks.before_tool
-        if before is not None:
-            raw_result = await self._maybe_await_callback(before(callback_context))
-            has_value, value = self._callback_value(raw_result)
-            if has_value:
-                return value
+        after = self.callbacks.after_tool
 
         if callback_context.tool is None:
+            if before is not None:
+                raw_result = await self._maybe_await_callback(before(callback_context))
+                has_value, value = self._callback_value(raw_result)
+                if has_value:
+                    return value
             raise ValueError(f"Tool '{callback_context.tool_name}' not found")
+
+        async def around(run_tool):
+            if before is not None:
+                raw_result = await self._maybe_await_callback(before(callback_context))
+                has_value, value = self._callback_value(raw_result)
+                if has_value:
+                    return value
+            result = await run_tool()
+            if after is not None:
+                raw_result = await self._maybe_await_callback(after(callback_context, result))
+                has_value, value = self._callback_value(raw_result)
+                if has_value:
+                    return value
+            return result
 
         # A durable tool, and any agent it hands off to, is shown under the
         # iteration that called it.
         with display_parent_scope(display_parent_correlation_id):
-            result = await callback_context.tool.invoke_with_stable_key(
+            return await callback_context.tool.invoke_with_stable_key(
                 callback_context.context,
                 callback_context.arguments,
                 stable_key=callback_context.tool_call_id or None,
                 tool_call_id=callback_context.tool_call_id or None,
                 iteration=callback_context.iteration,
+                _around=around if before is not None or after is not None else None,
             )
-
-        after = self.callbacks.after_tool
-        if after is not None:
-            raw_result = await self._maybe_await_callback(after(callback_context, result))
-            has_value, value = self._callback_value(raw_result)
-            if has_value:
-                return value
-
-        return result
 
     async def _run_core(
         self,
@@ -1389,8 +1552,13 @@ class Agent:
         history: Optional[List[Message]] = None,
         prompt_context: Optional[Dict[str, Any]] = None,
         sequence_start: int = 0,
+        _resume: Optional[_ResumeState] = None,
     ) -> AsyncGenerator[Union[Event, AgentResult], None]:
         """Core streaming execution loop.
+
+        The one agent loop: ``run()``, ``stream()`` and a resumed run all go
+        through it. With ``_resume``, the run continues from a saved
+        transcript and iteration instead of starting from ``user_message``.
 
         This async generator yields events during execution and returns
         the final AgentResult as the last yielded item.
@@ -1411,10 +1579,6 @@ class Agent:
         # Create or adapt context
         if context is None:
             context = get_current_context()
-
-        # Capture workflow context for checkpoints
-        from ..workflow import WorkflowContext
-        workflow_ctx = context if isinstance(context, WorkflowContext) else None
 
         # Generate correlation_id for pairing agent.started ↔ agent.completed/failed
         agent_correlation_id = self._activation_agent_correlation_id(context)
@@ -1454,6 +1618,8 @@ class Agent:
 
         original_agent_parent = context.parent_correlation_id
         token = None
+        # How many iterations the run started, for agent.failed.
+        iterations_started = 0
         try:
             # Before the first model call, so a tool that can never pause here
             # fails every run the same way, with nothing spent and nothing
@@ -1477,35 +1643,16 @@ class Agent:
             # Set agent as parent for iteration events (using Context-based tracking)
             context.set_as_parent(agent_correlation_id)
 
-            # Check for HITL resume
-            if workflow_ctx and hasattr(workflow_ctx, "_agent_resume_info"):
-                resume_info = workflow_ctx._agent_resume_info
-                if resume_info["agent_name"] == self.name:
-                    self.logger.info("Detected HITL resume, calling resume_from_hitl()")
-                    delattr(workflow_ctx, "_agent_resume_info")
-                    result = await self.resume_from_hitl(
-                        context=workflow_ctx,
-                        agent_context=resume_info["agent_context"],
-                        user_response=resume_info["user_response"],
-                    )
-                    result = await self._run_after_agent_callback(
-                        result.context or context,
-                        user_message,
-                        history,
-                        prompt_context,
-                        result,
-                    )
-                    yield result
-                    return
-
             # Set context in task-local storage after the start ACK succeeds.
             token = set_current_context(context)
-            before_agent_result = await self._run_before_agent_callback(
-                context,
-                user_message,
-                history,
-                prompt_context,
-            )
+            before_agent_result = None
+            if _resume is None:
+                before_agent_result = await self._run_before_agent_callback(
+                    context,
+                    user_message,
+                    history,
+                    prompt_context,
+                )
             if before_agent_result is not None:
                 context.restore_parent(original_agent_parent)
                 if context and not self._lifecycle_managed(context):
@@ -1530,36 +1677,22 @@ class Agent:
             # Build conversation messages
             messages: List[Message] = []
 
-            if history:
-                # Convert dicts to Message objects if needed (for JSON history from platform)
-                for msg in history:
-                    if isinstance(msg, Message):
-                        messages.append(msg)
-                    elif isinstance(msg, dict):
-                        role_str = msg.get("role", "user")
-                        content = msg.get("content", "")
-                        if role_str == "user":
-                            messages.append(Message.user(content))
-                        elif role_str == "assistant":
-                            messages.append(Message.assistant(content))
-                        elif role_str == "system":
-                            messages.append(Message.system(content))
-                        else:
-                            messages.append(Message.user(content))
-                    else:
-                        # Try to use it as a Message anyway
-                        messages.append(msg)
+            if _resume is not None:
+                messages = list(_resume.messages)
+            elif history:
+                messages.extend(_messages_from_history(history))
                 self.logger.debug(f"Prepended {len(history)} messages from explicit history")
 
-            if isinstance(context, AgentContext):
-                stored_messages = await context._get_initial_conversation_history()
-                messages.extend(stored_messages)
+            if _resume is None:
+                if isinstance(context, AgentContext):
+                    stored_messages = await context._get_initial_conversation_history()
+                    messages.extend(stored_messages)
 
-            messages.append(Message.user(user_message))
+                messages.append(Message.user(user_message))
 
-            if isinstance(context, AgentContext):
-                messages_to_save = stored_messages + [Message.user(user_message)] if history else messages
-                await context.save_conversation_history(messages_to_save)
+                if isinstance(context, AgentContext):
+                    messages_to_save = stored_messages + [Message.user(user_message)] if history else messages
+                    await context.save_conversation_history(messages_to_save)
 
             # Create span for tracing (uses contextvar for async-safe parent-child linking)
             from ..tracing import create_span
@@ -1575,9 +1708,13 @@ class Agent:
                     "input.data": _serialize_span_data({"message": user_message}),
                 },
             ) as span:
-                all_tool_calls: List[Dict[str, Any]] = []
+                all_tool_calls: List[Dict[str, Any]] = (
+                    list(_resume.all_tool_calls) if _resume is not None else []
+                )
                 # Sources cited across every model turn of this run.
-                all_citations: List[Citation] = []
+                all_citations: List[Citation] = (
+                    list(_resume.all_citations) if _resume is not None else []
+                )
                 import time as _time
 
                 # Render system prompt
@@ -1588,7 +1725,9 @@ class Agent:
                 )
 
                 # Reasoning loop
-                for iteration in range(self.max_iterations):
+                first_iteration = _resume.iteration if _resume is not None else 0
+                for iteration in range(first_iteration, self.max_iterations):
+                    iterations_started = iteration + 1
                     iteration_start_time = _time.time()
                     # Generate correlation_id for pairing agent.iteration.started ↔ agent.iteration.completed
                     iteration_correlation_id = generate_cid()
@@ -1631,6 +1770,7 @@ class Agent:
                     # Stream LLM call and yield events
                     response_text = ""
                     response_tool_calls = []
+                    response_finish_reason: Optional[str] = None
 
                     async for item, seq in self._stream_lm_call(
                         request,
@@ -1644,6 +1784,7 @@ class Agent:
                         if isinstance(item, _StreamedLMResponse):
                             response_text = item.text
                             response_tool_calls = item.tool_calls
+                            response_finish_reason = item.finish_reason
                             add_unique_citations(all_citations, item.citations)
                             sequence = seq
                         else:
@@ -1735,6 +1876,38 @@ class Agent:
                         response_text,
                         tool_calls=response_tool_calls if response_tool_calls else None,
                     ))
+
+                    if response_tool_calls and _cut_off_at_token_limit(response_finish_reason):
+                        # A reply cut off at the token limit can carry a call
+                        # whose arguments end early yet still parse, such as a
+                        # truncated number. None of its calls run: the model
+                        # reads why, paired with each call, and tries again.
+                        self.logger.warning(
+                            "Reply from %s ended at its output token limit (finish_reason=%s); "
+                            "not running its %d tool call(s). If every reply ends here, raise "
+                            "the model's max_tokens, not max_iterations.",
+                            self.model,
+                            response_finish_reason,
+                            len(response_tool_calls),
+                        )
+                        for tool_call in response_tool_calls:
+                            messages.append(Message.tool_result(
+                                tool_call_id=tool_call.get("id") or "",
+                                content=_CUT_OFF_CALL_RESULT,
+                            ))
+                        context.restore_parent(original_iteration_parent)
+                        if context:
+                            await context._emit_checkpoint_async(AgentIterationCompleted(
+                                name=self.name,
+                                correlation_id=iteration_correlation_id,
+                                parent_correlation_id=agent_correlation_id,
+                                iteration=iteration + 1,
+                                duration_ms=int((_time.time() - iteration_start_time) * 1000),
+                                has_tool_calls=True,
+                                tool_calls_count=0,
+                                metadata={"name": self.name},
+                            ))
+                        continue
 
                     # Check if LLM wants to use tools
                     self.logger.debug(f"response_tool_calls count={len(response_tool_calls) if response_tool_calls else 0}")
@@ -1921,10 +2094,7 @@ class Agent:
 
                             except WaitingForUserInputException as e:
                                 self.logger.info(f"Agent pausing for user input at iteration {iteration}")
-                                messages_dict = [
-                                    {"role": msg.role.value, "content": msg.content}
-                                    for msg in messages
-                                ]
+                                messages_dict = [_message_to_dict(msg) for msg in messages]
                                 raise WaitingForUserInputException(
                                     question=e.question,
                                     input_type=e.input_type,
@@ -1942,6 +2112,7 @@ class Agent:
                                         "messages": messages_dict,
                                         "tool_results": tool_results,
                                         "pending_tool_call": {
+                                            "id": tool_call_id,
                                             "name": tool_call["name"],
                                             "arguments": tool_call["arguments"],
                                             "tool_call_index": response_tool_calls.index(tool_call),
@@ -1962,7 +2133,7 @@ class Agent:
                                 raise
 
                             except Exception as e:
-                                if getattr(e, "_agnt5_checkpoint_failure", False):
+                                if _fails_the_run(e):
                                     raise
                                 self.logger.error(f"Tool execution error: {e}")
                                 tool_results.append({
@@ -1977,7 +2148,12 @@ class Agent:
                                     parent_correlation_id=iteration_correlation_id,
                                     tool_name=tool_name,
                                     tool_call_id=tool_call_id or "",
-                                    error_code=type(e).__name__,
+                                    # A replayed failure names the error first raised.
+                                    error_code=(
+                                        e.error_type
+                                        if isinstance(e, _RecordedError) and e.error_type
+                                        else type(e).__name__
+                                    ),
                                     error_message=str(e),
                                 )
                                 # Emit to platform for persistence
@@ -2079,45 +2255,13 @@ class Agent:
                         yield agent_result
                         return
 
-                # Max iterations reached
+                # The model was still calling tools at the limit, so the run
+                # has no answer: its last message is a tool's result, not one.
+                # The conversation so far is kept, and the run fails.
                 self.logger.warning(f"Agent reached max iterations ({self.max_iterations})")
-                final_output = messages[-1].content if messages else "No output generated"
-
                 if isinstance(context, AgentContext):
                     await context.save_conversation_history(messages)
-
-                # Reset parent to workflow before emitting agent.completed
-                context.restore_parent(original_agent_parent)
-
-                # Emit agent.completed checkpoint for journal persistence (with max_iterations flag)
-                # Skip if executor already manages lifecycle (to avoid duplicate events)
-                if context and not self._lifecycle_managed(context):
-                    await context._emit_checkpoint_async(AgentCompleted(
-                        name=self.name,
-                        correlation_id=agent_correlation_id,
-                        parent_correlation_id=context._parent_correlation_id,
-                        iterations=self.max_iterations,
-                        tool_calls_count=len(all_tool_calls),
-                        metadata={"name": self.name},
-                    ))
-
-                # Add output data to span for trace visibility
-                span.set_attribute("output.data", _serialize_span_data(final_output))
-
-                agent_result = AgentResult(
-                    output=final_output,
-                    tool_calls=all_tool_calls,
-                    context=context,
-                    citations=all_citations,
-                )
-                agent_result = await self._run_after_agent_callback(
-                    context,
-                    user_message,
-                    history,
-                    prompt_context,
-                    agent_result,
-                )
-                yield agent_result
+                raise MaxIterationsExceededError(self.name, self.max_iterations)
 
         except Exception as e:
             # Reset parent to workflow before emitting agent.failed
@@ -2131,7 +2275,7 @@ class Agent:
                     parent_correlation_id=context._parent_correlation_id,
                     error_code=type(e).__name__,
                     error_message=str(e),
-                    iterations=0,  # Failed before completing any iterations
+                    iterations=iterations_started,
                     metadata={"name": self.name},
                 ))
             raise
@@ -2176,10 +2320,6 @@ class Agent:
         from ..lm import LMClient as _LanguageModel
 
         sequence = sequence_start
-        collected_text = ""
-        usage_dict = None
-        tool_calls = []
-        citations: List[Citation] = []
 
         # Tool streaming is opt-in because older/custom LanguageModel
         # implementations may not include complete tool calls in LMCompleted.
@@ -2198,25 +2338,111 @@ class Agent:
             self.callbacks.before_model is not None
             or self.callbacks.after_model is not None
         )
+        callback_context = (
+            ModelCallbackContext(
+                agent=self,
+                context=context,
+                iteration=iteration,
+                messages=messages or request.messages,
+                tool_definitions=tool_definitions or request.tools,
+            )
+            if has_model_callbacks and context is not None
+            else None
+        )
 
+        # The before-model callback runs first: it may change the request, and
+        # the model call's record is keyed by the request it changed. When the
+        # call is durable, what the callbacks decide is applied inside that
+        # record, so a replay returns it without running them again.
+        override: Optional[GenerateResponse] = None
+        hook: Optional[_ModelCallHook] = None
+        # Only the built-in client records model calls; a custom model's
+        # calls have no record to apply the callbacks in.
+        builtin_client = self._language_model is None or isinstance(
+            self._language_model, _LanguageModel
+        )
         requires_non_streaming_tools = (
             (has_tools or has_built_in_tools)
             and not supports_streaming_tools
         )
-        if requires_non_streaming_tools or has_model_callbacks:
-            if context is not None:
-                response = await self._generate_with_callbacks(
-                    context=context,
-                    request=request,
-                    iteration=iteration,
-                    messages=messages or request.messages,
-                    tool_definitions=tool_definitions or request.tools,
-                    display_parent_correlation_id=parent_correlation_id,
+        if callback_context is not None:
+            override = await self._before_model(callback_context, request)
+            if builtin_client and _model_call_is_durable(stream=not requires_non_streaming_tools):
+                cb_ctx = callback_context
+
+                async def after(response: GenerateResponse) -> GenerateResponse:
+                    return await self._after_model(cb_ctx, request, response)
+
+                hook = _ModelCallHook(override=override, after=after)
+        apply_callbacks_here = callback_context is not None and hook is None
+
+        hook_token = _model_call_hook.set(hook) if hook is not None else None
+        try:
+            async for item in self._model_call_events(
+                request,
+                sequence,
+                parent_correlation_id,
+                context,
+                callback_context,
+                override if apply_callbacks_here else None,
+                apply_callbacks_here,
+                use_generate=requires_non_streaming_tools
+                or (apply_callbacks_here and override is not None)
+                # A custom model with model callbacks keeps the generate()
+                # call it always had: one may implement only that.
+                or (callback_context is not None and not builtin_client),
+            ):
+                yield item
+            if hook is not None and _model_call_hook.get() is hook:
+                # The client takes the hook when it starts the call's record.
+                # A client that routed the call elsewhere applied no callback.
+                raise ExecutionError(
+                    f"Agent '{self.name}' could not apply its model callbacks: the model "
+                    "client did not record the call as the agent expected."
                 )
+        finally:
+            if hook_token is not None:
+                _model_call_hook.reset(hook_token)
+
+    async def _model_call_events(
+        self,
+        request: GenerateRequest,
+        sequence_start: int,
+        parent_correlation_id: str,
+        context: Optional[Context],
+        callback_context: Optional[ModelCallbackContext],
+        override: Optional[GenerateResponse],
+        apply_callbacks: bool,
+        *,
+        use_generate: bool,
+    ) -> AsyncGenerator[Tuple[Event, int], None]:
+        """Make one model call and yield its events, then its response.
+
+        ``apply_callbacks`` is set when the agent applies its model callbacks
+        itself, because the call is not a durable one that applies them.
+        """
+        from ..lm import LMClient as _LanguageModel
+
+        sequence = sequence_start
+        collected_text = ""
+        usage_dict = None
+        tool_calls = []
+        citations: List[Citation] = []
+        finish_reason: Optional[str] = None
+        # Whether a streamed reply ended with its completion event.
+        completed = False
+
+        if use_generate:
+            if override is not None:
+                response = override
             else:
                 response = await self._call_model_generate(
                     request, parent_correlation_id
                 )
+                if context is not None:
+                    self._track_llm_cost(response, context)
+            if apply_callbacks and callback_context is not None:
+                response = await self._after_model(callback_context, request, response)
 
             # Emit synthetic LM events for compatibility
             lm_correlation_id = generate_cid()
@@ -2249,6 +2475,7 @@ class Agent:
 
             collected_text = response.text
             tool_calls = response.tool_calls or []
+            finish_reason = getattr(response, "finish_reason", None)
             # A custom LanguageModel may return a response without citations.
             citations = list(getattr(response, "citations", None) or [])
             if response.usage:
@@ -2265,6 +2492,7 @@ class Agent:
                     self._language_model.stream(request), parent_correlation_id
                 ):
                     if isinstance(event, LMCompleted):
+                        completed = True
                         # Extract final text and usage from completion event
                         output_data = event.output_data or {}
                         collected_text = output_data.get("text", "") if isinstance(output_data, dict) else ""
@@ -2283,6 +2511,7 @@ class Agent:
                             "output_tokens": event.output_tokens,
                             "cached_tokens": getattr(event, "cached_tokens", 0),
                         }
+                        finish_reason = event.finish_reason
                     else:
                         # Forward LM events (thinking/message start/delta/stop)
                         yield (event, sequence + 1)
@@ -2299,6 +2528,7 @@ class Agent:
                     internal_lm.stream(request), parent_correlation_id
                 ):
                     if isinstance(event, LMCompleted):
+                        completed = True
                         # Extract final text and usage from completion event
                         output_data = event.output_data or {}
                         collected_text = output_data.get("text", "") if isinstance(output_data, dict) else ""
@@ -2317,6 +2547,7 @@ class Agent:
                             "output_tokens": event.output_tokens,
                             "cached_tokens": getattr(event, "cached_tokens", 0),
                         }
+                        finish_reason = event.finish_reason
                     else:
                         # Forward LM events (thinking/message start/delta/stop)
                         yield (event, sequence + 1)
@@ -2326,12 +2557,37 @@ class Agent:
                             if event.content and event.block_type == "text":
                                 collected_text += str(event.content)
 
+            if not completed:
+                # The deltas so far may be any part of the reply, so the
+                # agent must not answer with them or run calls from them.
+                raise ExecutionError(
+                    f"The model stream from {request.model} for agent '{self.name}' ended "
+                    "without a completion event, so its reply may be incomplete. The agent "
+                    "did not use it."
+                )
+            if apply_callbacks and callback_context is not None:
+                # The deltas showed the model's reply; the agent goes on with
+                # the one the callback gave.
+                streamed = GenerateResponse(
+                    text=collected_text,
+                    tool_calls=tool_calls or None,
+                    citations=citations,
+                    finish_reason=finish_reason,
+                )
+                replaced = await self._after_model(callback_context, request, streamed)
+                if replaced is not streamed:
+                    collected_text = replaced.text
+                    tool_calls = replaced.tool_calls or []
+                    citations = list(getattr(replaced, "citations", None) or [])
+                    finish_reason = getattr(replaced, "finish_reason", None)
+
         # Yield the final response
         yield (_StreamedLMResponse(
             text=collected_text,
             tool_calls=tool_calls,
             usage=usage_dict,
             citations=citations,
+            finish_reason=finish_reason,
         ), sequence)
 
     async def stream(
@@ -2491,595 +2747,6 @@ class Agent:
 
         return result
 
-    async def _run_impl(
-        self,
-        user_message: str,
-        context: Optional[Context] = None,
-        history: Optional[List[Message]] = None,
-        prompt_context: Optional[Dict[str, Any]] = None,
-    ) -> AgentResult:
-        """Internal implementation of agent execution.
-
-        This contains the core agent loop logic. Called by both run() and stream().
-        """
-        self.logger.debug(f" _run_impl called for agent '{self.name}', tools={list(self.tools.keys())}")
-        # Create or adapt context
-        if context is None:
-            # Try to get context from task-local storage (set by workflow/function decorator)
-            context = get_current_context()
-
-        # IMPORTANT: Capture workflow context NOW before we replace it with AgentContext
-        # This allows LM calls inside the agent to emit workflow checkpoints
-        from ..workflow import WorkflowContext
-        workflow_ctx = context if isinstance(context, WorkflowContext) else None
-
-        # Generate correlation_id for pairing agent.started ↔ agent.completed/failed
-        agent_correlation_id = self._activation_agent_correlation_id(context)
-
-        if context is None:
-            # Standalone execution - create AgentContext with valid UUID
-            import uuid
-            run_id = str(uuid.uuid4())
-            context = AgentContext(
-                run_id=run_id,
-                agent_name=self.name,
-            )
-        elif isinstance(context, AgentContext):
-            # Already AgentContext - use as-is
-            pass
-        elif hasattr(context, '_workflow_entity'):
-            # WorkflowContext - create AgentContext that inherits state
-            # Auto-detect memory scope based on user_id/session_id/run_id priority
-            entity_key, scope = self._detect_memory_scope(context)
-
-            # Extract the ID from entity_key (e.g., "session:abc-123" → "abc-123")
-            detected_session_id = entity_key.split(":", 1)[1] if ":" in entity_key else context.run_id
-
-            # Use parent's run_id (valid UUID) for events, session_id for conversation history
-            context = AgentContext(
-                run_id=context.run_id,  # Use parent's UUID, not compound ID
-                agent_name=self.name,
-                session_id=detected_session_id,  # Use auto-detected scope
-                parent_context=context,
-                runtime_context=getattr(context, '_runtime_context', None),  # Inherit trace context
-                trace_metadata=getattr(context, '_trace_metadata', None),  # Inherit tenant_id
-            )
-        else:
-            # FunctionContext or other - create new AgentContext
-            context = AgentContext(
-                run_id=context.run_id,
-                agent_name=self.name,
-                parent_context=context,
-                runtime_context=getattr(context, '_runtime_context', None),
-                trace_metadata=getattr(context, '_trace_metadata', None),
-            )
-
-        if self.sandbox is not None:
-            setattr(context, "sandbox", self.sandbox)
-
-        original_agent_parent = context.parent_correlation_id
-        token = None
-        try:
-            # Before the first model call, so a tool that can never pause here
-            # fails every run the same way, with nothing spent and nothing
-            # done. Inside the try so the agent's sandbox is still closed.
-            require_agent_can_pause(self.name, self.tools.values(), context)
-
-            # Cleanup must also cover cancellation or failure of the first ACK.
-            # Skip the event if the executor already owns this lifecycle.
-            if context and not self._lifecycle_managed(context):
-                await context._emit_checkpoint_async(AgentStarted(
-                    name=self.name,
-                    correlation_id=agent_correlation_id,
-                    parent_correlation_id=context._parent_correlation_id,
-                    agent_model=self.model_name,
-                    tool_names=list(self.tools.keys()),
-                    max_iterations=self.max_iterations,
-                    input_data={"task": user_message},
-                    metadata={"name": self.name},
-                ))
-
-            # Set agent as parent for iteration events (using Context-based tracking)
-            context.set_as_parent(agent_correlation_id)
-
-            # Check if this is a resume from HITL
-            if workflow_ctx and hasattr(workflow_ctx, "_agent_resume_info"):
-                resume_info = workflow_ctx._agent_resume_info
-                if resume_info["agent_name"] == self.name:
-                    self.logger.info("Detected HITL resume, calling resume_from_hitl()")
-
-                    # Clear resume info to avoid re-entry
-                    delattr(workflow_ctx, "_agent_resume_info")
-
-                    # Resume from checkpoint (context setup happens inside resume_from_hitl)
-                    return await self.resume_from_hitl(
-                        context=workflow_ctx,
-                        agent_context=resume_info["agent_context"],
-                        user_response=resume_info["user_response"],
-                    )
-
-            # Set context after the start ACK for propagation to tools and LM calls.
-            token = set_current_context(context)
-            try:
-                # Memory's start step, before the first model call.
-                memory_run = await self._start_memory(context)
-                run_tools = self._tools_for_run(memory_run)
-
-                # Build conversation messages
-                messages: List[Message] = []
-
-                # 1. Start with explicitly provided history (if any)
-                if history:
-                    messages.extend(history)
-                    self.logger.debug(f"Prepended {len(history)} messages from explicit history")
-
-                # 2. Load conversation history from state (if AgentContext)
-                if isinstance(context, AgentContext):
-                    stored_messages = await context._get_initial_conversation_history()
-                    messages.extend(stored_messages)
-
-                # 3. Add new user message
-                messages.append(Message.user(user_message))
-
-                # 4. Save updated conversation to context storage
-                if isinstance(context, AgentContext):
-                    # Only save the stored + new message (not the explicit history)
-                    messages_to_save = stored_messages + [Message.user(user_message)] if history else messages
-                    await context.save_conversation_history(messages_to_save)
-
-                # Create span for agent execution (uses contextvar for async-safe parent-child linking)
-                from ..tracing import create_span
-
-                with create_span(
-                    self.name,
-                    "agent",
-                    context._runtime_context if hasattr(context, "_runtime_context") else None,
-                    {
-                        "agent.name": self.name,
-                        "agent.model": self.model_name,  # Use model_name (always a string)
-                        "agent.max_iterations": str(self.max_iterations),
-                        "input.data": _serialize_span_data({"message": user_message}),
-                    },
-                ) as span:
-                    all_tool_calls: List[Dict[str, Any]] = []
-                    import time as _time
-
-                    # NOTE: agent.started checkpoint is NOT sent here
-                    # The caller (run()) yields Event.agent_started which the worker processes
-
-                    # Render system prompt with context variables
-                    rendered_instructions = self._compose_system_prompt(
-                        prompt_context,
-                        memory_text=memory_run.prompt_text() if memory_run else None,
-                        memory_only=bool(memory_run and memory_run.consolidation),
-                    )
-                    if prompt_context:
-                        self.logger.debug(f"Rendered system prompt with {len(prompt_context)} context variables")
-
-                    # Reasoning loop
-                    for iteration in range(self.max_iterations):
-                        iteration_start_time = _time.time()
-                        # Generate correlation_id for pairing agent.iteration.started ↔ agent.iteration.completed
-                        iteration_correlation_id = generate_cid()
-
-                        # Emit iteration started checkpoint
-                        if context:
-                            await context._emit_checkpoint_async(AgentIterationStarted(
-                                name=self.name,
-                                correlation_id=iteration_correlation_id,
-                                parent_correlation_id=agent_correlation_id,
-                                iteration=iteration + 1,
-                                max_iterations=self.max_iterations,
-                                input_data={"iteration": iteration + 1, "max_iterations": self.max_iterations},
-                                metadata={"name": self.name},
-                            ))
-
-                        # Set iteration as parent for lm.call and tool events
-                        original_iteration_parent = context.set_as_parent(iteration_correlation_id)
-
-                        # Build tool definitions for LLM
-                        tool_defs = [
-                            ToolDefinition(
-                                name=tool.name,
-                                description=tool.description,
-                                parameters=tool.input_schema,
-                            )
-                            for tool in run_tools.values()
-                        ]
-
-                        # Convert messages to dict format for lm.generate()
-                        messages_dict = []
-                        for msg in messages:
-                            messages_dict.append({
-                                "role": msg.role.value,
-                                "content": msg.content
-                            })
-
-                        # Call LLM
-                        # Check if we have a legacy LanguageModel instance or need to create one
-                        if self._language_model is not None:
-                            # Legacy API: use provided LanguageModel instance
-                            request = GenerateRequest(
-                                model="mock-model",  # Not used by MockLanguageModel
-                                system_prompt=rendered_instructions,
-                                messages=messages,
-                                tools=tool_defs if tool_defs else [],
-                            )
-                            self._apply_generation_config(request)
-                            with display_parent_scope(iteration_correlation_id):
-                                response = await self._language_model.generate(request)
-
-                            # Track cost for this LLM call
-                            self._track_llm_cost(response, context)
-                        else:
-                            # New API: model is a string, create internal LM instance
-                            request = GenerateRequest(
-                                model=self.model,
-                                system_prompt=rendered_instructions,
-                                messages=messages,
-                                tools=tool_defs if tool_defs else [],
-                            )
-                            self._apply_generation_config(request)
-
-                            # Create an internal LM instance for generation.
-                            from ..lm import LMClient as _LanguageModel
-                            provider, model_name = self.model.split('/', 1)
-                            internal_lm = _LanguageModel(provider=provider.lower(), default_model=None)
-                            with display_parent_scope(iteration_correlation_id):
-                                response = await internal_lm.generate(request)
-
-                            # Track cost for this LLM call
-                            self._track_llm_cost(response, context)
-
-                        # Add assistant response to messages
-                        messages.append(Message.assistant(response.text))
-
-                        # Check if LLM wants to use tools
-                        self.logger.debug(f" LLM response has tool_calls={response.tool_calls is not None and len(response.tool_calls) > 0}, count={len(response.tool_calls) if response.tool_calls else 0}")
-                        if response.tool_calls:
-                            self.logger.debug(f" Agent calling {len(response.tool_calls)} tool(s): {[tc.get('name', 'unknown') for tc in response.tool_calls]}")
-
-                            # Store current conversation in context for potential handoffs
-                            # Use a simple dict attribute since we don't need full state persistence for this
-                            if not hasattr(context, '_agent_data'):
-                                context._agent_data = {}
-                            context._agent_data["_current_conversation"] = messages
-
-                            # Execute tool calls
-                            tool_results = []
-                            pending_approvals: list = []
-                            for tool_idx, tool_call in enumerate(response.tool_calls):
-                                tool_name = tool_call["name"]
-                                tool_args_str = tool_call["arguments"]
-                                tool_call_id = tool_call.get("id", "")
-
-                                # Track tool call
-                                all_tool_calls.append(
-                                    {
-                                        "name": tool_name,
-                                        "arguments": tool_args_str,
-                                        "iteration": iteration + 1,
-                                    }
-                                )
-
-                                # Generate correlation ID for this tool call
-                                tool_correlation_id = f"tool-{secrets.token_hex(5)}"
-                                tool_start_time = _time.time()
-                                emit_tool_lifecycle = self._emits_tool_lifecycle(context, tool_name, run_tools)
-
-                                # Emit tool call started event
-                                self.logger.debug(f" Tool call started: {tool_name}, context={context is not None}, correlation_id={tool_correlation_id}")
-                                if context and emit_tool_lifecycle:
-                                    event = ToolCallStarted(
-                                        name=tool_name,
-                                        correlation_id=tool_correlation_id,
-                                        parent_correlation_id=iteration_correlation_id,
-                                        tool_name=tool_name,
-                                        tool_call_id=tool_call_id,
-                                        input_data={"arguments": tool_args_str},
-                                        index=tool_idx,
-                                    )
-                                    self.logger.debug(f" Emitting ToolCallStarted event: {event.event_type}")
-                                    await context._emit_checkpoint_async(event)
-
-                                # Execute tool
-                                try:
-                                    # Parse arguments
-                                    tool_args = json.loads(tool_args_str)
-
-                                    # Get tool
-                                    tool = run_tools.get(tool_name)
-                                    if not tool:
-                                        result_text = f"Error: Tool '{tool_name}' not found"
-                                    else:
-                                        # Execute tool, shown under this iteration
-                                        with display_parent_scope(iteration_correlation_id):
-                                            result = await tool.invoke_with_stable_key(
-                                                context,
-                                                tool_args,
-                                                stable_key=tool_call_id or None,
-                                                tool_call_id=tool_call_id or None,
-                                                iteration=iteration + 1,
-                                            )
-
-                                        # Check if this was a handoff
-                                        if isinstance(result, dict) and result.get("_handoff"):
-                                            if pending_approvals:
-                                                # An earlier call in this response waits
-                                                # for approval, so commit the wait (after
-                                                # the loop) instead of handing off. On
-                                                # resume the handoff's child replays.
-                                                break
-                                            self.logger.info(
-                                                f"Handoff detected to '{result['to_agent']}', "
-                                                f"terminating current agent"
-                                            )
-                                            # Save conversation before returning
-                                            if isinstance(context, AgentContext):
-                                                await context.save_conversation_history(messages)
-                                            # Add output data to span for trace visibility
-                                            span.set_attribute("output.data", _serialize_span_data(result["output"]))
-                                            # Emit tool call completed event for handoff
-                                            if context and emit_tool_lifecycle:
-                                                tool_duration_ms = int((_time.time() - tool_start_time) * 1000)
-                                                await context._emit_checkpoint_async(ToolCallCompleted(
-                                                    name=tool_name,
-                                                    correlation_id=tool_correlation_id,
-                                                    parent_correlation_id=iteration_correlation_id,
-                                                    tool_name=tool_name,
-                                                    tool_call_id=tool_call_id,
-                                                    output_data={"result": _serialize_tool_result(result["output"])},
-                                                    duration_ms=tool_duration_ms,
-                                                    index=tool_idx,
-                                                ))
-                                            # Return immediately with handoff result
-                                            return AgentResult(
-                                                output=result["output"],
-                                                tool_calls=all_tool_calls + result.get("tool_calls", []),
-                                                context=context,
-                                                handoff_to=result["to_agent"],
-                                                handoff_metadata=result,
-                                            )
-
-                                        result_text = self._tool_result_text(tool_name, result, memory_run)
-
-                                    model_text = await self._model_result_text(
-                                        memory_run, tool_name, tool_call_id, result_text
-                                    )
-                                    tool_results.append(
-                                        {"tool": tool_name, "result": model_text, "error": None}
-                                    )
-
-                                    # Emit tool call completed event
-                                    self.logger.debug(f" Tool call completed: {tool_name}, context={context is not None}")
-                                    if context and emit_tool_lifecycle:
-                                        tool_duration_ms = int((_time.time() - tool_start_time) * 1000)
-                                        event = ToolCallCompleted(
-                                            name=tool_name,
-                                            correlation_id=tool_correlation_id,
-                                            parent_correlation_id=iteration_correlation_id,
-                                            tool_name=tool_name,
-                                            tool_call_id=tool_call_id,
-                                            output_data={"result": result_text},
-                                            duration_ms=tool_duration_ms,
-                                            index=tool_idx,
-                                        )
-                                        self.logger.debug(f" Emitting ToolCallCompleted event: {event.event_type}, duration_ms={tool_duration_ms}")
-                                        await context._emit_checkpoint_async(event)
-
-                                except WaitingForUserInputException as e:
-                                    # HITL PAUSE: Capture agent state and propagate exception
-                                    self.logger.info(f"Agent pausing for user input at iteration {iteration}")
-
-                                    # Serialize messages to dict format
-                                    messages_dict = [
-                                        {"role": msg.role.value, "content": msg.content}
-                                        for msg in messages
-                                    ]
-
-                                    # Enhance exception with agent execution context
-                                    raise WaitingForUserInputException(
-                                        question=e.question,
-                                        input_type=e.input_type,
-                                        options=e.options,
-                                        checkpoint_state=e.checkpoint_state,
-                                        pause_index=e.pause_index,
-                                        step_name=e.step_name,
-                                        step_correlation_id=e.step_correlation_id,
-                                        allow_custom=e.allow_custom,
-                                        skippable=e.skippable,
-                                        checkpoint_metadata=e.checkpoint_metadata,
-                                        agent_context={
-                                            "agent_name": self.name,
-                                            "iteration": iteration,
-                                            "messages": messages_dict,
-                                            "tool_results": tool_results,
-                                            "pending_tool_call": {
-                                                "name": tool_call["name"],
-                                                "arguments": tool_call["arguments"],
-                                                "tool_call_index": response.tool_calls.index(tool_call),
-                                            },
-                                            "all_tool_calls": all_tool_calls,
-                                            "model_config": self._model_config_snapshot(),
-                                        },
-                                    ) from e
-
-                                except _ApprovalPending as pending:
-                                    pending_approvals.extend(pending.request_ids)
-
-                                except ToolCannotPauseError:
-                                    # The tool had to pause for a person and could not. Fail the
-                                    # run: handed to the model as a tool error, the model carries
-                                    # on as if the person had been asked.
-                                    raise
-
-                                except Exception as e:
-                                    if getattr(e, "_agnt5_checkpoint_failure", False):
-                                        raise
-                                    # Regular tool errors - log and continue
-                                    self.logger.error(f"Tool execution error: {e}")
-                                    tool_results.append(
-                                        {"tool": tool_name, "result": None, "error": str(e)}
-                                    )
-
-                                    # Emit tool call failed event
-                                    self.logger.debug(f" Tool call failed: {tool_name}, error={e}")
-                                    if context and emit_tool_lifecycle:
-                                        event = ToolCallFailed(
-                                            name=tool_name,
-                                            correlation_id=tool_correlation_id,
-                                            parent_correlation_id=iteration_correlation_id,
-                                            tool_name=tool_name,
-                                            tool_call_id=tool_call_id,
-                                            error_code=type(e).__name__,
-                                            error_message=str(e),
-                                        )
-                                        self.logger.debug(f" Emitting ToolCallFailed event: {event.event_type}")
-                                        await context._emit_checkpoint_async(event)
-
-                            if pending_approvals:
-                                raise _ApprovalPending(tuple(pending_approvals))
-
-                            # Add tool results to conversation
-                            results_text = "\n".join(
-                                [
-                                    f"Tool: {tr['tool']}\nResult: {tr['result']}"
-                                    if tr["error"] is None
-                                    else f"Tool: {tr['tool']}\nError: {tr['error']}"
-                                    for tr in tool_results
-                                ]
-                            )
-                            messages.append(Message.user(f"Tool results:\n{results_text}\n\nPlease provide your final answer based on these results."))
-
-                            # Reset parent before emitting iteration.completed
-                            context.restore_parent(original_iteration_parent)
-
-                            # Emit iteration completed checkpoint (with tool calls)
-                            iteration_duration_ms = int((_time.time() - iteration_start_time) * 1000)
-                            if context:
-                                await context._emit_checkpoint_async(AgentIterationCompleted(
-                                    name=self.name,
-                                    correlation_id=iteration_correlation_id,
-                                    parent_correlation_id=agent_correlation_id,
-                                    iteration=iteration + 1,
-                                    duration_ms=iteration_duration_ms,
-                                    has_tool_calls=True,
-                                    tool_calls_count=len(tool_results),
-                                    metadata={"name": self.name},
-                                ))
-
-                            # Continue loop for agent to process results
-
-                        else:
-                            # No tool calls - agent is done
-                            self.logger.debug(f"Agent completed after {iteration + 1} iterations")
-
-                            # Reset parent before emitting iteration.completed
-                            context.restore_parent(original_iteration_parent)
-
-                            # Emit iteration completed checkpoint
-                            iteration_duration_ms = int((_time.time() - iteration_start_time) * 1000)
-                            if context:
-                                await context._emit_checkpoint_async(AgentIterationCompleted(
-                                    name=self.name,
-                                    correlation_id=iteration_correlation_id,
-                                    parent_correlation_id=agent_correlation_id,
-                                    iteration=iteration + 1,
-                                    duration_ms=iteration_duration_ms,
-                                    has_tool_calls=False,
-                                    tool_calls_count=0,
-                                    metadata={"name": self.name},
-                                ))
-
-                            # Save conversation before returning
-                            if isinstance(context, AgentContext):
-                                await context.save_conversation_history(messages)
-
-                            # Reset parent to workflow before emitting agent.completed
-                            context.restore_parent(original_agent_parent)
-
-                            # Emit completion checkpoint
-                            # Skip if executor already manages lifecycle (to avoid duplicate events)
-                            if context and not self._lifecycle_managed(context):
-                                await context._emit_checkpoint_async(AgentCompleted(
-                                    name=self.name,
-                                    correlation_id=agent_correlation_id,
-                                    parent_correlation_id=context._parent_correlation_id,
-                                    iterations=iteration + 1,
-                                    tool_calls_count=len(all_tool_calls),
-                                    output_length=len(response.text),
-                                    metadata={"name": self.name},
-                                ))
-
-                            # Add output data to span for trace visibility
-                            span.set_attribute("output.data", _serialize_span_data(response.text))
-
-                            return AgentResult(
-                                output=response.text,
-                                tool_calls=all_tool_calls,
-                                context=context,
-                            )
-
-                    # Max iterations reached
-                    self.logger.warning(f"Agent reached max iterations ({self.max_iterations})")
-                    final_output = messages[-1].content if messages else "No output generated"
-
-                    # Save conversation before returning
-                    if isinstance(context, AgentContext):
-                        await context.save_conversation_history(messages)
-
-                    # Reset parent to workflow before emitting agent.completed
-                    context.restore_parent(original_agent_parent)
-
-                    # Emit completion checkpoint (iterations == max_iterations indicates max iterations reached)
-                    # Skip if executor already manages lifecycle (to avoid duplicate events)
-                    if context and not self._lifecycle_managed(context):
-                        await context._emit_checkpoint_async(AgentCompleted(
-                            name=self.name,
-                            correlation_id=agent_correlation_id,
-                            parent_correlation_id=context._parent_correlation_id,
-                            iterations=self.max_iterations,
-                            tool_calls_count=len(all_tool_calls),
-                            output_length=len(final_output),
-                            metadata={"name": self.name},
-                        ))
-
-                    # Add output data to span for trace visibility
-                    span.set_attribute("output.data", _serialize_span_data(final_output))
-
-                    return AgentResult(
-                        output=final_output,
-                        tool_calls=all_tool_calls,
-                        context=context,
-                    )
-            except Exception as e:
-                # Reset parent to workflow before emitting agent.failed
-                context.restore_parent(original_agent_parent)
-
-                # Emit error checkpoint for observability
-                # Skip if executor already manages lifecycle (to avoid duplicate events)
-                if context and not self._lifecycle_managed(context):
-                    await context._emit_checkpoint_async(AgentFailed(
-                        name=self.name,
-                        correlation_id=agent_correlation_id,
-                        parent_correlation_id=context._parent_correlation_id,
-                        error_code=type(e).__name__,
-                        error_message=str(e),
-                        iterations=iteration if 'iteration' in locals() else 0,
-                        metadata={"name": self.name},
-                    ))
-                raise
-        finally:
-            # Always reset context to prevent leakage between agent executions
-            context.restore_parent(original_agent_parent)
-            if self.sandbox is not None:
-                close = getattr(self.sandbox, "close", None)
-                if close is not None:
-                    await close()
-            from ..context import _current_context
-            if token is not None:
-                _current_context.reset(token)
-
     async def resume_from_hitl(
         self,
         context: Context,
@@ -3087,342 +2754,89 @@ class Agent:
         user_response: str,
     ) -> AgentResult:
         """
-        Resume agent execution after HITL pause.
+        Resume agent execution after a pause for user input.
 
-        This method reconstructs agent state from the checkpoint and injects
-        the user's response as the successful tool result, then continues
-        the conversation loop.
+        .. deprecated::
+            A durable run resumes by replay, which the runtime does for you.
+            This method will be removed in 0.20.0.
+
+        The saved transcript is restored, the user's answer becomes the
+        paused tool call's result, and the run continues in the same loop
+        ``run()`` uses.
 
         Args:
             context: Current execution context (workflow or agent)
             agent_context: Agent state from WaitingForUserInputException.agent_context
-            user_response: User's answer to the HITL question
+            user_response: User's answer to the question
 
         Returns:
             AgentResult with final output and tool calls
         """
-        self.logger.info(f"Resuming agent '{self.name}' from HITL pause")
+        from .._deprecation import warn_deprecated
 
-        # 1. Restore conversation state
-        messages = [
-            Message(role=lm.MessageRole(msg["role"]), content=msg["content"])
-            for msg in agent_context["messages"]
-        ]
-        iteration = agent_context["iteration"]
-        all_tool_calls = agent_context["all_tool_calls"]
-        # Saved by runs that paused before citations were kept: default to none.
-        all_citations = citations_from_dicts(agent_context.get("all_citations"))
+        warn_deprecated(
+            "Agent.resume_from_hitl()",
+            replacement="A durable run resumes by replay; run the agent again in the same run.",
+            removed_in="0.20.0",
+        )
+        self.logger.info(f"Resuming agent '{self.name}' after a pause for user input")
 
-        # 2. Restore partial tool results for current iteration
-        tool_results = agent_context["tool_results"]
-
-        # 3. Inject user response as successful tool result
+        messages = [_message_from_dict(msg) for msg in agent_context["messages"]]
+        tool_results = list(agent_context["tool_results"])
         pending_tool = agent_context["pending_tool_call"]
         tool_results.append({
             "tool": pending_tool["name"],
+            "tool_call_id": pending_tool.get("id"),
             "result": serialize_to_str(user_response),
             "error": None,
         })
 
-        self.logger.debug(
-            f"Injected user response for tool '{pending_tool['name']}': {user_response}"
-        )
-
-        # 4. Add tool results to conversation
-        results_text = "\n".join([
-            f"Tool: {tr['tool']}\nResult: {tr['result']}"
-            if tr["error"] is None
-            else f"Tool: {tr['tool']}\nError: {tr['error']}"
-            for tr in tool_results
-        ])
-        messages.append(Message.user(
-            f"Tool results:\n{results_text}\n\n"
-            f"Please provide your final answer based on these results."
-        ))
-
-        # 5. Continue agent execution loop from next iteration
-        return await self._continue_execution_from_iteration(
-            context=context,
-            messages=messages,
-            iteration=iteration + 1,  # Next iteration
-            all_tool_calls=all_tool_calls,
-            all_citations=all_citations,
-        )
-
-    async def _continue_execution_from_iteration(
-        self,
-        context: Context,
-        messages: List[Message],
-        iteration: int,
-        all_tool_calls: List[Dict],
-        all_citations: Optional[List[Citation]] = None,
-    ) -> AgentResult:
-        """
-        Continue agent execution from a specific iteration.
-
-        This is the core execution loop extracted to support both:
-        1. Normal execution (starting from iteration 0)
-        2. Resume after HITL (starting from iteration N)
-
-        Args:
-            context: Execution context
-            messages: Conversation history
-            iteration: Starting iteration number
-            all_tool_calls: Accumulated tool calls
-            all_citations: Sources cited by earlier model turns of this run
-
-        Returns:
-            AgentResult with output and tool calls
-        """
-        all_citations = list(all_citations or [])
-        # Generate correlation_id for pairing agent.started ↔ agent.completed/failed
-        agent_correlation_id = generate_cid()
-
-        # Set agent as parent for iteration events (no agent.started emit since this is a continuation)
-        original_agent_parent = context.set_as_parent(agent_correlation_id)
-
-        # Memory's start step is recorded, so a resumed run gets the block
-        # its first attempt read.
-        memory_run = await self._start_memory(context)
-        run_tools = self._tools_for_run(memory_run)
-        system_prompt = self._compose_system_prompt(
-            memory_text=memory_run.prompt_text() if memory_run else None,
-            memory_only=bool(memory_run and memory_run.consolidation),
-        )
-
-        # Prepare tool definitions
-        tool_defs = [
-            ToolDefinition(
-                name=name,
-                description=tool.description or f"Tool: {name}",
-                parameters=tool.input_schema if hasattr(tool, "input_schema") else {},
-            )
-            for name, tool in run_tools.items()
-        ]
-
-        # Main iteration loop (continue from specified iteration)
-        while iteration < self.max_iterations:
-            self.logger.debug(f"Agent iteration {iteration + 1}/{self.max_iterations}")
-
-            request = GenerateRequest(
-                model=self.model if self._language_model is None else "mock-model",
-                system_prompt=system_prompt,
-                messages=messages,
-                tools=tool_defs if tool_defs else [],
-            )
-            self._apply_generation_config(request)
-
-            response = await self._generate_with_callbacks(
-                context=context,
-                request=request,
-                iteration=iteration + 1,
-                messages=messages,
-                tool_definitions=tool_defs,
-            )
-
-            add_unique_citations(all_citations, list(getattr(response, "citations", None) or []))
-
-            # Add assistant response to messages
-            messages.append(Message.assistant(response.text))
-
-            # Check if LLM wants to use tools
-            if response.tool_calls:
-                self.logger.debug(f"Agent calling {len(response.tool_calls)} tool(s)")
-
-                # Store current conversation in context for potential handoffs
-                if not hasattr(context, '_agent_data'):
-                    context._agent_data = {}
-                context._agent_data["_current_conversation"] = messages
-
-                # Execute tool calls
-                tool_results = []
-                for tool_call in response.tool_calls:
-                    tool_name = tool_call["name"]
-                    tool_args_str = tool_call["arguments"]
-
-                    # Track tool call
-                    all_tool_calls.append({
-                        "name": tool_name,
-                        "arguments": tool_args_str,
-                        "iteration": iteration + 1,
-                    })
-
-                    # Execute tool
-                    try:
-                        # Parse arguments
-                        tool_args = json.loads(tool_args_str)
-
-                        # Get tool
-                        tool = run_tools.get(tool_name)
-                        if not tool:
-                            result_text = f"Error: Tool '{tool_name}' not found"
-                        else:
-                            result = await self._invoke_tool_with_callbacks(
-                                ToolCallbackContext(
-                                    agent=self,
-                                    context=context,
-                                    iteration=iteration + 1,
-                                    tool_name=tool_name,
-                                    tool_call_id=tool_call.get("id", ""),
-                                    tool_call=tool_call,
-                                    arguments=tool_args,
-                                    tool=tool,
-                                )
-                            )
-
-                            # Check if this was a handoff
-                            if isinstance(result, dict) and result.get("_handoff"):
-                                self.logger.info(
-                                    f"Handoff detected to '{result['to_agent']}', "
-                                    f"terminating current agent"
-                                )
-                                # Save conversation before returning
-                                if isinstance(context, AgentContext):
-                                    await context.save_conversation_history(messages)
-                                # Return immediately with handoff result
-                                return AgentResult(
-                                    output=result["output"],
-                                    tool_calls=all_tool_calls + result.get("tool_calls", []),
-                                    context=context,
-                                    citations=_handoff_citations(all_citations, result),
-                                    handoff_to=result["to_agent"],
-                                    handoff_metadata=result,
-                                )
-
-                            result_text = self._tool_result_text(tool_name, result, memory_run)
-
-                        model_text = await self._model_result_text(
-                            memory_run, tool_name, tool_call.get("id"), result_text
-                        )
-                        tool_results.append(
-                            {"tool": tool_name, "result": model_text, "error": None}
-                        )
-
-                    except WaitingForUserInputException as e:
-                        # HITL PAUSE: Capture agent state and propagate exception
-                        self.logger.info(f"Agent pausing for user input at iteration {iteration}")
-
-                        # Serialize messages to dict format
-                        messages_dict = [
-                            {"role": msg.role.value, "content": msg.content}
-                            for msg in messages
-                        ]
-
-                        # Enhance exception with agent execution context
-                        raise WaitingForUserInputException(
-                            question=e.question,
-                            input_type=e.input_type,
-                            options=e.options,
-                            checkpoint_state=e.checkpoint_state,
-                            pause_index=e.pause_index,
-                            step_name=e.step_name,
-                            step_correlation_id=e.step_correlation_id,
-                            allow_custom=e.allow_custom,
-                            skippable=e.skippable,
-                            checkpoint_metadata=e.checkpoint_metadata,
-                            agent_context={
-                                "agent_name": self.name,
-                                "iteration": iteration,
-                                "messages": messages_dict,
-                                "tool_results": tool_results,
-                                "pending_tool_call": {
-                                    "name": tool_call["name"],
-                                    "arguments": tool_call["arguments"],
-                                    "tool_call_index": response.tool_calls.index(tool_call),
-                                },
-                                "all_tool_calls": all_tool_calls,
-                                "all_citations": [c.to_dict() for c in all_citations],
-                                "model_config": self._model_config_snapshot(),
-                            },
-                        ) from e
-
-                    except ToolCannotPauseError:
-                        # The tool had to pause for a person and could not. Fail the
-                        # run: handed to the model as a tool error, the model carries
-                        # on as if the person had been asked.
-                        raise
-
-                    except Exception as e:
-                        if getattr(e, "_agnt5_checkpoint_failure", False):
-                            raise
-                        # Regular tool errors - log and continue
-                        self.logger.error(f"Tool execution error: {e}")
-                        tool_results.append(
-                            {"tool": tool_name, "result": None, "error": str(e)}
-                        )
-
-                # Add tool results to conversation
-                results_text = "\n".join([
-                    f"Tool: {tr['tool']}\nResult: {tr['result']}"
-                    if tr["error"] is None
-                    else f"Tool: {tr['tool']}\nError: {tr['error']}"
-                    for tr in tool_results
-                ])
-                messages.append(Message.user(
-                    f"Tool results:\n{results_text}\n\n"
-                    f"Please provide your final answer based on these results."
+        if all(tr.get("tool_call_id") for tr in tool_results):
+            # The answer and the round's other results go back as tool
+            # results, paired with the calls the saved reply made.
+            for tr in tool_results:
+                messages.append(Message.tool_result(
+                    tool_call_id=tr["tool_call_id"],
+                    content=(tr["result"] if tr["error"] is None else f"Error: {tr['error']}") or "",
                 ))
-
-                # Continue loop for agent to process results
-
-            else:
-                # No tool calls - agent is done
-                self.logger.debug(f"Agent completed after {iteration + 1} iterations")
-                # Save conversation before returning
-                if isinstance(context, AgentContext):
-                    await context.save_conversation_history(messages)
-
-                # Reset parent to workflow before emitting agent.completed
-                context.restore_parent(original_agent_parent)
-
-                # Emit completion checkpoint
-                # Skip if executor already manages lifecycle (to avoid duplicate events)
-                if context and not getattr(context, '_executor_managed_lifecycle', False):
-                    await context._emit_checkpoint_async(AgentCompleted(
-                        name=self.name,
-                        correlation_id=agent_correlation_id,
-                        parent_correlation_id=context._parent_correlation_id,
-                        iterations=iteration + 1,
-                        tool_calls_count=len(all_tool_calls),
-                        output_length=len(response.text),
-                        metadata={"name": self.name},
+            # Calls after the paused one never ran. A provider refuses a call
+            # with no result, so each gets one that says so.
+            answered = {tr["tool_call_id"] for tr in tool_results}
+            reply = next(
+                (m for m in reversed(messages) if m.role == lm.MessageRole.ASSISTANT and m.tool_calls),
+                None,
+            )
+            for call in (reply.tool_calls if reply is not None else []):
+                if call.get("id") and call["id"] not in answered:
+                    messages.append(Message.tool_result(
+                        tool_call_id=call["id"], content=_NOT_RUN_AFTER_PAUSE_RESULT
                     ))
-
-                return AgentResult(
-                    output=response.text,
-                    tool_calls=all_tool_calls,
-                    context=context,
-                    citations=all_citations,
-                )
-
-            iteration += 1
-
-        # Max iterations reached
-        self.logger.warning(f"Agent reached max iterations ({self.max_iterations})")
-        final_output = messages[-1].content if messages else "No output generated"
-        # Save conversation before returning
-        if isinstance(context, AgentContext):
-            await context.save_conversation_history(messages)
-
-        # Reset parent to workflow before emitting agent.completed
-        context.restore_parent(original_agent_parent)
-
-        # Emit completion checkpoint (iterations == max_iterations indicates max iterations reached)
-        # Skip if executor already manages lifecycle (to avoid duplicate events)
-        if context and not getattr(context, '_executor_managed_lifecycle', False):
-            await context._emit_checkpoint_async(AgentCompleted(
-                name=self.name,
-                correlation_id=agent_correlation_id,
-                parent_correlation_id=context._parent_correlation_id,
-                iterations=self.max_iterations,
-                tool_calls_count=len(all_tool_calls),
-                output_length=len(final_output),
-                metadata={"name": self.name},
+        else:
+            # A run paused by an earlier SDK saved no call ids, so its reply
+            # holds no tool calls to pair results with: give them as text.
+            results_text = "\n".join([
+                f"Tool: {tr['tool']}\nResult: {tr['result']}"
+                if tr["error"] is None
+                else f"Tool: {tr['tool']}\nError: {tr['error']}"
+                for tr in tool_results
+            ])
+            messages.append(Message.user(
+                f"Tool results:\n{results_text}\n\n"
+                f"Please provide your final answer based on these results."
             ))
 
-        return AgentResult(
-            output=final_output,
-            tool_calls=all_tool_calls,
-            context=context,
-            citations=all_citations,
+        resume = _ResumeState(
+            messages=messages,
+            iteration=agent_context["iteration"] + 1,
+            all_tool_calls=list(agent_context["all_tool_calls"]),
+            # Saved by runs that paused before citations were kept: default to none.
+            all_citations=citations_from_dicts(agent_context.get("all_citations")),
         )
+        result: Optional[AgentResult] = None
+        async for item in self._run_core(user_response, context=context, _resume=resume):
+            if isinstance(item, AgentResult):
+                result = item
+        if result is None:
+            raise RuntimeError("Agent completed without producing a result")
+        return result
+

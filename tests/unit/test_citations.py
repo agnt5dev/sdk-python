@@ -162,7 +162,8 @@ async def test_streaming_agent_run_returns_citations():
 
 
 class TurnModel(LanguageModel):
-    """Returns one scripted response per generate() call."""
+    """Returns one scripted response per call, from generate() or, as the
+    agent loop calls it without tools, from stream()."""
 
     def __init__(self, responses):
         self.responses = list(responses)
@@ -173,8 +174,19 @@ class TurnModel(LanguageModel):
         return self.responses[len(self.requests) - 1]
 
     async def stream(self, request: GenerateRequest):
-        raise NotImplementedError
-        yield  # pragma: no cover
+        response = await self.generate(request)
+        yield LMCompleted(
+            name="mock",
+            correlation_id="c",
+            parent_correlation_id="p",
+            model="mock",
+            provider="mock",
+            output_data={
+                "text": response.text,
+                "tool_calls": response.tool_calls,
+                "citations": [citation.to_dict() for citation in response.citations or []],
+            },
+        )
 
 
 def _usage():
@@ -216,18 +228,19 @@ async def test_agent_resumed_after_a_pause_keeps_earlier_citations():
     model = TurnModel([GenerateResponse(text="Firms like it.", usage=_usage(), citations=[REVIEW])])
     agent = Agent(name="researcher", model=model, instructions="Answer.")
 
-    result = await agent.resume_from_hitl(
-        context=_workflow_ctx(),
-        agent_context={
-            "messages": [{"role": "user", "content": "Which CRM?"}],
-            "iteration": 0,
-            "all_tool_calls": [],
-            "all_citations": [CRM.to_dict()],
-            "tool_results": [],
-            "pending_tool_call": {"name": "ask_user", "arguments": "{}", "tool_call_index": 0},
-        },
-        user_response="small firms",
-    )
+    with pytest.warns(DeprecationWarning, match="resume_from_hitl"):
+        result = await agent.resume_from_hitl(
+            context=_workflow_ctx(),
+            agent_context={
+                "messages": [{"role": "user", "content": "Which CRM?"}],
+                "iteration": 0,
+                "all_tool_calls": [],
+                "all_citations": [CRM.to_dict()],
+                "tool_results": [],
+                "pending_tool_call": {"name": "ask_user", "arguments": "{}", "tool_call_index": 0},
+            },
+            user_response="small firms",
+        )
 
     assert result.citations == [CRM, REVIEW]
 
@@ -237,17 +250,18 @@ async def test_agent_paused_before_citations_were_kept_resumes_without_them():
     model = TurnModel([GenerateResponse(text="Firms like it.", usage=_usage())])
     agent = Agent(name="researcher", model=model, instructions="Answer.")
 
-    result = await agent.resume_from_hitl(
-        context=_workflow_ctx(),
-        agent_context={
-            "messages": [{"role": "user", "content": "Which CRM?"}],
-            "iteration": 0,
-            "all_tool_calls": [],
-            "tool_results": [],
-            "pending_tool_call": {"name": "ask_user", "arguments": "{}", "tool_call_index": 0},
-        },
-        user_response="small firms",
-    )
+    with pytest.warns(DeprecationWarning, match="resume_from_hitl"):
+        result = await agent.resume_from_hitl(
+            context=_workflow_ctx(),
+            agent_context={
+                "messages": [{"role": "user", "content": "Which CRM?"}],
+                "iteration": 0,
+                "all_tool_calls": [],
+                "tool_results": [],
+                "pending_tool_call": {"name": "ask_user", "arguments": "{}", "tool_call_index": 0},
+            },
+            user_response="small firms",
+        )
 
     assert result.output == "Firms like it."
     assert result.citations == []

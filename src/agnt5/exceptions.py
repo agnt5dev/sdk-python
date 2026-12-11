@@ -190,6 +190,22 @@ class ExecutionError(AGNT5Error):
     pass
 
 
+class MaxIterationsExceededError(ExecutionError):
+    """Raised when an agent uses all its ``max_iterations`` without a final answer.
+
+    The model was still calling tools when the limit was reached, so the run
+    has no answer to return. Raise ``max_iterations`` if the task needs more
+    rounds of tool calls.
+    """
+
+    def __init__(self, agent_name: str, max_iterations: int) -> None:
+        super().__init__(
+            f"Agent '{agent_name}' used all {max_iterations} iterations without a final answer"
+        )
+        self.agent_name = agent_name
+        self.max_iterations = max_iterations
+
+
 class RetryError(ExecutionError):
     """Raised when a function exceeds maximum retry attempts.
 
@@ -1067,6 +1083,21 @@ class _ApprovalPending(BaseException):
         super().__init__(f"waiting for approval of {len(request_ids)} tool call(s)")
         self.request_ids = tuple(request_ids)
         self.tool = tool
+
+
+class _RecordedError(AGNT5Error):
+    """A failure an earlier attempt of this run recorded, raised again on replay.
+
+    A caller that handles a failure and carries on, such as an agent that
+    hands a tool's error to the model, has acted on that error. When the run
+    is replayed the work is not run again: this is raised with the recorded
+    message, so the caller sees the error it saw the first time.
+    """
+
+    def __init__(self, message: str, *, error_type: str = "") -> None:
+        super().__init__(message)
+        # The class name of the error first raised.
+        self.error_type = error_type
 
 
 class NotImplementedError(AGNT5Error):

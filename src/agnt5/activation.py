@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import math
 import struct
 from contextlib import contextmanager
@@ -26,6 +27,7 @@ from .exceptions import (
     UnpricedModelError,
     _ApprovalPending,
     _ModelInputError,
+    _RecordedError,
 )
 
 DURABLE_ACTIVATION_V1 = "durable_activation_v1"
@@ -275,7 +277,8 @@ class ActivationDecision:
     # On EXECUTE of a model call on a run with a cost cap.
     spend: ActivationSpendReceipt | None = None
     # On UNKNOWN_OUTCOME: the receipt's code and inline data, such as
-    # ``run_cost_cap`` and the cap, spend and reservation it names.
+    # ``run_cost_cap`` and the cap, spend and reservation it names, or the
+    # code and error an earlier attempt recorded when the work itself failed.
     error_code: str = ""
     error_data: bytes | None = None
 
@@ -701,6 +704,11 @@ class ActivationDefinition:
         )
 
 
+#: The error code of a call whose error failed the run rather than the call,
+#: such as a tool that needs a person where the run cannot pause.
+RUN_FATAL_ERROR_CODE = "RUN_FATAL"
+
+
 class ActivationClient:
     """Fail-closed activation operations over an injected native transport."""
 
@@ -828,7 +836,14 @@ class ActivationClient:
         # before this activation does, so a later attempt reads the same.
         from .state import keep_pending_reads
 
-        await keep_pending_reads(request.run_id)
+        try:
+            await keep_pending_reads(request.run_id)
+        except Exception as error:
+            # The work never started, so this is not its failure. An agent
+            # that took it for a tool's error would tell the model the tool
+            # failed, and a later attempt would run the tool.
+            error._agnt5_checkpoint_failure = True
+            raise
         decision = await self._transport.begin(request)
         if decision.activation_id != expected_id:
             raise ActivationError(
@@ -999,8 +1014,16 @@ class ActivationClient:
         completion_evidence: Callable[[T], tuple[ActivationEvidence, ...]] | None = None,
         failure_evidence: Callable[[Exception], tuple[ActivationEvidence, ...]] | None = None,
         failure_usage: Callable[[Exception], ActivationUsage | None] | None = None,
+        failure_is_result: bool = False,
     ) -> tuple[T, ActivationDecision | ActivationCompletionReceipt]:
-        """Execute or replay one activation, returning only after durable acceptance."""
+        """Execute or replay one activation, returning only after durable acceptance.
+
+        ``failure_is_result`` is for a caller that handles the failure and
+        carries on, such as an agent handing a tool's error to the model. The
+        failure is then recorded as final whatever the recovery policy, and a
+        replay raises it again instead of running the work a second time, so
+        the caller acts on the same error both times.
+        """
 
         if max_attempts is not None and max_attempts < 1:
             raise ValueError("max_attempts must be positive")
@@ -1026,6 +1049,10 @@ class ActivationClient:
                 if decision.kind is ActivationDecisionKind.APPROVAL_REQUIRED:
                     # The call never started: nothing to complete or fail.
                     raise _ApprovalPending((decision.request_id,), tool=request.display_name)
+                if failure_is_result:
+                    recorded = _recorded_failure(decision, failure_error_code)
+                    if recorded is not None:
+                        raise recorded
                 if decision.kind is not ActivationDecisionKind.EXECUTE:
                     raise _decision_error(decision)
                 if on_admitted is not None:
@@ -1052,6 +1079,9 @@ class ActivationClient:
                     # the same way on every attempt too.
                     retryable = (
                         failure_retryable
+                        # The caller acts on this failure, so it must not be
+                        # replaced by a later attempt's outcome.
+                        and not failure_is_result
                         and not isinstance(
                             user_error,
                             (
@@ -1068,6 +1098,13 @@ class ActivationClient:
                         ensure_ascii=False,
                         separators=(",", ":"),
                     ).encode("utf-8")
+                    # An error that fails the run, not the call, is recorded
+                    # under its own code: a replay then fails the run again,
+                    # instead of handing it to the caller as the call's result.
+                    run_fatal = failure_is_result and (
+                        isinstance(user_error, ToolCannotPauseError)
+                        or bool(getattr(user_error, "_agnt5_checkpoint_failure", False))
+                    )
                     failed_latency_ms = latency_ms()
                     usage = failure_usage(user_error) if failure_usage is not None else None
                     if usage is not None:
@@ -1075,7 +1112,7 @@ class ActivationClient:
                     receipt = await self.fail(
                         request,
                         decision,
-                        error_code=failure_error_code,
+                        error_code=RUN_FATAL_ERROR_CODE if run_fatal else failure_error_code,
                         error_data=error_data,
                         retryable=retryable,
                         external_outcome_certainty=failure_external_outcome_certainty,
@@ -1528,6 +1565,40 @@ def _cost_cap_refusal(decision: ActivationDecision) -> RunCostCapError | Unprice
         spent_micros=micros("spent_micros"),
         reservation_micros=micros("reservation_micros"),
     )
+
+
+def _recorded_failure(decision: ActivationDecision, error_code: str) -> _RecordedError | None:
+    """The error the work itself raised on an earlier attempt, if that is what
+    this decision reports.
+
+    Only a failure recorded under ``error_code`` counts. Any other code, such
+    as a worker lost mid-attempt, means nobody saw the work fail, so there is
+    no error to raise again and the outcome stays unknown.
+    """
+
+    if (
+        decision.kind is not ActivationDecisionKind.UNKNOWN_OUTCOME
+        or decision.error_code != error_code
+    ):
+        return None
+    data = None
+    if decision.error_data is not None:
+        try:
+            data = json.loads(decision.error_data)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            data = None
+    if not isinstance(data, dict) or not isinstance(data.get("message"), str):
+        # The call failed with its own error, but the record doesn't give it
+        # back, so the run fails with an unknown outcome instead of replaying
+        # it. Say so, or this looks like a worker lost mid-call.
+        logging.getLogger(__name__).warning(
+            "activation %s recorded a %s failure, but its error could not be read "
+            "back for replay; the run fails with an unknown outcome",
+            decision.activation_id,
+            error_code,
+        )
+        return None
+    return _RecordedError(data["message"], error_type=str(data.get("type") or ""))
 
 
 def _decision_error(

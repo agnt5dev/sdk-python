@@ -500,7 +500,10 @@ class AgentContext(Context):
             latency_ms=lambda: int((time.monotonic() - started) * 1000),
             failure_error_code="AGENT_HISTORY_READ_FAILED",
             failure_retryable=True,
-            failure_external_outcome_certainty="NO_EFFECT",
+            # A read changes nothing, but the native bridge accepts only
+            # UNKNOWN and refuses the failure otherwise, hiding the read's own
+            # error. The retry policy decides the next attempt either way.
+            failure_external_outcome_certainty="UNKNOWN",
         )
         return messages
 

@@ -11,7 +11,6 @@ from agnt5.agent import AgentRegistry
 from agnt5.agent.file_memory import FileMemory
 from agnt5.agent.file_memory.config import Offload
 from agnt5.agent.file_memory.offload import Offloader, split_parts
-from agnt5.lm import Message
 from agnt5.tool import ToolRegistry
 
 RUN = "61676e35-0100-8000-8000-0000000000a1"
@@ -47,26 +46,38 @@ def agent_with_lookup(model, size: int, **memory_options) -> Agent:
 
 
 def tool_message(request, call_id: str) -> str:
-    """The tool result the model read. The streaming path sends it as a tool
-    message; the other two fold every result into one user message."""
+    """The tool result the model read, sent as a tool message."""
     for message in request.messages:
         if message.tool_call_id == call_id:
             return message.content
-    return next(m.content for m in request.messages if m.content.startswith("Tool results:"))
+    raise AssertionError(f"no tool result for {call_id}")
+
+
+async def resume_paused_run(agent, ctx):
+    """Continue a run that paused on its first tool call, as the deprecated
+    resume_from_hitl does, through the same loop run() uses."""
+    with pytest.warns(DeprecationWarning, match="resume_from_hitl"):
+        await agent.resume_from_hitl(
+            context=ctx,
+            agent_context={
+                "messages": [{"role": "user", "content": "hello"}],
+                "iteration": 0,
+                "all_tool_calls": [],
+                "tool_results": [],
+                "pending_tool_call": {"name": "ask", "arguments": "{}", "tool_call_index": 0},
+            },
+            user_response="yes",
+        )
 
 
 async def run_path(path: str, agent: Agent, ctx) -> None:
     if path == "run_core":
         await agent.run("hello", context=ctx)
-    elif path == "run_impl":
-        await agent._run_impl("hello", context=ctx)
     else:
-        await agent._continue_execution_from_iteration(
-            context=ctx, messages=[Message.user("hello")], iteration=0, all_tool_calls=[]
-        )
+        await resume_paused_run(agent, ctx)
 
 
-@pytest.mark.parametrize("path", ["run_core", "run_impl", "continue"])
+@pytest.mark.parametrize("path", ["run_core", "resume"])
 async def test_a_large_tool_result_reaches_the_model_as_a_pointer(
     path, scripted_model, instance_turn, state_engine
 ):

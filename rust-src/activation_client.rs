@@ -349,8 +349,11 @@ fn decision_to_python(decision: ActivationDecision) -> PyResult<PyActivationDeci
             receipt,
         } => {
             // A refusal such as `run_cost_cap` carries its numbers here, so
-            // Python can raise an error that names them. Only inline data
-            // is read: a refusal's payload is a few bytes of JSON.
+            // Python can raise an error that names them. A failure the work
+            // itself recorded carries its error, which a caller that already
+            // acted on it, such as an agent that gave it to the model, raises
+            // again to replay the same way. Only inline data is read: the SDK
+            // records both inline.
             let error_data = match receipt.error_data.and_then(|payload| payload.value) {
                 Some(activation_payload::Value::InlineData(value)) => Some(value),
                 _ => None,
@@ -754,6 +757,44 @@ mod tests {
             "activation attempt is owned by another worker session"
         );
         assert!(!converted.message.contains(secret_session));
+    }
+
+    #[test]
+    fn an_unknown_outcome_reaches_python_with_the_recorded_failure() {
+        let recorded = br#"{"message":"boom","type":"ValueError"}"#.to_vec();
+        let decision = ActivationDecision::UnknownOutcome {
+            activation_id: "activation-1".to_string(),
+            receipt: agnt5_sdk_core::pb::ActivationUnknownOutcomeReceipt {
+                error_code: "TOOL_FAILED".to_string(),
+                error_data: Some(ActivationPayload {
+                    value: Some(activation_payload::Value::InlineData(recorded.clone())),
+                }),
+                accepted_journal_offset: 9,
+            },
+        };
+
+        let converted = decision_to_python(decision).expect("UNKNOWN_OUTCOME decision");
+
+        assert_eq!(converted.message, "TOOL_FAILED");
+        assert_eq!(converted.error_code, "TOOL_FAILED");
+        assert_eq!(converted.error_data, Some(recorded));
+    }
+
+    #[test]
+    fn an_unknown_outcome_without_inline_error_data_reaches_python_without_it() {
+        let decision = ActivationDecision::UnknownOutcome {
+            activation_id: "activation-1".to_string(),
+            receipt: agnt5_sdk_core::pb::ActivationUnknownOutcomeReceipt {
+                error_code: "WORKER_LOST".to_string(),
+                error_data: None,
+                accepted_journal_offset: 9,
+            },
+        };
+
+        let converted = decision_to_python(decision).expect("UNKNOWN_OUTCOME decision");
+
+        assert_eq!(converted.message, "WORKER_LOST");
+        assert_eq!(converted.error_data, None);
     }
 
     #[test]

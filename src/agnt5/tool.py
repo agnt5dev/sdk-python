@@ -397,6 +397,12 @@ def _extract_schema_from_function(func: Callable) -> Dict[str, Any]:
     return {"input_schema": input_schema, "output_schema": output_schema}
 
 
+#: Runs a tool's handler, given as a no-argument callable, and returns what
+#: the caller should get. The agent passes one that applies its tool
+#: callbacks, so they run inside the call's durable record.
+_Around = Callable[[Callable[[], Awaitable[Any]]], Awaitable[Any]]
+
+
 class Tool:
     """
     Represents a tool that agents can use.
@@ -494,12 +500,15 @@ class Tool:
         stable_key: Optional[str],
         tool_call_id: Optional[str] = None,
         iteration: Optional[int] = None,
+        _around: Optional[_Around] = None,
     ) -> Any:
         """Invoke using a provider/tool-call identity when one is available.
 
         Only the agent loop calls this, for a tool call the model proposed,
         so everything the call runs, nested calls and tasks included, is
-        marked as the model's.
+        marked as the model's. ``_around`` wraps running the handler with
+        the agent's tool callbacks, inside the call's durable record, so a
+        replay returns what the callbacks produced without running them.
         """
         active = current_activation()
         parent = (
@@ -519,6 +528,7 @@ class Tool:
                 stable_key=stable_key,
                 tool_call_id=tool_call_id,
                 iteration=iteration,
+                around=_around,
             )
 
     async def _invoke_model_proposed(
@@ -529,6 +539,7 @@ class Tool:
         stable_key: Optional[str],
         tool_call_id: Optional[str],
         iteration: Optional[int],
+        around: Optional[_Around] = None,
     ) -> Any:
         def execute(requires_confirmation: bool = False) -> Awaitable[Any]:
             return self._invoke(
@@ -538,6 +549,9 @@ class Tool:
                 tool_call_id=tool_call_id,
                 iteration=iteration,
                 requires_confirmation=requires_confirmation,
+                # The agent hands this call's error to the model and goes on.
+                failure_is_result=True,
+                around=around,
             )
 
         try:
@@ -658,6 +672,8 @@ class Tool:
         tool_call_id: Optional[str] = None,
         iteration: Optional[int] = None,
         requires_confirmation: bool = False,
+        failure_is_result: bool = False,
+        around: Optional[_Around] = None,
     ) -> Any:
         """
         Invoke the tool with given arguments.
@@ -687,6 +703,8 @@ class Tool:
                 tool_call_id=tool_call_id,
                 iteration=iteration,
                 requires_confirmation=requires_confirmation,
+                failure_is_result=failure_is_result,
+                around=around,
             )
         if requires_confirmation:
             # The worker skipped its own confirmation because the platform
@@ -739,7 +757,10 @@ class Tool:
                     },
                 ) as span:
                     # Handler is already async (validated in tool() decorator)
-                    result = await self.handler(ctx, **kwargs)
+                    if around is not None:
+                        result = await around(lambda: self.handler(ctx, **kwargs))
+                    else:
+                        result = await self.handler(ctx, **kwargs)
 
                     # Add output data to span for trace visibility
                     span.set_attribute("output.data", _serialize_for_span(result))
@@ -773,6 +794,8 @@ class Tool:
         tool_call_id: Optional[str] = None,
         iteration: Optional[int] = None,
         requires_confirmation: bool = False,
+        failure_is_result: bool = False,
+        around: Optional[_Around] = None,
     ) -> Any:
         logical_key = (
             f"tool:{self.name}:{stable_key}"
@@ -810,6 +833,7 @@ class Tool:
                 stable_key=stable_key,
                 allow_activation=False,
                 allow_memo=False,
+                around=around,
             )
 
         retryable = self.recovery_policy in {
@@ -827,6 +851,7 @@ class Tool:
                 failure_error_code="TOOL_FAILED",
                 failure_retryable=retryable,
                 failure_external_outcome_certainty="UNKNOWN",
+                failure_is_result=failure_is_result,
             )
             return result
         finally:

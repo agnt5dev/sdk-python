@@ -8,8 +8,8 @@ import logging
 import os
 import time
 from contextvars import ContextVar
-from dataclasses import replace
-from typing import Any, AsyncGenerator, Dict, List, Optional
+from dataclasses import dataclass, replace
+from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, List, Optional
 
 import httpx
 
@@ -61,6 +61,84 @@ _model_stream_activation_execute: ContextVar[bool] = ContextVar(
     "agnt5_model_stream_activation_execute",
     default=False,
 )
+
+
+@dataclass
+class _ModelCallHook:
+    """What an agent's model callbacks decided for one model call.
+
+    The agent sets it around a durable model call. The call's MODEL
+    activation applies it while it executes: ``override`` answers instead of
+    the provider, and ``after`` replaces the response. The activation then
+    records the response the agent will use, so a replay returns it without
+    asking the provider or running the callbacks again.
+    """
+
+    override: Optional["GenerateResponse"] = None
+    after: Optional[Callable[["GenerateResponse"], Awaitable["GenerateResponse"]]] = None
+
+
+_model_call_hook: ContextVar[Optional[_ModelCallHook]] = ContextVar(
+    "agnt5_model_call_hook",
+    default=None,
+)
+
+
+def _model_call_is_durable(*, stream: bool) -> bool:
+    """Whether a model call made now runs as its own MODEL activation.
+
+    The one rule for both: ``generate`` and ``stream`` route by it, and an
+    agent uses it to know whether the call will apply its model callbacks.
+    A call made while a MODEL activation of the same kind executes is that
+    activation's own provider call.
+    """
+    from ..context import get_current_context
+
+    current_ctx = get_current_context()
+    executing = _model_stream_activation_execute if stream else _model_activation_execute
+    return (
+        bool(current_ctx)
+        and not executing.get()
+        and (getattr(current_ctx, "_trace_metadata", None) or {}).get("durable_activation_v1")
+        == "true"
+    )
+
+
+def _completed_event(
+    response: "GenerateResponse",
+    *,
+    model: str,
+    provider: str,
+    correlation_id: str,
+    parent_correlation_id: str,
+    duration_ms: int = 0,
+    replayed: bool = False,
+) -> LMCompleted:
+    """The completion event for a response the stream did not get from the
+    provider as is: a replayed one, or one an agent's callback gave."""
+    usage = response.usage
+    output_data: Dict[str, Any] = {
+        "text": response.text,
+        "tool_calls": response.tool_calls,
+        "citations": [citation.to_dict() for citation in response.citations],
+        "model": model,
+    }
+    if replayed:
+        output_data["replayed"] = True
+    return LMCompleted(
+        name=model,
+        correlation_id=correlation_id,
+        parent_correlation_id=parent_correlation_id,
+        model=model,
+        provider=provider,
+        input_tokens=usage.prompt_tokens if usage else 0,
+        output_tokens=usage.completion_tokens if usage else 0,
+        total_tokens=usage.total_tokens if usage else 0,
+        cached_tokens=usage.cached_tokens if usage else 0,
+        finish_reason=response.finish_reason,
+        output_data=output_data,
+        duration_ms=duration_ms,
+    )
 
 try:
     from .._core import LanguageModel as RustLanguageModel
@@ -313,14 +391,7 @@ class LMClient(LanguageModel):
 
         current_ctx = get_current_context()
         durable_execute = _model_activation_execute.get()
-        if (
-            current_ctx
-            and not durable_execute
-            and (getattr(current_ctx, "_trace_metadata", None) or {}).get(
-                "durable_activation_v1"
-            )
-            == "true"
-        ):
+        if _model_call_is_durable(stream=False):
             return await self._generate_durable(request, current_ctx)
         step_key = None
         content_hash = None
@@ -416,6 +487,10 @@ class LMClient(LanguageModel):
                 "runtime negotiated durable_activation_v1 but no activation client is available",
             )
         self._check_parts(request)
+        # Taken here, so the provider call inside the activation, and any model
+        # call a callback makes, don't apply it again.
+        hook = _model_call_hook.get()
+        _model_call_hook.set(None)
         policy = _model_recovery_policy(request.config.recovery_policy)
         stable_key = context.allocate_activation_key("model", request.model)
         activation_request = activation_request_from_context(
@@ -429,6 +504,9 @@ class LMClient(LanguageModel):
             model_bounds=model_call_bounds(request, self._call_provider(request.model)),
         )
         admitted: ActivationDecision | None = None
+        # The provider's reply, once it answered. The provider bills the call
+        # even if the after-model callback then fails it.
+        billed: GenerateResponse | None = None
         started = time.monotonic()
 
         def on_admitted(decision: ActivationDecision) -> None:
@@ -436,6 +514,8 @@ class LMClient(LanguageModel):
             admitted = decision
 
         async def execute() -> GenerateResponse:
+            nonlocal billed
+            billed = None
             if admitted is None:
                 from ..exceptions import ActivationError, ActivationErrorCode
 
@@ -444,11 +524,24 @@ class LMClient(LanguageModel):
                     "model activation executed without admitted authority",
                 )
             activation_token = _set_current_activation(admitted)
-            execute_token = _model_activation_execute.set(True)
             try:
-                return await self.generate(_within_reservation(request, admitted))
+                execute_token = _model_activation_execute.set(True)
+                try:
+                    if hook is not None and hook.override is not None:
+                        response = hook.override
+                    else:
+                        response = await self.generate(_within_reservation(request, admitted))
+                        billed = response
+                finally:
+                    _model_activation_execute.reset(execute_token)
+                # The callback runs while this call's activation is current,
+                # as on the stream path: a durable call it makes is keyed
+                # under this call, so a replay, which runs no callback, keys
+                # the run's later calls as the first attempt did.
+                if hook is not None and hook.after is not None:
+                    response = await hook.after(response)
+                return response
             finally:
-                _model_activation_execute.reset(execute_token)
                 _reset_current_activation(activation_token)
 
         result, _receipt = await activation_client.run(
@@ -476,9 +569,11 @@ class LMClient(LanguageModel):
             ),
             completion_evidence=_model_terminal_evidence,
             # A provider error that carries the usage it billed, the same
-            # usage a completed call would have reported.
+            # usage a completed call would have reported, or the reply of a
+            # call the after-model callback failed.
             failure_usage=lambda error: _failed_call_usage(
                 getattr(error, "usage", None),
+                billed.usage if billed is not None else None,
                 provider=self._call_provider(request.model),
                 model=request.model,
             ),
@@ -548,14 +643,7 @@ class LMClient(LanguageModel):
     async def stream(self, request: GenerateRequest) -> AsyncGenerator[Event, None]:
         """Stream completion from LLM as Event objects."""
         current_ctx = get_current_context()
-        if (
-            current_ctx
-            and not _model_stream_activation_execute.get()
-            and (getattr(current_ctx, "_trace_metadata", None) or {}).get(
-                "durable_activation_v1"
-            )
-            == "true"
-        ):
+        if _model_call_is_durable(stream=True):
             async for event in self._stream_durable(request, current_ctx):
                 yield event
             return
@@ -678,6 +766,8 @@ class LMClient(LanguageModel):
                 "runtime negotiated durable_activation_v1 but no activation client is available",
             )
         self._check_parts(request)
+        hook = _model_call_hook.get()
+        _model_call_hook.set(None)
         policy = _model_recovery_policy(request.config.recovery_policy)
         model = self._prepare_model_name(request.model)
         activation_request = activation_request_from_context(
@@ -738,26 +828,13 @@ class LMClient(LanguageModel):
                 block_type="text",
                 index=0,
             )
-            usage = replayed.usage
-            completed_event = LMCompleted(
-                name=model,
-                correlation_id=correlation_id,
-                parent_correlation_id=parent_correlation_id,
+            completed_event = _completed_event(
+                replayed,
                 model=model,
                 provider=self._provider or "unknown",
-                input_tokens=usage.prompt_tokens if usage else 0,
-                output_tokens=usage.completion_tokens if usage else 0,
-                total_tokens=usage.total_tokens if usage else 0,
-                cached_tokens=usage.cached_tokens if usage else 0,
-                finish_reason=replayed.finish_reason,
-                output_data={
-                    "text": replayed.text,
-                    "tool_calls": replayed.tool_calls,
-                    "citations": [citation.to_dict() for citation in replayed.citations],
-                    "model": model,
-                    "replayed": True,
-                },
-                duration_ms=0,
+                correlation_id=correlation_id,
+                parent_correlation_id=parent_correlation_id,
+                replayed=True,
             )
             yield completed_event
             return
@@ -778,7 +855,12 @@ class LMClient(LanguageModel):
         provider_error: Exception | None = None
         try:
             try:
-                async for event in self.stream(_within_reservation(request, decision)):
+                events = (
+                    self._override_events(hook.override, model, decision.activation_id, context)
+                    if hook is not None and hook.override is not None
+                    else self.stream(_within_reservation(request, decision))
+                )
+                async for event in events:
                     if isinstance(event, LMContentBlockDelta) and event.content:
                         encoded = str(event.content).encode("utf-8")
                         partial_hash.update(encoded)
@@ -875,6 +957,59 @@ class LMClient(LanguageModel):
                     yield failure_event
                 raise error
 
+            if hook is not None and hook.after is not None:
+                # The streamed deltas showed the provider's reply; the
+                # completion event and the record carry what the agent uses.
+                try:
+                    terminal_response = await hook.after(terminal_response)
+                except Exception as error:
+                    # The callback failed the call, so the call's record
+                    # says so, as it does when generate runs it: otherwise
+                    # the call stays open and the next attempt waits on it.
+                    # A reply the provider gave was billed, so the failure
+                    # carries its usage for the run's cost cap.
+                    failed_latency_ms = int((time.monotonic() - started) * 1000)
+                    failed_usage = (
+                        _failed_call_usage(
+                            terminal_response.usage,
+                            provider=self._call_provider(model),
+                            model=model,
+                        )
+                        if hook.override is None
+                        else None
+                    )
+                    await activation_client.fail(
+                        activation_request,
+                        decision,
+                        error_code="MODEL_FAILED",
+                        error_data=json.dumps(
+                            failure_error_data(error),
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        ).encode("utf-8"),
+                        retryable=policy
+                        in {
+                            ActivationRecoveryPolicy.IDEMPOTENT_RETRY,
+                            ActivationRecoveryPolicy.DURABLE_STEPS,
+                        },
+                        external_outcome_certainty="UNKNOWN",
+                        latency_ms=failed_latency_ms,
+                        usage=(
+                            replace(failed_usage, latency_ms=failed_latency_ms)
+                            if failed_usage is not None
+                            else None
+                        ),
+                    )
+                    frame.close()
+                    raise
+                terminal = _completed_event(
+                    terminal_response,
+                    model=terminal.model or model,
+                    provider=terminal.provider,
+                    correlation_id=terminal.correlation_id,
+                    parent_correlation_id=terminal.parent_correlation_id,
+                    duration_ms=terminal.duration_ms or 0,
+                )
             usage = terminal_response.usage
             await activation_client.complete(
                 activation_request,
@@ -896,6 +1031,47 @@ class LMClient(LanguageModel):
             frame.close()
             _model_stream_activation_execute.reset(execute_token)
             _reset_current_activation(activation_token)
+
+    async def _override_events(
+        self,
+        response: GenerateResponse,
+        model: str,
+        correlation_id: str,
+        context: Any,
+    ) -> AsyncGenerator[Event, None]:
+        """A stream of a response an agent's before-model callback gave
+        instead of asking the provider."""
+        parent_correlation_id = context.correlation_id
+        yield LMContentBlockStarted(
+            name=model,
+            correlation_id=correlation_id,
+            parent_correlation_id=parent_correlation_id,
+            block_type="text",
+            index=0,
+        )
+        if response.text:
+            yield LMContentBlockDelta(
+                name=model,
+                correlation_id=correlation_id,
+                parent_correlation_id=parent_correlation_id,
+                content=response.text,
+                block_type="text",
+                index=0,
+            )
+        yield LMContentBlockCompleted(
+            name=model,
+            correlation_id=correlation_id,
+            parent_correlation_id=parent_correlation_id,
+            block_type="text",
+            index=0,
+        )
+        yield _completed_event(
+            response,
+            model=model,
+            provider=self._provider or "unknown",
+            correlation_id=correlation_id,
+            parent_correlation_id=parent_correlation_id,
+        )
 
     def _model_activation_display_input(self, request: GenerateRequest) -> Dict[str, Any]:
         payload = _model_started_input(request)
