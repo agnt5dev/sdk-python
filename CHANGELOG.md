@@ -7,6 +7,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-11
+
+### Added
+
+- `Agent(memory=FileMemory())` (preview) gives a keyed agent's model memory it keeps as files: six file tools on the instance's durable state, a loaded block of core files within a token budget, a weekly consolidation run, and large tool results saved as files with a pointer. `FileMemory`, `Consolidation` and `Offload`, exported from `agnt5`, configure the layout, schedule and threshold; `DEFAULT_STARTER_FILES` lists the starter files. While offloading is on, `offload/` is readable alongside the roots you give. When one of memory's own writes is refused because the instance's state is full, the run still completes and its log says what memory couldn't save. Memory ignores trust labels for now, so use it with agents that don't read untrusted outside content. An agent without `memory=` is unchanged.
+
 ## [0.18.0] - 2026-12-11
 
 ### Upgrade
