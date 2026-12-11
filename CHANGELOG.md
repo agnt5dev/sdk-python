@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.17.2] - 2026-12-11
+
 ### Added
 
 - `.approvals` on the instance handles (preview), `InstanceApprovals` on `Client`'s and `AsyncInstanceApprovals` on `AsyncClient`'s, lists and answers an instance's approval requests from your backend. `pending()` returns the waiting requests, oldest first, `get(approval_id)` one request and its state, and `answer(approval_id, *, approve, token, principal=None)` the outcome. Listing, reading and answering need an API key with the new `approvals` scope. `principal` is recorded, not checked; on a `user` instance it defaults to that user. Requests are `ApprovalRequest` and outcomes `ApprovalOutcome`, frozen dataclasses; they and both handle classes are exported from `agnt5`. Needs a runtime with the instance approvals routes turned on.
