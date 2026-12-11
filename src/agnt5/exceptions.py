@@ -189,6 +189,22 @@ class ExecutionError(AGNT5Error):
     pass
 
 
+class MaxIterationsExceededError(ExecutionError):
+    """Raised when an agent uses all its ``max_iterations`` without a final answer.
+
+    The model was still calling tools when the limit was reached, so the run
+    has no answer to return. Raise ``max_iterations`` if the task needs more
+    rounds of tool calls.
+    """
+
+    def __init__(self, agent_name: str, max_iterations: int) -> None:
+        super().__init__(
+            f"Agent '{agent_name}' used all {max_iterations} iterations without a final answer"
+        )
+        self.agent_name = agent_name
+        self.max_iterations = max_iterations
+
+
 class RetryError(ExecutionError):
     """Raised when a function exceeds maximum retry attempts.
 

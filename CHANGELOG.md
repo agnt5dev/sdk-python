@@ -7,6 +7,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Changed
+
+- An agent that uses all its `max_iterations` while the model is still calling tools now fails with `MaxIterationsExceededError`, as it does in the TypeScript and Go SDKs. It used to return the last message as its output, usually a tool's raw result, as if it were the agent's answer. Catch `MaxIterationsExceededError` (an `ExecutionError`), or raise `max_iterations`, where a run needs more rounds of tool calls.
+
 ### Deprecated
 
 - `Agent.resume_from_hitl()`. A durable run resumes by replay, which the runtime does without it. It warns with a `DeprecationWarning` and will be removed in 0.20.0. Until then it continues the run in the same loop `run()` uses: the saved reply keeps its tool calls, and the user's answer goes back as the paused call's tool result. A run paused by an earlier SDK, whose snapshot has no call ids, still gets its results as one message.

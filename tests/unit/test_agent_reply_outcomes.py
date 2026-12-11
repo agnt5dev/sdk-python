@@ -139,3 +139,29 @@ async def test_a_streamed_run_that_ends_early_fails_too():
 
     with pytest.raises(ExecutionError, match="ended without a completion"):
         [event async for event in agent.stream("What is the answer?")]
+
+
+async def test_a_streamed_run_that_uses_all_its_iterations_fails_without_an_answer():
+    from agnt5.exceptions import MaxIterationsExceededError
+
+    charged = []
+    calls = [
+        ("", [{"id": f"call-{n}", "name": "charge", "arguments": '{"amount": 1}'}], "tool_calls")
+        for n in range(2)
+    ]
+    agent = Agent(
+        name="biller",
+        model=StreamingTools(calls),
+        instructions="Bill.",
+        tools=[charge_tool(charged)],
+        max_iterations=2,
+    )
+
+    events = []
+    with pytest.raises(MaxIterationsExceededError):
+        async for event in agent.stream("Charge until told to stop"):
+            events.append(event)
+
+    assert charged == [1, 1]
+    # The run did not answer with the last tool result.
+    assert not [e for e in events if e.event_type == "agent.completed"]

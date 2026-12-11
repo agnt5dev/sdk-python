@@ -50,6 +50,7 @@ from ..exceptions import (
     ChildAgentDepthError,
     ConfigurationError,
     ExecutionError,
+    MaxIterationsExceededError,
     ToolCannotPauseError,
     WaitingForUserInputException,
     _ApprovalPending,
@@ -2184,45 +2185,13 @@ class Agent:
                         yield agent_result
                         return
 
-                # Max iterations reached
+                # The model was still calling tools at the limit, so the run
+                # has no answer: its last message is a tool's result, not one.
+                # The conversation so far is kept, and the run fails.
                 self.logger.warning(f"Agent reached max iterations ({self.max_iterations})")
-                final_output = messages[-1].content if messages else "No output generated"
-
                 if isinstance(context, AgentContext):
                     await context.save_conversation_history(messages)
-
-                # Reset parent to workflow before emitting agent.completed
-                context.restore_parent(original_agent_parent)
-
-                # Emit agent.completed checkpoint for journal persistence (with max_iterations flag)
-                # Skip if executor already manages lifecycle (to avoid duplicate events)
-                if context and not self._lifecycle_managed(context):
-                    await context._emit_checkpoint_async(AgentCompleted(
-                        name=self.name,
-                        correlation_id=agent_correlation_id,
-                        parent_correlation_id=context._parent_correlation_id,
-                        iterations=self.max_iterations,
-                        tool_calls_count=len(all_tool_calls),
-                        metadata={"name": self.name},
-                    ))
-
-                # Add output data to span for trace visibility
-                span.set_attribute("output.data", _serialize_span_data(final_output))
-
-                agent_result = AgentResult(
-                    output=final_output,
-                    tool_calls=all_tool_calls,
-                    context=context,
-                    citations=all_citations,
-                )
-                agent_result = await self._run_after_agent_callback(
-                    context,
-                    user_message,
-                    history,
-                    prompt_context,
-                    agent_result,
-                )
-                yield agent_result
+                raise MaxIterationsExceededError(self.name, self.max_iterations)
 
         except Exception as e:
             # Reset parent to workflow before emitting agent.failed

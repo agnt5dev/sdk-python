@@ -23,7 +23,7 @@ from agnt5.activation import (
     activation_id,
 )
 from agnt5.agent import AgentContext, AgentRegistry, AgentResult, Handoff, handoff
-from agnt5.exceptions import WaitingForUserInputException
+from agnt5.exceptions import MaxIterationsExceededError, WaitingForUserInputException
 from agnt5.lm import GenerateRequest, GenerateResponse, LanguageModel, Message, TokenUsage
 from agnt5.lm.events import (
     LMCompleted,
@@ -669,10 +669,13 @@ async def test_agent_max_iterations():
         max_iterations=3,
     )
 
-    result = await agent.run("Keep calling tools")
+    # The model was still calling tools at the limit, so there is no answer.
+    with pytest.raises(MaxIterationsExceededError) as raised:
+        await agent.run("Keep calling tools")
 
-    # Should stop at max_iterations
-    assert len(result.tool_calls) <= 3
+    assert raised.value.agent_name == "loop_agent"
+    assert raised.value.max_iterations == 3
+    assert mock_lm.call_count == 3
 
 
 # Test Agent as Tool
