@@ -16,7 +16,13 @@ if not _agnt5_logger.handlers:
     _agnt5_logger.setLevel(_logging.DEBUG if _debug else _logging.INFO)
 
 from . import chat, eval, events, improvement, lm, serverless
-from ._agent_client import AcceptedEvent
+from ._agent_client import AcceptedEvent, Instance, Principal
+from ._approvals import (
+    ApprovalOutcome,
+    ApprovalRequest,
+    AsyncInstanceApprovals,
+    InstanceApprovals,
+)
 from ._outbox import (
     AsyncOutbox,
     Message,
@@ -130,11 +136,18 @@ from .exceptions import (
     AgentInstancesUnavailableError,
     AgentOutboxError,
     AGNT5Error,
+    ApprovalConflictError,
+    ApprovalExpiredError,
+    ApprovalNotFoundError,
     ApprovalRejectedError,
+    ApproverNotAllowedError,
     ConfigurationError,
     ExecutionError,
     FileTooLargeError,
+    InstanceExistsError,
+    InstanceNotFoundError,
     InvalidDataContentError,
+    InvalidInstanceRequestError,
     InvalidMappingError,
     InvalidTimerError,
     KeyKindMismatchError,
@@ -481,11 +494,17 @@ __all__ = [
     "MessageDelivery",
     "MessageStatus",
     "Outbox",
+    "ApprovalOutcome",
+    "ApprovalRequest",
     "AsyncClient",
+    "AsyncInstanceApprovals",
     "AsyncMappings",
     "Client",
+    "Instance",
+    "InstanceApprovals",
     "Mapping",
     "Mappings",
+    "Principal",
     "ReceivedEvent",
     "RunError",
     # Batch components
@@ -530,6 +549,9 @@ __all__ = [
     "SendRefusedError",
     "MessageNotFoundError",
     "MessageNotRetryableError",
+    "InstanceExistsError",
+    "InstanceNotFoundError",
+    "InvalidInstanceRequestError",
     "KeyKindMismatchError",
     "InvalidMappingError",
     "InvalidTimerError",
@@ -549,6 +571,10 @@ __all__ = [
     "ToolCannotPauseError",
     "ToolPolicyError",
     "ApprovalRejectedError",
+    "ApprovalExpiredError",
+    "ApprovalNotFoundError",
+    "ApprovalConflictError",
+    "ApproverNotAllowedError",
     "InvalidDataContentError",
     "UnsupportedFunctionalityError",
     "FileTooLargeError",

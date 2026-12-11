@@ -1250,3 +1250,43 @@ async def test_pause_checkpoint_keeps_state_restored_on_resume():
         await context.wait_for_user("Continue?")
 
     assert json.loads(caught.value.checkpoint_metadata["workflow_state"]) == {"stage": "deploy"}
+
+
+@pytest.mark.asyncio
+async def test_pause_after_resume_saves_each_replayed_step_once():
+    # A resumed run starts with the steps its last pause saved, then replays
+    # them. Recording a replayed step again used to add a second copy to every
+    # later pause, so a run with two approvals passed the record limit at its
+    # second pause even though the first one fit.
+    transport = WorkflowActivationTransport()
+    transport.replay_output = b'{"notes":"cached"}'
+    context, entity, _events = activation_context(transport)
+    entity._step_events = [
+        {"step_name": "step:load:0", "handler_name": "load", "result": {"notes": "cached"}},
+    ]
+
+    @function
+    async def load(_ctx: FunctionContext):
+        raise AssertionError("registered function ran on REPLAY")
+
+    await context.step(load)
+
+    with pytest.raises(WaitingForUserInputException) as caught:
+        await context.wait_for_user("Continue?")
+
+    step_events = json.loads(caught.value.checkpoint_metadata["step_events"])
+    assert step_events == [
+        {"step_name": "step:load:0", "handler_name": "load", "result": {"notes": "cached"}},
+    ]
+
+
+def test_a_redelivered_answer_is_saved_once():
+    # The same resume can reach the worker twice. Its answer must still go
+    # into the next pause once.
+    entity = WorkflowEntity(run_id="run-1", component_name="workflow")
+    entity.inject_user_response("yes")
+    entity.inject_user_response("yes")
+
+    assert [event["step_name"] for event in entity.resume_step_events()] == [
+        "user_response:run-1:0"
+    ]

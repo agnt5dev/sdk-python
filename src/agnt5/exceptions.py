@@ -1,7 +1,10 @@
 """AGNT5 SDK exceptions and error types."""
 
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
+
+if TYPE_CHECKING:
+    from ._approvals import ApprovalOutcome
 
 
 class AGNT5Error(Exception):
@@ -94,6 +97,72 @@ class ApprovalRejectedError(ToolPolicyError):
             result=result,
         )
         self.decided_by = decided_by
+
+
+class ApprovalExpiredError(ToolPolicyError):
+    """The call's approval request expired unanswered, or its approval expired
+    before the call could run, so it didn't run.
+
+    ``result`` says which: ``{"error": "expired"}`` for a request nobody
+    answered in time, ``{"error": "expired", "reason": "approval_expired"}``
+    for an approval that came too late to run. Making the call again asks
+    again. Not retryable as it stands.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        tool: Optional[str] = None,
+        step_id: Optional[str] = None,
+        result: Any = None,
+    ) -> None:
+        super().__init__(
+            message,
+            code="expired",
+            retryable=False,
+            tool=tool,
+            step_id=step_id,
+            result=result,
+        )
+
+
+class ApprovalNotFoundError(ToolPolicyError):
+    """The instance has no approval request with this id.
+
+    Raised from ``approvals.get`` and ``approvals.answer`` on an instance
+    handle. Not retryable.
+
+    Attributes:
+        approval_id: The id that wasn't found.
+    """
+
+    def __init__(self, message: str, *, approval_id: str) -> None:
+        super().__init__(message, code="not_found", retryable=False)
+        self.approval_id = approval_id
+
+
+class ApprovalConflictError(ToolPolicyError):
+    """Another answer, or the request's expiry, decided it first.
+
+    The request is decided once, so this answer changed nothing. Not
+    retryable.
+
+    Attributes:
+        winner: The outcome that decided the request.
+    """
+
+    def __init__(self, message: str, *, winner: "ApprovalOutcome") -> None:
+        super().__init__(message, code="conflict", retryable=False)
+        self.winner = winner
+
+
+class ApproverNotAllowedError(ToolPolicyError):
+    """This caller can't answer the request, such as an API key without the
+    ``approvals`` scope. The request keeps waiting. Not retryable."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="approver_not_allowed", retryable=False)
 
 
 class AutoDiscoveryError(ConfigurationError):
@@ -299,6 +368,55 @@ class KeyKindMismatchError(AgentInstanceError):
             f"{the_key} doesn't fit {the_agent}, whose key kind is {key_kind!r}. Reach a "
             "'user' agent with .user(user_id), and an agent of any other kind with "
             ".instance(key)."
+        )
+
+
+class InvalidInstanceRequestError(AgentInstanceError):
+    """The runtime refused a key, event, principal, role or list in the request.
+
+    ``reason`` says what it refused, such as ``"invalid_principals"`` for a
+    list it doesn't accept or ``"user_instance_principals"`` for principals
+    on a ``user`` instance, whose one principal is its user. A key or an
+    event the runtime refuses has ``code`` ``"INVALID_INBOX_ITEM"`` and
+    ``reason`` ``"invalid_inbox_item"``. Not retryable.
+    """
+
+    code = "INVALID_INSTANCE_REQUEST"
+
+    def __init__(self, message: str, *, reason: str, code: Optional[str] = None) -> None:
+        self.reason = reason
+        super().__init__(message, code=code)
+
+
+class InstanceExistsError(AgentInstanceError):
+    """``create`` named a key that already has a live instance.
+
+    Nothing changed. ``generation`` is the live instance's generation.
+    Replace its principals with ``set_principals`` instead. Not retryable.
+    """
+
+    code = "INSTANCE_EXISTS"
+
+    def __init__(self, generation: int, *, agent: str, key: str) -> None:
+        self.generation = generation
+        super().__init__(
+            f"Agent {agent!r} already has an instance for {key!r} (generation "
+            f"{generation}). Replace its principals with set_principals instead."
+        )
+
+
+class InstanceNotFoundError(AgentInstanceError):
+    """The key has no instance yet. Not retryable as it stands.
+
+    Create the instance with ``create``, or send it an event, first.
+    """
+
+    code = "INSTANCE_NOT_FOUND"
+
+    def __init__(self, *, agent: str, key: str) -> None:
+        super().__init__(
+            f"Agent {agent!r} has no instance for {key!r}. Create it with create(), "
+            "or send it an event, first."
         )
 
 
