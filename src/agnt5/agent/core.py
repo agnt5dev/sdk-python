@@ -691,8 +691,9 @@ class Agent:
         if consolidation and self.memory.consolidation is not None:
             self._use_run_model(self.memory.consolidation.model)
         # Kept for the run's end, when memory checks whether to ask for
-        # consolidation.
-        context._memory_run = memory_run
+        # consolidation. The owner is kept with it: an agent called as a
+        # tool shares this context, and its end isn't this run's.
+        context._memory_run = (self, memory_run)
         return memory_run
 
     def _use_run_model(self, model: Any) -> None:
@@ -711,10 +712,10 @@ class Agent:
         override = _run_model.get()
         if override is not None and override[0] is self:
             _run_model.set(None)
-        memory_run = getattr(context, "_memory_run", None)
-        if memory_run is not None:
+        kept = getattr(context, "_memory_run", None)
+        if kept is not None and kept[0] is self:
             context._memory_run = None
-            await memory_run.finish()
+            await kept[1].finish()
 
     def _tools_for_run(self, memory_run: Optional[Any]) -> Dict[str, Tool]:
         """The tools the model gets in this run: the agent's own, then

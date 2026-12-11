@@ -189,6 +189,45 @@ async def test_a_run_without_an_explicit_context_still_checks_the_mark(
     assert timer_sets(schedules) == [("timer_set", TIMER_KEY, 0, CONTENT_TIMER, "thread-7")]
 
 
+async def test_a_child_agent_called_as_a_tool_leaves_the_parents_check(
+    scripted_model, instance_turn, schedules, state_engine
+):
+    # A plain agent called through to_tool() shares the parent's context.
+    # Its end mustn't take the parent's end-of-run check: here the parent
+    # crosses the mark only after the child has answered.
+    @tool
+    async def note(ctx: Context, text: str) -> str:
+        """Note something."""
+        return text
+
+    # A tool keeps the helper on the model's generate path, as the parent is.
+    helper = Agent(name="helper", model=scripted_model(), instructions="Help.", tools=[note])
+
+    @tool
+    async def grow(ctx: Context) -> str:
+        """Save a large note."""
+        await ctx.state.set("memory/notes.md", "x" * 60_000)
+        return "saved"
+
+    calls = [
+        [{"id": "c1", "name": "ask_helper", "arguments": json.dumps({"message": "hi"})}],
+        [{"id": "c2", "name": "grow", "arguments": "{}"}],
+    ]
+    parent = Agent(
+        name="support",
+        model=scripted_model(calls),
+        instructions="You help Acme's customers.",
+        tools=[helper.to_tool(), grow],
+        per="user",
+        memory=FileMemory(),
+    )
+    fill(state_engine, NEAR_LIMIT_BYTES - 30_000)
+    with instance_turn(thread_id="thread-7") as ctx:
+        await parent.run("hello", context=ctx)
+
+    assert timer_sets(schedules) == [("timer_set", TIMER_KEY, 0, CONTENT_TIMER, "thread-7")]
+
+
 async def test_under_the_mark_sets_no_timer(scripted_model, instance_turn, schedules, state_engine):
     fill(state_engine, NEAR_LIMIT_BYTES - 1_000)
     with instance_turn() as ctx:
