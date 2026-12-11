@@ -72,3 +72,377 @@ def fake_native_core(monkeypatch):
     monkeypatch.setattr(agnt5, "_core", fake_module)
     monkeypatch.setattr(worker_core, "init_sdk_telemetry", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(worker_core._sentry, "initialize_sentry", lambda **_kwargs: False)
+
+
+class FakeStateEngine:
+    """An agent instance's durable state as the runtime keeps it, behind the
+    native worker's instance-state calls.
+
+    It applies the fold's rules (the runtime decides every change, from the
+    store and the change alone) well enough for the SDK's tests: one stored
+    result per run and step key, one key one kind per run, versions, edit
+    and append, the limits, kept reads, and a starting version fixed when a
+    run starts. ``api_set`` stands in for an edit made through the API.
+    """
+
+    VALUE_LIMIT = 64 * 1024
+    TOTAL_LIMIT = 1024 * 1024
+    RUN_CHANGE_LIMIT = 100
+
+    def __init__(self) -> None:
+        self.values: dict = {}
+        self.state_version = 0
+        self.log: list = []
+        self.offset = 0
+        self.results: dict = {}
+        self.runs: dict = {}
+        self.changes: list = []
+        self.reads: list = []
+        self.keeps: list = []
+        self.histories: list = []
+
+    # -- what the test drives -------------------------------------------------
+
+    def run(self, run_id: str) -> dict:
+        """The run's own keyspace; its starting version is fixed on first use,
+        as the runtime fixes it when it applies the run's start."""
+        if run_id not in self.runs:
+            self.runs[run_id] = {
+                "ephemeral": {},
+                "count": 0,
+                "starting": self.state_version,
+                "kept": {},
+            }
+        return self.runs[run_id]
+
+    def api_set(self, key: str, value) -> None:
+        self._commit(key, value, actor="api:test", run_id=None, step=None, model_proposed=False)
+
+    def end_run(self, run_id: str) -> None:
+        run = self.runs.get(run_id)
+        if run is not None:
+            run["ephemeral"].clear()
+            run["kept"].clear()
+            run["count"] = 0
+
+    def value(self, key: str):
+        entry = self.values.get(key)
+        return None if entry is None else entry["value"]
+
+    # -- the native worker's calls ---------------------------------------------
+
+    async def change_instance_state_async(
+        self,
+        run_id,
+        metadata,
+        op,
+        key,
+        step_key,
+        *,
+        value=None,
+        ephemeral=False,
+        old_text="",
+        new_text="",
+        text="",
+        expect_version=None,
+        expect_new=False,
+        tool_step=None,
+        model_proposed=None,
+        reads=(),
+    ):
+        import json
+
+        request = {
+            "run_id": run_id,
+            "metadata": dict(metadata),
+            "op": op,
+            "key": key,
+            "step_key": step_key,
+            "value": None if value is None else json.loads(value),
+            "ephemeral": ephemeral,
+            "old_text": old_text,
+            "new_text": new_text,
+            "text": text,
+            "expect_version": expect_version,
+            "expect_new": expect_new,
+            "tool_step": tool_step,
+            "model_proposed": model_proposed,
+            "reads": [read_id for read_id, _ in reads],
+        }
+        self.changes.append(request)
+        self.offset += 1
+        run = self.run(run_id)
+        for read_id, result in reads:
+            run["kept"][read_id] = bytes(result)
+        stored = self.results.get((run_id, step_key))
+        if stored is None:
+            stored = self._decide(run_id, run, request)
+            self.results[(run_id, step_key)] = stored
+        return stored
+
+    async def read_instance_state_async(
+        self, run_id, metadata, *, key=None, prefix=None, with_values=True, read_id="", min_offset=0
+    ):
+        import json
+        from types import SimpleNamespace
+
+        self.reads.append(
+            {"run_id": run_id, "key": key, "prefix": prefix, "read_id": read_id,
+             "min_offset": min_offset, "with_values": with_values}
+        )
+        assert min_offset <= self.offset, "a read asked for an offset no change returned"
+        run = self.run(run_id)
+        kept = run["kept"].get(read_id)
+        if kept is not None:
+            answer = json.loads(kept)
+            answer["kept"] = True
+        else:
+            entries = []
+            for name, entry in sorted(self.values.items()):
+                entries.append({**entry, "key": name, "ephemeral": False})
+            for name, eph in sorted(run["ephemeral"].items()):
+                entries.append(
+                    {"key": name, "value": eph, "version": None, "label": "unknown",
+                     "model_proposed": False, "ephemeral": True}
+                )
+            if key is not None:
+                entries = [entry for entry in entries if entry["key"] == key]
+            else:
+                entries = [entry for entry in entries if entry["key"].startswith(prefix)]
+            for entry in entries:
+                entry["size"] = len(json.dumps(entry["value"], separators=(",", ":")))
+                entry["value"] = entry["value"] if with_values else None
+                entry["named_key"] = None
+            answer = {
+                "entries": entries,
+                "state_version": self.state_version,
+                "starting_version": run["starting"],
+                "kept": False,
+            }
+        encoded = json.dumps({**answer, "kept": False}).encode()
+
+        def native(entry):
+            value = entry["value"]
+            return SimpleNamespace(
+                **{**entry, "value": b"" if value is None else json.dumps(value).encode()}
+            )
+
+        return SimpleNamespace(
+            entries=[native(entry) for entry in answer["entries"]],
+            state_version=answer["state_version"],
+            starting_version=answer["starting_version"],
+            kept=answer["kept"],
+            encoded=encoded,
+        )
+
+    async def keep_instance_state_reads_async(self, run_id, metadata, reads):
+        self.keeps.append([read_id for read_id, _ in reads])
+        run = self.run(run_id)
+        for read_id, result in reads:
+            run["kept"][read_id] = bytes(result)
+        self.offset += 1
+        return self.offset
+
+    async def instance_state_history_async(
+        self, run_id, metadata, *, key=None, by_run_id=None, limit=50, before=None
+    ):
+        from types import SimpleNamespace
+
+        self.histories.append({"key": key, "by_run_id": by_run_id, "limit": limit, "before": before})
+        versions = [
+            entry
+            for entry in reversed(self.log)
+            if (key is None or key in entry["keys"])
+            and (by_run_id is None or entry["run_id"] == by_run_id)
+            and (before is None or entry["number"] < before)
+        ][:limit]
+        return SimpleNamespace(
+            versions=[SimpleNamespace(**entry) for entry in versions],
+            state_version=self.state_version,
+        )
+
+    # -- the fold ---------------------------------------------------------------
+
+    def _decide(self, run_id, run, request):
+        import json
+        from types import SimpleNamespace
+
+        op, key = request["op"], request["key"]
+
+        def answer(outcome, *, reason=None, value_version=None, current_version=None,
+                   limit=None, ephemeral=False, landed=key):
+            return SimpleNamespace(
+                outcome=outcome, reason=reason, message=reason or "", key=landed,
+                value_version=value_version, state_version=self.state_version,
+                current_version=current_version, limit=limit, ephemeral=ephemeral,
+                offset=self.offset,
+            )
+
+        def refused(reason, **extra):
+            return answer("refused", reason=reason, **extra)
+
+        if run["count"] >= self.RUN_CHANGE_LIMIT:
+            return refused("run_change_limit", limit="run_change_limit")
+        if op == "clear_ephemeral":
+            run["ephemeral"].clear()
+            run["count"] += 1
+            return answer("applied")
+
+        ephemeral_values = run["ephemeral"]
+        durable = self.values.get(key)
+        if op == "set":
+            if request["ephemeral"] and durable is not None:
+                return refused("kind_durable")
+            if not request["ephemeral"] and key in ephemeral_values:
+                return refused("kind_ephemeral")
+            ephemeral = request["ephemeral"]
+        else:
+            ephemeral = key in ephemeral_values
+        current = ephemeral_values.get(key) if ephemeral else (durable or {}).get("value")
+        has_value = key in ephemeral_values if ephemeral else durable is not None
+        current_version = None if ephemeral or durable is None else durable["version"]
+
+        if request["expect_new"] and has_value:
+            return answer("conflict", reason="exists", current_version=current_version)
+        if request["expect_version"] is not None and (
+            not has_value or current_version != request["expect_version"]
+        ):
+            return answer("conflict", reason="stale_version", current_version=current_version)
+
+        if op == "delete":
+            if not has_value:
+                return answer("unchanged")
+            run["count"] += 1
+            if ephemeral:
+                del ephemeral_values[key]
+                return answer("applied", ephemeral=True)
+            del self.values[key]
+            self._log(key, run_id, request)
+            return answer("applied")
+        if op == "set":
+            new = request["value"]
+        elif op == "edit":
+            if not has_value:
+                return refused("no_value")
+            if not isinstance(current, str):
+                return refused("not_text")
+            found = current.count(request["old_text"])
+            if found == 0:
+                return refused("text_not_found")
+            if found > 1:
+                return refused("text_ambiguous")
+            new = current.replace(request["old_text"], request["new_text"], 1)
+        elif op == "append":
+            if has_value and not isinstance(current, str):
+                return refused("not_text")
+            new = (current or "") + request["text"]
+        else:
+            return refused("unknown_op")
+
+        size = len(json.dumps(new, separators=(",", ":")))
+        if size > self.VALUE_LIMIT:
+            return refused("value_limit", limit="value_limit")
+        if ephemeral:
+            ephemeral_values[key] = new
+            run["count"] += 1
+            return answer("applied", ephemeral=True)
+        if durable is not None and durable["value"] == new and op == "set":
+            return answer("unchanged", value_version=durable["version"])
+        total = sum(
+            len(json.dumps(entry["value"])) for name, entry in self.values.items() if name != key
+        )
+        if total + size > self.TOTAL_LIMIT:
+            return refused("total_limit", limit="total_limit")
+        run["count"] += 1
+        model_proposed = request["model_proposed"] is not False
+        self._commit(
+            key, new, actor=f"run:{run_id}/{request['step_key']}", run_id=run_id,
+            step=request["tool_step"] or request["step_key"], model_proposed=model_proposed,
+        )
+        return answer("applied", value_version=self.values[key]["version"])
+
+    def _log(self, key, run_id, request):
+        self.state_version += 1
+        self.log.append(
+            {"number": self.state_version, "keys": [key],
+             "actor": f"run:{run_id}/{request['step_key']}", "cause": None,
+             "created_at_ns": 1_767_225_600_000_000_000 + self.state_version,
+             "edit_id": None, "model_proposed": request["model_proposed"] is not False,
+             "run_id": run_id, "step": request["tool_step"] or request["step_key"]}
+        )
+
+    def _commit(self, key, value, *, actor, run_id, step, model_proposed):
+        self.state_version += 1
+        self.values[key] = {
+            "value": value,
+            "version": self.state_version,
+            "label": "trusted" if run_id is None else "unknown",
+            "model_proposed": model_proposed,
+        }
+        self.log.append(
+            {"number": self.state_version, "keys": [key], "actor": actor,
+             "cause": None if run_id is not None else "set from a test",
+             "created_at_ns": 1_767_225_600_000_000_000 + self.state_version,
+             "edit_id": None if run_id is not None else f"edit-{self.state_version}",
+             "model_proposed": model_proposed, "run_id": run_id, "step": step}
+        )
+
+
+class FakeStateWorker:
+    """A native worker whose instance-state calls go to a ``FakeStateEngine``
+    and whose event calls do nothing."""
+
+    def __init__(self, engine: FakeStateEngine) -> None:
+        self.engine = engine
+        self.change_instance_state_async = engine.change_instance_state_async
+        self.read_instance_state_async = engine.read_instance_state_async
+        self.keep_instance_state_reads_async = engine.keep_instance_state_reads_async
+        self.instance_state_history_async = engine.instance_state_history_async
+
+    def __getattr__(self, name):
+        if name.endswith("_async"):
+
+            async def ignored(*_args, **_kwargs):
+                return None
+
+            return ignored
+        return lambda *_args, **_kwargs: None
+
+
+@pytest.fixture
+def state_engine() -> FakeStateEngine:
+    return FakeStateEngine()
+
+
+@pytest.fixture
+def instance_context(state_engine):
+    """Make a context for a run of a keyed agent's instance, as the worker
+    makes it: ``stamped`` says whether the runtime's leader stamped the run's
+    metadata ``instance_state=durable``. Each call is a new attempt."""
+    from agnt5.agent import AgentContext
+
+    def make(
+        *,
+        stamped: bool = True,
+        run_id: str = "61676e35-0100-8000-8000-0000000000a1",
+        agent_name: str = "support",
+        **metadata: str,
+    ) -> AgentContext:
+        trace = {
+            "project_id": "project",
+            "dispatch_mode": "pull",
+            "worker_session_id": "session-1",
+            "lease_id": "lease-7",
+            "component_name": agent_name,
+            **metadata,
+        }
+        if stamped:
+            trace["instance_state"] = "durable"
+        return AgentContext(
+            run_id=run_id,
+            agent_name=agent_name,
+            worker=FakeStateWorker(state_engine),
+            trace_metadata=trace,
+        )
+
+    return make

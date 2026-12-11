@@ -130,7 +130,7 @@ keys.
 | `ctx.state` | Durable workflow and component state |
 | `ctx.memory` | Conversation and application memory |
 | `Client` / `AsyncClient` | Invoke and observe deployed components |
-| `Client.agent` / `AsyncClient.agent` | Send events to a keyed agent's instances (preview); see [docs/agent.md](docs/agent.md#sending-events-to-an-agents-instances-preview) |
+| `Client.agent` / `AsyncClient.agent` | Send events to a keyed agent's instances, and read and change their durable state (preview); see [docs/agent.md](docs/agent.md#sending-events-to-an-agents-instances-preview) |
 | `Worker` | Register components and serve runtime dispatch |
 
 Functions called inside workflow steps honor their declared retry and backoff
@@ -144,6 +144,17 @@ In async workflows, use `await ctx.state.set_async(key, value)` and
 acknowledgment while allowing other workflows to run. Reads remain local via
 `ctx.state.get(key)`. The existing synchronous `set` and `delete` methods remain
 supported, but block their calling thread while waiting for persistence.
+
+In a keyed agent's instance run (an agent declared with `per=`), on a runtime
+with durable state on, `ctx.state` is the instance's durable state: values last
+across the instance's runs, and each change is a new version. Pass
+`ephemeral=True` to `set` for a value that lasts only for the run, and
+`expect_version=` to `set`, `delete` or `edit` to change a value only if it is
+still the version you read. `edit` and `append` change a text value without a
+version. `get_entry`, `entries`, `history()` and `starting_version` show
+versions, labels and the change log. Your backend reads and changes the same
+state through `client.agent(name).instance(key).state` or `.user(user_id).state`.
+See [docs/agent.md](docs/agent.md#an-instances-durable-state-preview).
 
 The shared Rust runtime foundation lives in
 [`agnt5dev/sdk-core`](https://github.com/agnt5dev/sdk-core). Vendor sandbox

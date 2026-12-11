@@ -358,9 +358,13 @@ class Context:
         reporter.report(payload, source)
 
     async def _end_progress(self, event: Event) -> None:
-        """Write the waiting report before the record that finishes the run."""
+        """Write the waiting report, and keep the run's reads of durable
+        state, before the record that finishes the run."""
         if is_terminal_event(event.event_type):
             await drain(self._run_id, self._progress_execution)
+            from .state import keep_pending_reads
+
+            await keep_pending_reads(self._run_id)
 
     @property
     def activation(self):

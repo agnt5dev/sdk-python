@@ -7,8 +7,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Upgrade
+
+- In a keyed agent's instance run, on a runtime with durable state on, values set with `ctx.state` now outlive the run: the instance's next run reads them. Pass `ephemeral=True` to `set` for a value that should last only for the run. `ctx.state.clear()` still removes only the run's values.
+- A keyed agent (`per=...`) used as a handoff or a tool outside its own instance run now raises `AgentInstanceError` with code `PER_USER_AGENT_CHILD_UNSUPPORTED` before it runs.
+- `StateConflictError` is now also an `AgentStateError`, so `except AgentStateError` catches it. It is still a `StateError` and a `RuntimeError`, and keeps its fields.
+
 ### Added
 
+- `ctx.state.edit()` and `append()` change a text value without a version; `expect_version=` on `set`, `delete` and `edit` compares and sets, raising `StateConflictError`; `get_entry`, `entries`, `history()` and `starting_version` show versions, labels and the change log.
+- `AgentStateError`, `StateRefusedError`, `StateExpiredError` and `ChildAgentDepthError` in `agnt5`, each with a `reason`, a stable `code` and `retryable`, which is false: a refusal or a conflict fails the same way again. A runtime that can't answer a `ctx.state` call raises `AgentInstanceError` with its `code` and `retryable` instead. `Label`, the type of a value's taint label, is exported from `agnt5`.
+- `client.agent(...).instance(...).state` and `.user(...).state` (preview) read, edit and compare an instance's state from your backend; every change names the version it read. `get_entry`, `get_all`, `entries` and `history` read durable values and the change log; `set` and `delete` take `expect_version` and `edit_id`, both required, and return a `StateChange`. A stale version raises `StateConflictError`, a rule or limit `StateRefusedError`. Reading at an earlier version, `diff`, `revert` and `confirm` come later.
 - `ctx.crons` (preview) sets, cancels and lists recurring crons on the run's own agent instance. `await ctx.crons.set(key, *, cron, timezone, content, thread_id=None, missed="fire_once")` sets a five-field cron in an IANA time zone, or replaces the cron with that key from its next occurrence, and returns a `Cron` with its `next_occurrence_at` once it is committed. `content` as a string becomes `{"message": content}`; `thread_id` names one thread every occurrence joins, and `None` starts a new one each time; `missed`, a `MissedFire`, is `"fire_once"` or `"skip"`. `await ctx.crons.cancel(key)` returns the cron, cancelled, and `await ctx.crons.list()` returns the instance's crons by key. A set, a cancel and a list are recorded steps, so a replay returns the first answer, refusals included, and asks nothing. In a run that isn't an instance's run they raise `AgentInstancesUnavailableError` with `reason="not_an_instance"`, and on a runtime without crons, `reason="unsupported_runtime"`.
 - `crons` on the instance handle (preview): `client.agent(name).instance(key).crons` and `.user(user_id).crons`, `Crons` on `Client` and `AsyncCrons` on `AsyncClient`, with `set(key, *, cron, timezone, content, thread_id=None, missed="fire_once", idempotency_key=None)`, `list()` and `cancel(key)`. `idempotency_key` makes a retried set take effect once; without one the SDK makes one for the call. The instance refusals map as `send`'s do.
 - Errors under `AgentEventError`, in `agnt5.exceptions` and exported from `agnt5`: `InvalidCronError` (`INVALID_CRON`, with `reason`) for an expression, time zone or key the runtime refuses; `CronLimitError` (`CRON_LIMIT_REACHED`, with `limit`); `CronTooLargeError` (`CRON_TOO_LARGE`, with `size_bytes` and `limit_bytes`); and `CronNotFoundError` (`CRON_NOT_FOUND`, with `key`) from `cancel`. None is retryable.
@@ -19,7 +28,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
-- Requires `agnt5-sdk-core` 0.6.0, for the Engine's cron RPCs.
+- In a keyed agent's instance run, `ctx.state` is now the instance's durable state: values kept across its runs, each change a new version. Pass `ephemeral=True` to `set` for a value that lasts only for the current run. `ctx.state` in workflows, functions and agents without a key is unchanged.
+- A keyed agent (`per=...`) used as a handoff or a tool now runs only as a child of its own instance run; anywhere else it raises `AgentInstanceError` with code `PER_USER_AGENT_CHILD_UNSUPPORTED` before it runs. Child agents nest at most 8 deep in one run; the ninth raises `ChildAgentDepthError`, which also stops a handoff cycle.
+- `ctx.timers.set` and `cancel` keep the run's earlier reads of `ctx.state` before they ask the runtime, so a later attempt reads what this one read; when the reads can't be kept, nothing is set or cancelled.
+- Requires `agnt5-sdk-core` 0.6.0, for the Engine's cron and instance state RPCs.
 - The preview `send` tool's `not_per_user` refusal is now `not_an_instance`.
 - Each send is its own message: two sends with the same text send twice. A send interrupted by a worker crash is retried with the same message id, instead of reporting an unknown outcome. `ctx.send` runs as a recorded step that is safe to retry, and its message id comes from the step and a hash of its arguments, so a step retried or replayed in a later attempt returns the message it first recorded, and a replayed refusal raises again. The preview `send` tool is declared `idempotent_retry`.
 - `ctx.send` refuses an empty `to` with `invalid_recipient` and an empty `key` with `invalid_key`, before asking the runtime.

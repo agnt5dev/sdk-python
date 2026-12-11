@@ -30,11 +30,13 @@ from ._serialization import deserialize, serialize, serialize_to_str
 from ._telemetry import setup_module_logger, truncate_span_attribute_value
 from .activation import (
     ActivationKind,
+    ActivationOrigin,
     ActivationRecoveryPolicy,
     _reset_current_activation,
     _set_current_activation,
     activation_request_from_context,
     current_activation,
+    enclosing_frame,
 )
 from .context import Context, set_current_context
 from .exceptions import ConfigurationError, ToolCannotPauseError, ToolPolicyError
@@ -493,8 +495,41 @@ class Tool:
         tool_call_id: Optional[str] = None,
         iteration: Optional[int] = None,
     ) -> Any:
-        """Invoke using a provider/tool-call identity when one is available."""
+        """Invoke using a provider/tool-call identity when one is available.
 
+        Only the agent loop calls this, for a tool call the model proposed,
+        so everything the call runs, nested calls and tasks included, is
+        marked as the model's.
+        """
+        active = current_activation()
+        parent = (
+            active.activation_id
+            if active is not None
+            else (getattr(ctx, "_trace_metadata", None) or {}).get("parent_activation_id", "")
+        )
+        step = f"tool:{self.name}:{stable_key or tool_call_id or ''}"
+        with enclosing_frame(
+            kind=ActivationKind.TOOL,
+            origin=ActivationOrigin.MODEL,
+            step=f"{parent}/{step}" if parent else step,
+        ):
+            return await self._invoke_model_proposed(
+                ctx,
+                arguments,
+                stable_key=stable_key,
+                tool_call_id=tool_call_id,
+                iteration=iteration,
+            )
+
+    async def _invoke_model_proposed(
+        self,
+        ctx: Context,
+        arguments: Dict[str, Any],
+        *,
+        stable_key: Optional[str],
+        tool_call_id: Optional[str],
+        iteration: Optional[int],
+    ) -> Any:
         def execute(requires_confirmation: bool = False) -> Awaitable[Any]:
             return self._invoke(
                 ctx,

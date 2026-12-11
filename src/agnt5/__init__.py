@@ -137,12 +137,14 @@ from .exceptions import (
     AgentInstanceError,
     AgentInstancesUnavailableError,
     AgentOutboxError,
+    AgentStateError,
     AGNT5Error,
     ApprovalConflictError,
     ApprovalExpiredError,
     ApprovalNotFoundError,
     ApprovalRejectedError,
     ApproverNotAllowedError,
+    ChildAgentDepthError,
     ConfigurationError,
     CronLimitError,
     CronNotFoundError,
@@ -162,7 +164,9 @@ from .exceptions import (
     RetryError,
     SendRefusedError,
     StateConflictError,
+    StateExpiredError,
     StateLoadError,
+    StateRefusedError,
     TimerAlreadyTakenError,
     TimerNotFoundError,
     ToolCannotPauseError,
@@ -313,7 +317,17 @@ from .scorer import (
     run_scorer,
     scorer,
 )
-from .state import SessionContext, StateManager, UserContext
+from .state import (
+    Label,
+    SessionContext,
+    StateChange,
+    StateEntry,
+    StateKeyInfo,
+    StateManager,
+    StateVersion,
+    StateWrite,
+    UserContext,
+)
 from .step import StepContext, step
 from .tool import Tool, ToolRegistry, tool
 from .types import (
@@ -393,6 +407,12 @@ __all__ = [
     "event",
     # State components
     "StateManager",
+    "StateEntry",
+    "StateKeyInfo",
+    "StateWrite",
+    "StateVersion",
+    "StateChange",
+    "Label",
     "SessionContext",
     "UserContext",
     # Memory components
@@ -582,6 +602,10 @@ __all__ = [
     "RetryError",
     "StateConflictError",
     "StateLoadError",
+    "AgentStateError",
+    "StateRefusedError",
+    "StateExpiredError",
+    "ChildAgentDepthError",
     "ToolCannotPauseError",
     "ToolPolicyError",
     "ApprovalRejectedError",
