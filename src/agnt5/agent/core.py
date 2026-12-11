@@ -180,6 +180,12 @@ class _StreamedLMResponse:
 _TOKEN_LIMIT_FINISH_REASONS = frozenset({"length", "max_tokens", "max_output_tokens"})
 
 #: What the model reads for each call of a reply cut off at the token limit.
+_NOT_RUN_AFTER_PAUSE_RESULT = (
+    "Error: this call did not run. The run paused for a person's answer at an "
+    "earlier call in the same reply, before reaching it. Make the call again if "
+    "you still need it."
+)
+
 _CUT_OFF_CALL_RESULT = (
     "Error: your reply reached the output token limit before it ended, so this "
     "call may be incomplete and was not run. Make the call again, with a shorter "
@@ -2766,6 +2772,18 @@ class Agent:
                     tool_call_id=tr["tool_call_id"],
                     content=(tr["result"] if tr["error"] is None else f"Error: {tr['error']}") or "",
                 ))
+            # Calls after the paused one never ran. A provider refuses a call
+            # with no result, so each gets one that says so.
+            answered = {tr["tool_call_id"] for tr in tool_results}
+            reply = next(
+                (m for m in reversed(messages) if m.role == lm.MessageRole.ASSISTANT and m.tool_calls),
+                None,
+            )
+            for call in (reply.tool_calls if reply is not None else []):
+                if call.get("id") and call["id"] not in answered:
+                    messages.append(Message.tool_result(
+                        tool_call_id=call["id"], content=_NOT_RUN_AFTER_PAUSE_RESULT
+                    ))
         else:
             # A run paused by an earlier SDK saved no call ids, so its reply
             # holds no tool calls to pair results with: give them as text.

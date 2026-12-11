@@ -13,7 +13,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Deprecated
 
-- `Agent.resume_from_hitl()`. A durable run resumes by replay, which the runtime does without it. It warns with a `DeprecationWarning` and will be removed in 0.20.0. Until then it continues the run in the same loop `run()` uses: the saved reply keeps its tool calls, and the user's answer goes back as the paused call's tool result. A run paused by an earlier SDK, whose snapshot has no call ids, still gets its results as one message.
+- `Agent.resume_from_hitl()`. A durable run resumes by replay, which the runtime does without it. It warns with a `DeprecationWarning` and will be removed in 0.20.0. Until then it continues the run in the same loop `run()` uses: the saved reply keeps its tool calls, and the user's answer goes back as the paused call's tool result. Calls the same reply made after the paused one, which never ran, get a result saying so. A run paused by an earlier SDK, whose snapshot has no call ids, still gets its results as one message.
 
 ### Fixed
 
