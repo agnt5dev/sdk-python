@@ -544,6 +544,101 @@ _INSTANCES_UNAVAILABLE_MESSAGES = {
 }
 
 
+class AgentOutboxError(AGNT5Error):
+    """The root of the outbox's errors: a message send or a message history
+    request that didn't succeed.
+
+    ``code`` is the stable error code to branch on, and ``retryable`` says
+    whether the same request can succeed later as it stands.
+    """
+
+    code: str = "AGENT_OUTBOX_ERROR"
+    retryable: bool = False
+
+    def __init__(
+        self, message: str, *, code: Optional[str] = None, retryable: Optional[bool] = None
+    ) -> None:
+        super().__init__(message)
+        if code is not None:
+            self.code = code
+        if retryable is not None:
+            self.retryable = retryable
+
+
+#: The sentence each refusal of ``ctx.send`` carries: what happened and what
+#: to do next. The runtime holds the same table.
+_SEND_REFUSAL_SENTENCES = {
+    "empty_text": "text must not be empty",
+    "invalid_key": "key must be 1 to 128 bytes of letters, digits and -_.:#",
+    "too_large": "the message is over 512 KiB; send a shorter one",
+    "no_recipient": "this run has no single recipient to default to; name the recipient with to",
+    "invalid_recipient": "to must be 1 to 256 bytes with no control character",
+    "recipient_denied": "the policy doesn't allow messages to that recipient",
+    "approval_refused": "the approval to message that recipient was refused",
+    "approval_expired": "the approval to message that recipient expired",
+    "waiting_limit": "too many messages are still being delivered; try again later",
+    "instance_hourly_limit": "the hourly message limit is reached; try again later",
+}
+
+# Refusals that pass with time, so the same send can succeed later.
+_RETRYABLE_SEND_REFUSALS = frozenset({"waiting_limit", "instance_hourly_limit"})
+
+
+class SendRefusedError(AgentOutboxError):
+    """``ctx.send`` was refused, and nothing was recorded.
+
+    ``reason`` is the refusal's code, such as ``"waiting_limit"``; ``code``
+    carries the same value. The message is one sentence saying what happened
+    and what to do next. ``retryable`` for ``waiting_limit`` and
+    ``instance_hourly_limit``.
+    """
+
+    def __init__(self, reason: str, message: Optional[str] = None) -> None:
+        self.reason = reason
+        super().__init__(
+            message or _SEND_REFUSAL_SENTENCES.get(reason, reason),
+            code=reason,
+            retryable=reason in _RETRYABLE_SEND_REFUSALS,
+        )
+
+
+class MessageNotFoundError(AgentOutboxError):
+    """The instance has no message with this id: it never had one, its
+    history expired, or the instance was deleted. Not retryable.
+
+    ``code`` is the API's ``error_code``: ``"MESSAGE_NOT_FOUND"``, or
+    ``"MESSAGE_EXPIRED"`` for one whose history the retention rule dropped.
+    """
+
+    def __init__(self, message_id: str, *, code: str = "MESSAGE_NOT_FOUND") -> None:
+        self.message_id = message_id
+        super().__init__(
+            f"The instance has no message {message_id!r}: it never sent one with that id, "
+            "or its history is no longer kept (an instance keeps its last 20 messages, "
+            "and older ones for 7 days after they end).",
+            code=code,
+            retryable=False,
+        )
+
+
+class MessageNotRetryableError(AgentOutboxError):
+    """``retry`` on a message that can't be retried: Queued, Sending,
+    Delivered, or Undeliverable for a reason other than ``no_destination``.
+    ``status`` is the message's status. Not retryable.
+    """
+
+    code = "MESSAGE_NOT_RETRYABLE"
+
+    def __init__(self, message_id: str, status: str) -> None:
+        self.message_id = message_id
+        self.status = status
+        super().__init__(
+            f"Message {message_id!r} is {status} and can't be retried. Only a failed or "
+            "partly failed message, or an undeliverable one with no destination, can be.",
+            retryable=False,
+        )
+
+
 class AgentEventError(AGNT5Error):
     """A timer, cron or event request the runtime refused.
 
@@ -598,6 +693,60 @@ class TimerAlreadyTakenError(AgentEventError):
         super().__init__(
             f"The timer {key!r} already fired and run {run_id} took its event, "
             "so there is nothing left to cancel."
+        )
+
+
+class InvalidCronError(AgentEventError):
+    """The runtime refused a cron's expression, time zone or key; ``reason`` says which."""
+
+    code = "INVALID_CRON"
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(
+            f"The runtime refused this cron: {reason}. A cron takes five fields (minute, "
+            "hour, day of month, month, day of week) and an IANA time zone such as "
+            "'Europe/Berlin'."
+        )
+
+
+class CronLimitError(AgentEventError):
+    """The instance already has the most crons it can; ``limit`` is that number."""
+
+    code = "CRON_LIMIT_REACHED"
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        super().__init__(
+            f"This instance already has {limit} crons, the limit. Cancel one, or set an "
+            "existing key to replace its cron."
+        )
+
+
+class CronTooLargeError(AgentEventError):
+    """A cron's content is over the limit for timer and cron content."""
+
+    code = "CRON_TOO_LARGE"
+
+    def __init__(self, size_bytes: int, limit_bytes: int) -> None:
+        self.size_bytes = size_bytes
+        self.limit_bytes = limit_bytes
+        super().__init__(
+            f"The cron's content is {size_bytes} bytes, over the limit of {limit_bytes}. "
+            "Send less, or keep the data elsewhere and send a reference to it."
+        )
+
+
+class CronNotFoundError(AgentEventError):
+    """No cron on the instance has this key."""
+
+    code = "CRON_NOT_FOUND"
+
+    def __init__(self, key: str) -> None:
+        self.key = key
+        super().__init__(
+            f"No cron on this instance has the key {key!r}. "
+            "Check the key: it may be mistyped, or the cron was set on another instance."
         )
 
 

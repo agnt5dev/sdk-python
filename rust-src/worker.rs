@@ -978,6 +978,136 @@ impl PyWorker {
         })
     }
 
+    /// Set a cron by key on the agent instance of `run_id` (async), or
+    /// replace the one with that key from its next occurrence.
+    ///
+    /// `missed` is `fire_once` or `skip`: Python checks it first. Resolves to
+    /// a `PyInstanceCronSet`, whose outcome says whether the runtime set it or
+    /// refused it, or raises `InstanceCronError(code, message, retryable)`.
+    #[pyo3(signature = (run_id, metadata, key, cron, timezone, content, thread_id, missed, step_key))]
+    #[allow(clippy::too_many_arguments)]
+    fn set_instance_cron_async<'py>(
+        &self,
+        py: Python<'py>,
+        run_id: String,
+        metadata: HashMap<String, String>,
+        key: String,
+        cron: String,
+        timezone: String,
+        content: Vec<u8>,
+        thread_id: Option<String>,
+        missed: String,
+        step_key: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let worker = self.core_worker()?;
+        let missed = missed
+            .parse::<agnt5_sdk_core::instance_crons::MissedFire>()
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+        future_into_py(py, async move {
+            let set = worker
+                .set_instance_cron(
+                    run_id,
+                    metadata,
+                    agnt5_sdk_core::instance_crons::SetInstanceCron {
+                        key,
+                        cron,
+                        timezone,
+                        content,
+                        thread_id,
+                        missed,
+                        step_key,
+                    },
+                )
+                .await
+                .map_err(crate::instance_crons::instance_cron_error)?;
+            Ok(crate::instance_crons::PyInstanceCronSet::from(set))
+        })
+    }
+
+    /// Cancel the cron with `key` on the agent instance of `run_id` (async).
+    ///
+    /// Resolves to a `PyInstanceCronCancel` saying what the cancel found, or
+    /// raises `InstanceCronError(code, message, retryable)`.
+    #[pyo3(signature = (run_id, metadata, key, step_key))]
+    fn cancel_instance_cron_async<'py>(
+        &self,
+        py: Python<'py>,
+        run_id: String,
+        metadata: HashMap<String, String>,
+        key: String,
+        step_key: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let worker = self.core_worker()?;
+        future_into_py(py, async move {
+            let cancel = worker
+                .cancel_instance_cron(run_id, metadata, key, step_key)
+                .await
+                .map_err(crate::instance_crons::instance_cron_error)?;
+            Ok(crate::instance_crons::PyInstanceCronCancel::from(cancel))
+        })
+    }
+
+    /// The active crons of the agent instance of `run_id`, by key (async).
+    ///
+    /// Resolves to a list of `PyInstanceCron`, or raises
+    /// `InstanceCronError(code, message, retryable)`.
+    #[pyo3(signature = (run_id, metadata))]
+    fn list_instance_crons_async<'py>(
+        &self,
+        py: Python<'py>,
+        run_id: String,
+        metadata: HashMap<String, String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let worker = self.core_worker()?;
+        future_into_py(py, async move {
+            let crons = worker
+                .list_instance_crons(run_id, metadata)
+                .await
+                .map_err(crate::instance_crons::instance_cron_error)?;
+            Ok(crons
+                .into_iter()
+                .map(crate::instance_crons::PyInstanceCron::from)
+                .collect::<Vec<_>>())
+        })
+    }
+
+    /// Send a message from the agent instance of `run_id` (async).
+    ///
+    /// `metadata` is the run's dispatch metadata; the core worker adds the
+    /// lease authority it holds. Resolves to a `PyInstanceMessageOutcome`,
+    /// sent or refused, or raises `InstanceMessageError(code, message,
+    /// retryable)` when the call itself failed.
+    #[pyo3(signature = (run_id, metadata, text, to, key, step_key))]
+    #[allow(clippy::too_many_arguments)]
+    fn send_instance_message_async<'py>(
+        &self,
+        py: Python<'py>,
+        run_id: String,
+        metadata: HashMap<String, String>,
+        text: String,
+        to: Option<String>,
+        key: Option<String>,
+        step_key: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let worker = self.core_worker()?;
+        future_into_py(py, async move {
+            let outcome = worker
+                .send_instance_message(
+                    run_id,
+                    metadata,
+                    agnt5_sdk_core::instance_messages::SendInstanceMessage {
+                        text,
+                        to,
+                        key,
+                        step_key,
+                    },
+                )
+                .await
+                .map_err(crate::instance_messages::instance_message_error)?;
+            Ok(crate::instance_messages::PyInstanceMessageOutcome::from(outcome))
+        })
+    }
+
     /// Emit a batch of events in a single AppendBatch RPC (async).
     ///
     /// Reduces gRPC overhead by sending multiple non-terminal events together.

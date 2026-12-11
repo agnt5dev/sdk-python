@@ -20,6 +20,8 @@ mod chat;
 mod checkpoint_client;
 mod entity_state;
 mod eval;
+mod instance_crons;
+mod instance_messages;
 mod instance_state;
 mod instance_timers;
 mod language_model;
@@ -908,11 +910,23 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Worker-related classes
     m.add_class::<PyWorkerConfig>()?;
     m.add_class::<PyWorker>()?;
+    m.add_class::<instance_messages::PyInstanceMessageOutcome>()?;
+    m.add(
+        "InstanceMessageError",
+        m.py().get_type::<instance_messages::InstanceMessageError>(),
+    )?;
     m.add_class::<instance_timers::PyInstanceTimer>()?;
     m.add_class::<instance_timers::PyInstanceTimerCancel>()?;
     m.add(
         "InstanceTimerError",
         m.py().get_type::<instance_timers::InstanceTimerError>(),
+    )?;
+    m.add_class::<instance_crons::PyInstanceCron>()?;
+    m.add_class::<instance_crons::PyInstanceCronSet>()?;
+    m.add_class::<instance_crons::PyInstanceCronCancel>()?;
+    m.add(
+        "InstanceCronError",
+        m.py().get_type::<instance_crons::InstanceCronError>(),
     )?;
     m.add_class::<instance_state::PyInstanceStateChange>()?;
     m.add_class::<instance_state::PyInstanceStateEntry>()?;

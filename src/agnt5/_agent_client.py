@@ -6,7 +6,8 @@ Getting a handle sends nothing; ``send`` adds an event to the instance's
 inbox and returns once the gateway has accepted it, without waiting for a run.
 ``create`` creates the instance with its principals, ``set_principals``
 replaces them, ``approvals`` lists and answers the instance's approval
-requests, and ``.state`` reads and changes the instance's durable state.
+requests, ``crons`` sets, lists and cancels its recurring crons, and
+``.state`` reads and changes its durable state.
 
 The sync and async handles share everything but the HTTP call: the request
 is built and the answer read in ``_InstanceHandle``, so the two can't drift.
@@ -17,7 +18,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from urllib.parse import quote, urljoin
 from uuid import uuid4
@@ -25,12 +26,18 @@ from uuid import uuid4
 import httpx
 
 from ._approvals import AsyncInstanceApprovals, InstanceApprovals
+from .agent.crons import Cron, MissedFire, _check_cron_arguments, _non_empty
 from .exceptions import (
     _INSTANCES_UNAVAILABLE_CODES,
     AgentInstanceError,
     AgentInstancesUnavailableError,
+    AGNT5Error,
+    CronLimitError,
+    CronNotFoundError,
+    CronTooLargeError,
     InstanceExistsError,
     InstanceNotFoundError,
+    InvalidCronError,
     InvalidInstanceRequestError,
     KeyKindMismatchError,
     StateConflictError,
@@ -39,6 +46,7 @@ from .exceptions import (
 from .state import StateChange, StateEntry, StateKeyInfo, StateVersion, _check_key, _encode
 
 if TYPE_CHECKING:
+    from ._outbox import AsyncOutbox, Outbox
     from .client import AsyncClient, Client
 
 __all__ = [
@@ -49,7 +57,9 @@ __all__ = [
     "AsyncAgentInstanceProxy",
     "AsyncAgentProxy",
     "AsyncAgentUserProxy",
+    "AsyncCrons",
     "AsyncInstanceStateStore",
+    "Crons",
     "Instance",
     "InstanceStateStore",
     "Principal",
@@ -157,16 +167,19 @@ def _body(content: str | Mapping[str, Any]) -> Any:
     raise TypeError(f"content must be a string or a mapping, not {type(content).__name__}")
 
 
-def _refusal(
-    response: httpx.Response, agent: str, key: str, what: str = "the event"
-) -> AgentInstanceError:
-    status = response.status_code
+def _error_body(response: httpx.Response) -> dict[str, Any]:
     try:
         body = response.json()
     except ValueError:
         body = None
-    if not isinstance(body, dict):
-        body = {}
+    return body if isinstance(body, dict) else {}
+
+
+def _refusal(
+    response: httpx.Response, agent: str, key: str, what: str = "the event"
+) -> AgentInstanceError:
+    status = response.status_code
+    body = _error_body(response)
     code = body.get("error_code")
     code = code if isinstance(code, str) and code else None
 
@@ -236,6 +249,9 @@ class _InstanceHandle:
         # same request again is the same event.
         headers["Idempotency-Key"] = idempotency_key if idempotency_key is not None else uuid4().hex
         return self._url("events"), headers, body
+
+    def _outbox_parts(self) -> tuple[Any, str, str, str]:
+        return self._client, self._name, self._key, self._route
 
     def _accepted(self, response: httpx.Response) -> AcceptedEvent:
         if response.is_success:
@@ -643,6 +659,221 @@ class AsyncInstanceStateStore:
         return self._routes.versions(await self._send(request))
 
 
+def _instant(value: Any) -> datetime | None:
+    """An RFC 3339 instant from the gateway, in UTC; ``None`` stays ``None``."""
+    if value is None:
+        return None
+    return datetime.fromisoformat(str(value)).astimezone(timezone.utc)
+
+
+def _cron_from_json(body: Mapping[str, Any]) -> Cron:
+    content = body.get("content")
+    return Cron(
+        key=body["key"],
+        cron=body["cron"],
+        timezone=body["timezone"],
+        content=content if isinstance(content, Mapping) else {},
+        thread_id=body.get("thread_id") or None,
+        missed=body.get("missed") or "fire_once",
+        version=int(body.get("version") or 0),
+        next_occurrence_at=_instant(body.get("next_occurrence_at")),
+        last_fired_at=_instant(body.get("last_fired_at")),
+        set_by_run_id=body.get("set_by_run_id") or None,
+    )
+
+
+def _cron_key(key: Any) -> str:
+    return _non_empty(key, "key")
+
+
+class _CronsHandle:
+    """Everything ``crons`` does but the HTTP call, for both clients."""
+
+    def __init__(self, instance: _InstanceHandle) -> None:
+        self._instance = instance
+
+    def _url(self, cron_key: str | None = None) -> str:
+        if cron_key is None:
+            return self._instance._url("crons")
+        return self._instance._url(f"crons/{_segment(cron_key)}")
+
+    def _headers(self) -> dict[str, str]:
+        # A cron isn't pinned to the deployment this code runs in, as an
+        # event isn't.
+        return self._instance._client._build_headers(include_ambient_deployment_id=False)
+
+    def _set_parts(
+        self,
+        key: str,
+        cron: str,
+        timezone: str,
+        content: str | Mapping[str, Any],
+        thread_id: str | None,
+        missed: MissedFire,
+        idempotency_key: str | None,
+    ) -> tuple[str, dict[str, str], dict[str, Any]]:
+        """The URL, headers and JSON body of one ``set``."""
+        _check_cron_arguments(key, cron, timezone, thread_id, missed)
+        body: dict[str, Any] = {
+            "cron": cron,
+            "timezone": timezone,
+            "content": _body(content),
+            "missed": missed,
+        }
+        if thread_id is not None:
+            body["thread_id"] = thread_id
+        headers = self._headers()
+        # One key for the whole call, made before the request, so sending the
+        # same request again sets the cron once.
+        headers["Idempotency-Key"] = idempotency_key if idempotency_key is not None else uuid4().hex
+        return self._url(key), headers, body
+
+    def _refused(self, response: httpx.Response, cron_key: str | None) -> AGNT5Error:
+        body = _error_body(response)
+        code = body.get("error_code")
+        if code == "INVALID_CRON":
+            return InvalidCronError(str(body.get("reason") or body.get("error") or "refused"))
+        if code == "CRON_LIMIT_REACHED":
+            return CronLimitError(int(body.get("limit") or 0))
+        if code == "CRON_TOO_LARGE":
+            return CronTooLargeError(
+                int(body.get("size_bytes") or 0), int(body.get("limit_bytes") or 0)
+            )
+        if code == "CRON_NOT_FOUND":
+            return CronNotFoundError(str(body.get("key") or cron_key or ""))
+        if code == "CRONS_NOT_ENABLED":
+            return AgentInstancesUnavailableError(
+                "unsupported_runtime",
+                "Crons aren't enabled on this runtime: the feature is off there, "
+                "or the runtime is older than this SDK.",
+            )
+        what = "the crons request" if cron_key is None else f"the cron {cron_key!r}"
+        return _refusal(response, self._instance._name, self._instance._key, what)
+
+    def _cron(self, response: httpx.Response, cron_key: str) -> Cron:
+        if response.is_success:
+            return _cron_from_json(response.json())
+        raise self._refused(response, cron_key)
+
+    def _crons(self, response: httpx.Response) -> list[Cron]:
+        if response.is_success:
+            return [_cron_from_json(cron) for cron in response.json().get("crons") or []]
+        raise self._refused(response, None)
+
+
+class Crons(_CronsHandle):
+    """The recurring crons of one agent instance, through ``Client``."""
+
+    _instance: AgentInstanceProxy
+
+    def set(
+        self,
+        key: str,
+        *,
+        cron: str,
+        timezone: str,
+        content: str | Mapping[str, Any],
+        thread_id: str | None = None,
+        missed: MissedFire = "fire_once",
+        idempotency_key: str | None = None,
+    ) -> Cron:
+        """Set a cron on the instance, or replace the one with ``key`` (preview).
+
+        Each occurrence of ``cron``, five fields read in the IANA time zone
+        ``timezone``, adds an event with ``content`` as its data. A
+        replacement applies from the first occurrence after it is set; setting
+        the definition a cron already has changes nothing. A key with no
+        instance yet gets one with the cron's first event.
+
+        Args:
+            key: The cron's key within the instance.
+            cron: Minute, hour, day of month, month and day of week.
+            timezone: An IANA time zone, such as ``"Europe/Berlin"``.
+            content: A string becomes the event's ``{"message": content}``;
+                a mapping is the event's data, unchanged.
+            thread_id: The thread every occurrence joins; ``None`` starts a
+                new thread each time.
+            missed: ``"fire_once"`` adds one event for occurrences fired late;
+                ``"skip"`` adds none.
+            idempotency_key: Makes a retried call take effect once. ``None``
+                generates one for this call.
+
+        Raises:
+            InvalidCronError: The expression, time zone or key was refused.
+            CronLimitError: The instance already has the cron limit.
+            CronTooLargeError: The content is over the content limit.
+            KeyKindMismatchError: The key doesn't fit the agent's key kind.
+            AgentInstancesUnavailableError: The agent keeps no instances, the
+                project doesn't have them, or the runtime doesn't serve crons.
+            AgentInstanceError: Any other refusal, with the API's ``code``,
+                such as 403 ``INSUFFICIENT_SCOPES`` for an API key without the
+                ``instances`` scope; ``retryable`` for a 429 or a 5xx.
+        """
+        url, headers, body = self._set_parts(
+            key, cron, timezone, content, thread_id, missed, idempotency_key
+        )
+        http = self._instance._client._client
+        return self._cron(http.put(url, json=body, headers=headers), key)
+
+    def list(self) -> list[Cron]:
+        """The instance's crons, by key (preview). Empty for a key with no
+        instance; listing creates none.
+
+        Raises:
+            The instance errors ``set`` raises.
+        """
+        http = self._instance._client._client
+        return self._crons(http.get(self._url(), headers=self._headers()))
+
+    def cancel(self, key: str) -> Cron:
+        """Cancel the cron with ``key`` (preview): no later occurrence fires,
+        and its events still waiting are withdrawn. Returns the cron, now
+        cancelled; one already cancelled is returned unchanged.
+
+        Raises:
+            CronNotFoundError: No cron on the instance has this key.
+            The instance errors ``set`` raises.
+        """
+        url = self._url(_cron_key(key))
+        http = self._instance._client._client
+        return self._cron(http.delete(url, headers=self._headers()), key)
+
+
+class AsyncCrons(_CronsHandle):
+    """The recurring crons of one agent instance, through ``AsyncClient``."""
+
+    _instance: AsyncAgentInstanceProxy
+
+    async def set(
+        self,
+        key: str,
+        *,
+        cron: str,
+        timezone: str,
+        content: str | Mapping[str, Any],
+        thread_id: str | None = None,
+        missed: MissedFire = "fire_once",
+        idempotency_key: str | None = None,
+    ) -> Cron:
+        """Set a cron on the instance (preview), as ``Crons.set``."""
+        url, headers, body = self._set_parts(
+            key, cron, timezone, content, thread_id, missed, idempotency_key
+        )
+        http = await self._instance._client._ensure_client()
+        return self._cron(await http.put(url, json=body, headers=headers), key)
+
+    async def list(self) -> list[Cron]:
+        """The instance's crons, by key (preview), as ``Crons.list``."""
+        http = await self._instance._client._ensure_client()
+        return self._crons(await http.get(self._url(), headers=self._headers()))
+
+    async def cancel(self, key: str) -> Cron:
+        """Cancel the cron with ``key`` (preview), as ``Crons.cancel``."""
+        url = self._url(_cron_key(key))
+        http = await self._instance._client._ensure_client()
+        return self._cron(await http.delete(url, headers=self._headers()), key)
+
+
 class AgentProxy:
     """A keyed agent, through ``Client``. Getting one sends nothing."""
 
@@ -678,6 +909,11 @@ class AgentInstanceProxy(_InstanceHandle):
 
     def __init__(self, client: Client, name: str, key: str) -> None:
         super().__init__(client, name, key)
+
+    @property
+    def crons(self) -> Crons:
+        """The instance's recurring crons (preview). Getting it sends nothing."""
+        return Crons(self)
 
     @property
     def approvals(self) -> InstanceApprovals:
@@ -770,6 +1006,14 @@ class AgentInstanceProxy(_InstanceHandle):
         """The instance's durable state (preview). Getting it sends nothing."""
         return InstanceStateStore(self)
 
+    @property
+    def outbox(self) -> Outbox:
+        """The messages this instance sent (preview): ``list``, ``get`` and
+        ``retry``. A user handle's outbox is its ``user`` instance's."""
+        from ._outbox import Outbox
+
+        return Outbox(*self._outbox_parts())
+
 
 class AgentUserProxy(AgentInstanceProxy):
     """A ``user`` agent's instance for one user, through ``Client``."""
@@ -800,6 +1044,11 @@ class AsyncAgentInstanceProxy(_InstanceHandle):
 
     def __init__(self, client: AsyncClient, name: str, key: str) -> None:
         super().__init__(client, name, key)
+
+    @property
+    def crons(self) -> AsyncCrons:
+        """The instance's recurring crons (preview). Getting it sends nothing."""
+        return AsyncCrons(self)
 
     @property
     def approvals(self) -> AsyncInstanceApprovals:
@@ -834,6 +1083,14 @@ class AsyncAgentInstanceProxy(_InstanceHandle):
     def state(self) -> AsyncInstanceStateStore:
         """The instance's durable state (preview). Getting it sends nothing."""
         return AsyncInstanceStateStore(self)
+
+    @property
+    def outbox(self) -> AsyncOutbox:
+        """The messages this instance sent (preview), as
+        ``AgentInstanceProxy.outbox``; its calls are awaited."""
+        from ._outbox import AsyncOutbox
+
+        return AsyncOutbox(*self._outbox_parts())
 
 
 class AsyncAgentUserProxy(AsyncAgentInstanceProxy):
