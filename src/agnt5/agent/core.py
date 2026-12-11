@@ -756,11 +756,11 @@ class Agent:
         """The inbox items a run starts with, each event too large for the
         prompt replaced by a pointer to its saved content. Unchanged unless
         memory acts in this run."""
-        from .file_memory.run import current_thread_id
-
         memory = self.memory
         if memory is None or memory.offload is None:
             return items
+        from .file_memory.run import current_thread_id
+
         metadata = getattr(context, "_trace_metadata", None) or {}
         if current_thread_id() is None or not is_durable_run(metadata):
             return items

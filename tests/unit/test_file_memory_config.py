@@ -5,7 +5,7 @@ import pytest
 
 from agnt5 import Agent
 from agnt5.agent import AgentRegistry
-from agnt5.agent.file_memory import FileMemory
+from agnt5.agent.file_memory import DEFAULT_STARTER_FILES, FileMemory
 from agnt5.agent.file_memory.config import Offload
 from agnt5.lm import GenerateResponse, LanguageModel, TokenUsage
 
@@ -73,3 +73,17 @@ def test_outside_is_always_a_root():
     # While offloading is on, the model can read what a pointer names.
     assert FileMemory(roots=("notes/",)).memory_roots == ("notes/", "outside/", "offload/")
     assert FileMemory().memory_roots == ("memory/", "threads/", "outside/", "offload/")
+
+
+def test_every_default_is_one_python_311_takes():
+    # Python 3.11's dataclasses refuse a default they can't hash, so a
+    # mapping default must come from a factory.
+    import dataclasses
+
+    from agnt5.agent.file_memory.config import Consolidation, Offload
+
+    for cls in (FileMemory, Consolidation, Offload):
+        for field in dataclasses.fields(cls):
+            if field.default is not dataclasses.MISSING:
+                hash(field.default)
+    assert FileMemory().starter_files == DEFAULT_STARTER_FILES

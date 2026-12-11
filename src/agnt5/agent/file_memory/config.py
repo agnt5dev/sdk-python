@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Mapping, Optional, Sequence
 
@@ -68,13 +68,13 @@ def cron_problem(expression: Any) -> Optional[str]:
     if len(fields) != 5:
         return "expected five fields: minute hour day-of-month month day-of-week"
     try:
-        for field, (_name, low, high) in zip(fields, _CRON_FIELDS):
-            for item in field.split(","):
+        for cron_field, (_name, low, high) in zip(fields, _CRON_FIELDS):
+            for item in cron_field.split(","):
                 if not item:
                     raise ValueError("empty cron field item")
                 base, _, step = item.partition("/")
                 if "/" in item and (not step.isdigit() or int(step) == 0):
-                    raise ValueError(f"invalid step in field {field!r}")
+                    raise ValueError(f"invalid step in field {cron_field!r}")
                 if base == "*":
                     continue
                 start, dash, end = base.partition("-")
@@ -188,7 +188,8 @@ class FileMemory:
             It never replaces them.
     """
 
-    starter_files: Mapping[str, str] = DEFAULT_STARTER_FILES
+    # A factory, since Python 3.11's dataclasses refuse a default mapping.
+    starter_files: Mapping[str, str] = field(default_factory=lambda: DEFAULT_STARTER_FILES)
     core_files: Sequence[str] = DEFAULT_CORE_FILES
     roots: Sequence[str] = DEFAULT_ROOTS
     budget_tokens: int = 8000
