@@ -10,6 +10,7 @@ from ..context import Context
 from ..lm import Message
 
 if TYPE_CHECKING:
+    from .crons import _RunCrons
     from .outbox import SentMessage
     from .timers import _RunTimers
 
@@ -222,6 +223,26 @@ class AgentContext(Context):
         if outbox is None:
             outbox = self.__dict__["_outbox"] = _RunOutbox(self)
         return await outbox.send(text, to=to, key=key)
+
+    @property
+    def crons(self) -> "_RunCrons":
+        """Recurring crons on this run's own agent instance (preview).
+
+        Available in any run of an agent declared with ``per=...``::
+
+            await ctx.crons.set(
+                "weekly-summary",
+                cron="0 9 * * 1",
+                timezone="Europe/Berlin",
+                content="Summarize last week's reviews.",
+            )
+        """
+        from .crons import _RunCrons
+
+        crons = self.__dict__.get("_crons")
+        if crons is None:
+            crons = self.__dict__["_crons"] = _RunCrons(self)
+        return crons
 
     @property
     def state(self):
