@@ -108,7 +108,9 @@ async def _set_timer(
     if not 0 <= delay_seconds <= _MAX_TIMER_DELAY_SECONDS:
         return None
     try:
-        timer = await _RunTimers(ctx).set(timedelta(seconds=delay_seconds), message, key=key or None)
+        timer = await _RunTimers(ctx).set(
+            timedelta(seconds=delay_seconds), message, key=key or None
+        )
     except AgentInstancesUnavailableError as error:
         if error.reason == "unsupported_runtime":
             return None
@@ -206,7 +208,9 @@ def message_id(run_id: str, message_key: str) -> str:
     return f"msg-{run_id}-{message_key}"
 
 
-async def _append_message_request(ctx: Any, turn: _InstanceTurn, text: str, key: Optional[str]) -> dict:
+async def _append_message_request(
+    ctx: Any, turn: _InstanceTurn, text: str, key: Optional[str]
+) -> dict:
     """Ask for the message on the run's journal, as before ``ctx.send``: for a
     runtime that doesn't offer sends from a run."""
     # The call's key plus a hash of what it sends: a replay sends nothing
@@ -243,7 +247,7 @@ async def _send(ctx: Any, text: str, key: Optional[str] = None) -> dict:
         key: Optional name for this message, shown in its history.
     """
     from ..exceptions import AgentInstancesUnavailableError, SendRefusedError
-    from .outbox import _RunOutbox
+    from .outbox import _not_an_instance, _RunOutbox
 
     warn_deprecated(
         "The built-in send tool",
@@ -252,10 +256,8 @@ async def _send(ctx: Any, text: str, key: Optional[str] = None) -> dict:
     )
     turn = current_instance_turn.get()
     if turn is None:
-        return {
-            "error": "not_an_instance",
-            "reason": "send is only available in an agent instance's run",
-        }
+        refusal = _not_an_instance()
+        return {"error": refusal.reason, "reason": str(refusal)}
     if getattr(ctx, "_worker", None) is not None:
         try:
             message = await _RunOutbox(ctx).send(text, key=key or None)
@@ -269,7 +271,8 @@ async def _send(ctx: Any, text: str, key: Optional[str] = None) -> dict:
     # The runtime doesn't offer sends from a run (it is off there, or older):
     # ask on the run's journal, as before.
     if not text:
-        return {"error": "empty_text", "reason": "text must not be empty"}
+        refusal = SendRefusedError("empty_text")
+        return {"error": refusal.reason, "reason": str(refusal)}
     return await _append_message_request(ctx, turn, text, key)
 
 

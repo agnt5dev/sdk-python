@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any, Literal, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Literal, Mapping, Optional, Union
 from urllib.parse import quote, urljoin
 
 import httpx
@@ -139,7 +139,7 @@ def _message(body: Mapping[str, Any]) -> Message:
 class _OutboxRequests:
     """Everything an outbox does but the HTTP call, for both clients."""
 
-    def __init__(self, client: Client | AsyncClient, name: str, key: str, route: str) -> None:
+    def __init__(self, client: Union[Client, AsyncClient], name: str, key: str, route: str) -> None:
         self._client = client
         self._name = name
         self._key = key
