@@ -277,12 +277,10 @@ class ActivationDecision:
     # On EXECUTE of a model call on a run with a cost cap.
     spend: ActivationSpendReceipt | None = None
     # On UNKNOWN_OUTCOME: the receipt's code and inline data, such as
-    # ``run_cost_cap`` and the cap, spend and reservation it names.
+    # ``run_cost_cap`` and the cap, spend and reservation it names, or the
+    # code and error an earlier attempt recorded when the work itself failed.
     error_code: str = ""
     error_data: bytes | None = None
-    # On UNKNOWN_OUTCOME: the error code and data the earlier attempt recorded.
-    failure_code: str = ""
-    failure_data: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -565,13 +563,6 @@ class NativeActivationTransport:
             ),
             error_code=getattr(response, "error_code", "") or "",
             error_data=bytes(error_data) if error_data is not None else None,
-            # The native decision names the recorded error code in its message.
-            failure_code=response.message if response.kind == "UNKNOWN_OUTCOME" else "",
-            failure_data=(
-                bytes(response.failure_data)
-                if getattr(response, "failure_data", None) is not None
-                else None
-            ),
         )
 
     async def commit_approval_wait(
@@ -1587,13 +1578,13 @@ def _recorded_failure(decision: ActivationDecision, error_code: str) -> _Recorde
 
     if (
         decision.kind is not ActivationDecisionKind.UNKNOWN_OUTCOME
-        or decision.failure_code != error_code
+        or decision.error_code != error_code
     ):
         return None
     data = None
-    if decision.failure_data is not None:
+    if decision.error_data is not None:
         try:
-            data = json.loads(decision.failure_data)
+            data = json.loads(decision.error_data)
         except (UnicodeDecodeError, json.JSONDecodeError):
             data = None
     if not isinstance(data, dict) or not isinstance(data.get("message"), str):

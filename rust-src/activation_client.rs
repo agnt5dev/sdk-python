@@ -131,9 +131,6 @@ pub struct PyActivationDecision {
     /// The receipt's inline error data, on `UNKNOWN_OUTCOME`.
     #[pyo3(get)]
     pub error_data: Option<Vec<u8>>,
-    /// The error data an earlier attempt recorded, on `UNKNOWN_OUTCOME`.
-    #[pyo3(get)]
-    pub failure_data: Option<Vec<u8>>,
 }
 
 impl PyActivationDecision {
@@ -154,7 +151,6 @@ impl PyActivationDecision {
             spend_reservation_micros: None,
             error_code: String::new(),
             error_data: None,
-            failure_data: None,
         }
     }
 }
@@ -353,8 +349,11 @@ fn decision_to_python(decision: ActivationDecision) -> PyResult<PyActivationDeci
             receipt,
         } => {
             // A refusal such as `run_cost_cap` carries its numbers here, so
-            // Python can raise an error that names them. Only inline data
-            // is read: a refusal's payload is a few bytes of JSON.
+            // Python can raise an error that names them. A failure the work
+            // itself recorded carries its error, which a caller that already
+            // acted on it, such as an agent that gave it to the model, raises
+            // again to replay the same way. Only inline data is read: the SDK
+            // records both inline.
             let error_data = match receipt.error_data.and_then(|payload| payload.value) {
                 Some(activation_payload::Value::InlineData(value)) => Some(value),
                 _ => None,
@@ -363,10 +362,6 @@ fn decision_to_python(decision: ActivationDecision) -> PyResult<PyActivationDeci
                 accepted_journal_offset: receipt.accepted_journal_offset,
                 message: receipt.error_code.clone(),
                 error_code: receipt.error_code,
-                // A caller that already handed this failure to its own
-                // caller, such as an agent that gave it to the model,
-                // needs the same error again to replay the same way.
-                failure_data: error_data.clone(),
                 error_data,
                 ..PyActivationDecision::empty("UNKNOWN_OUTCOME", activation_id)
             })
@@ -781,11 +776,12 @@ mod tests {
         let converted = decision_to_python(decision).expect("UNKNOWN_OUTCOME decision");
 
         assert_eq!(converted.message, "TOOL_FAILED");
-        assert_eq!(converted.failure_data, Some(recorded));
+        assert_eq!(converted.error_code, "TOOL_FAILED");
+        assert_eq!(converted.error_data, Some(recorded));
     }
 
     #[test]
-    fn an_unknown_outcome_without_inline_failure_data_reaches_python_without_it() {
+    fn an_unknown_outcome_without_inline_error_data_reaches_python_without_it() {
         let decision = ActivationDecision::UnknownOutcome {
             activation_id: "activation-1".to_string(),
             receipt: agnt5_sdk_core::pb::ActivationUnknownOutcomeReceipt {
@@ -798,7 +794,7 @@ mod tests {
         let converted = decision_to_python(decision).expect("UNKNOWN_OUTCOME decision");
 
         assert_eq!(converted.message, "WORKER_LOST");
-        assert_eq!(converted.failure_data, None);
+        assert_eq!(converted.error_data, None);
     }
 
     #[test]

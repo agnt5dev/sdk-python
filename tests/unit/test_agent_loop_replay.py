@@ -92,8 +92,8 @@ class RuntimeTransport:
         return decide(
             ActivationDecisionKind.UNKNOWN_OUTCOME,
             message=state["error_code"],
-            failure_code=state["error_code"],
-            failure_data=state["error_data"],
+            error_code=state["error_code"],
+            error_data=state["error_data"],
         )
 
     async def complete(self, **request):
@@ -473,7 +473,8 @@ async def test_the_native_decision_carries_the_recorded_failure():
                 fence_token=b"",
                 replay_output=None,
                 message="TOOL_FAILED",
-                failure_data=list(recorded),
+                error_code="TOOL_FAILED",
+                error_data=list(recorded),
             )
 
     request = SimpleNamespace(
@@ -498,8 +499,8 @@ async def test_the_native_decision_carries_the_recorded_failure():
 
     decision = await NativeActivationTransport(NativeClient()).begin(request)
 
-    assert decision.failure_code == "TOOL_FAILED"
-    assert decision.failure_data == recorded
+    assert decision.error_code == "TOOL_FAILED"
+    assert decision.error_data == recorded
 
 
 @pytest.mark.asyncio
