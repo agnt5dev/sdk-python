@@ -11,12 +11,13 @@ from __future__ import annotations
 import time
 from typing import Any, Dict, List, Optional
 
-from ...exceptions import StateConflictError
+from ...exceptions import StateConflictError, StateRefusedError
 from ...tool import Tool
 from ..timers import _InstanceSteps
 from . import consolidation as consolidating
 from .block import INDEX, ListedFile, render_block
 from .config import FileMemory
+from .limits import skip_at_limit
 from .offload import Offloader
 from .paths import expand, key_problem
 from .text import memory_instructions
@@ -86,6 +87,10 @@ class MemoryRun:
             except StateConflictError:
                 # A value appeared meanwhile; it stays as it is.
                 pass
+            except StateRefusedError as error:
+                # The file is missing this run; the tools still work, and
+                # consolidation can free space.
+                skip_at_limit(self.ctx, path, error)
 
     def _core_paths(self) -> List[str]:
         paths = []
