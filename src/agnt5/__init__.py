@@ -175,6 +175,7 @@ from .exceptions import (
     TimerTooLargeError,
     ToolCannotPauseError,
     ToolPolicyError,
+    UnpricedModelError,
     UnsupportedFunctionalityError,
     WaitingForUserInputException,
 )
@@ -614,6 +615,7 @@ __all__ = [
     "StateExpiredError",
     "ChildAgentDepthError",
     "RunCostCapError",
+    "UnpricedModelError",
     "ToolCannotPauseError",
     "ToolPolicyError",
     "ApprovalRejectedError",

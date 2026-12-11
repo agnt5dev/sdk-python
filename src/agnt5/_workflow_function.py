@@ -50,6 +50,7 @@ async def call_workflow_function(
                 # Fails the same way on every attempt.
                 "ToolCannotPauseError",
                 "RunCostCapError",
+                "UnpricedModelError",
             }:
                 raise
             await asyncio.sleep(

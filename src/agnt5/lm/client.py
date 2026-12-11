@@ -201,6 +201,41 @@ def _within_reservation(request: GenerateRequest, decision: ActivationDecision) 
     return replace(request, config=replace(request.config, max_tokens=spend.max_output_tokens))
 
 
+def _usage_tokens(usage: Any, name: str) -> int:
+    try:
+        return max(int(getattr(usage, name, 0) or 0), 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _failed_call_usage(
+    *reported: Any, provider: str, model: str
+) -> Optional[ActivationUsage]:
+    """What a failed model call billed, from the first usage the provider
+    reported for it, or None when it reported none.
+
+    A provider bills a call that fails after it reported usage, such as a
+    stream that breaks after its final usage arrived, so the failure carries
+    that usage and the run's cost cap counts it. Only reported token counts
+    are sent: a call with none reported sends no usage, never a guess.
+    """
+    for usage in reported:
+        if usage is None:
+            continue
+        tokens_in = _usage_tokens(usage, "prompt_tokens")
+        tokens_out = _usage_tokens(usage, "completion_tokens")
+        cached_tokens = _usage_tokens(usage, "cached_tokens")
+        if tokens_in or tokens_out or cached_tokens:
+            return ActivationUsage(
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                cached_tokens=cached_tokens,
+                provider=provider,
+                model=model,
+            )
+    return None
+
+
 def _model_terminal_evidence(response: GenerateResponse) -> tuple[ActivationEvidence, ...]:
     payload = json.dumps(
         {
@@ -440,6 +475,13 @@ class LMClient(LanguageModel):
                 model=request.model,
             ),
             completion_evidence=_model_terminal_evidence,
+            # A provider error that carries the usage it billed, the same
+            # usage a completed call would have reported.
+            failure_usage=lambda error: _failed_call_usage(
+                getattr(error, "usage", None),
+                provider=self._call_provider(request.model),
+                model=request.model,
+            ),
         )
         return result
 
@@ -791,6 +833,16 @@ class LMClient(LanguageModel):
                     ensure_ascii=False,
                     separators=(",", ":"),
                 ).encode("utf-8")
+                failed_latency_ms = int((time.monotonic() - started) * 1000)
+                # The provider reports a stream's usage with its final
+                # response; a stream that breaks after that has been billed
+                # for it. Failing that, the provider's error may carry usage.
+                failed_usage = _failed_call_usage(
+                    terminal_response.usage if terminal_response is not None else None,
+                    getattr(provider_error, "usage", None),
+                    provider=self._call_provider(model),
+                    model=model,
+                )
                 await activation_client.fail(
                     activation_request,
                     decision,
@@ -811,7 +863,12 @@ class LMClient(LanguageModel):
                             evidence_payload,
                         ),
                     ),
-                    latency_ms=int((time.monotonic() - started) * 1000),
+                    latency_ms=failed_latency_ms,
+                    usage=(
+                        replace(failed_usage, latency_ms=failed_latency_ms)
+                        if failed_usage is not None
+                        else None
+                    ),
                 )
                 frame.close()
                 if failure_event is not None:

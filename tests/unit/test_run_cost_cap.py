@@ -5,7 +5,10 @@ provider and model, the output-token limit it sends, and the UTF-8 size of
 what it sends. On a run with a cost cap the runtime reserves that before the
 call runs. When the call fits, its EXECUTE answer carries a spend receipt
 whose output limit is what the provider is sent. When it doesn't, the call is
-refused and raises ``RunCostCapError``, the same way on every retry.
+refused and raises ``RunCostCapError``, the same way on every retry. A call
+to a model the runtime can't price is refused on a capped run too, and raises
+``UnpricedModelError``. A call that fails after the provider reported its
+usage sends that usage with the failure, so the run's spend counts it.
 """
 
 from __future__ import annotations
@@ -18,7 +21,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 import agnt5
-from agnt5 import Agent, RunCostCapError
+from agnt5 import Agent, RunCostCapError, UnpricedModelError
 from agnt5.activation import (
     ActivationClient,
     ActivationCompletionReceipt,
@@ -28,6 +31,7 @@ from agnt5.activation import (
     ActivationKind,
     ActivationRecoveryPolicy,
     ActivationSpendReceipt,
+    ActivationUsage,
     BeginActivationRequest,
     ModelCallBounds,
     NativeActivationTransport,
@@ -44,6 +48,7 @@ from agnt5.lm import (
     Message,
     MessageRole,
     TextPart,
+    TokenUsage,
     ToolDefinition,
 )
 from agnt5.lm._bounds import default_max_output_tokens, input_bytes
@@ -455,14 +460,124 @@ async def test_a_retry_of_the_step_gets_the_same_error():
 
 @pytest.mark.asyncio
 async def test_another_unknown_outcome_keeps_todays_error():
-    transport = SpendTransport(refusal=("unpriced_model", b'{"provider":"acme"}'))
+    transport = SpendTransport(refusal=("lease_lost", b'{"provider":"acme"}'))
     request = GenerateRequest(model="openai/gpt-5", messages=[Message.user("hello")])
 
     error, _ = await generate(transport, request, provider="openai")
 
     assert type(error) is ActivationError
     assert error.code is ActivationErrorCode.UNKNOWN_OUTCOME
-    assert "unpriced_model" in str(error)
+    assert "lease_lost" in str(error)
+
+
+# A model the runtime can't price
+
+UNPRICED = {"provider": "acme", "model": "acme/frontier-1"}
+
+
+@pytest.mark.asyncio
+async def test_an_unpriced_model_raises_unpriced_model_error_with_its_names():
+    transport = SpendTransport(refusal=("unpriced_model", json.dumps(UNPRICED).encode()))
+    request = GenerateRequest(model="acme/frontier-1", messages=[Message.user("hello")])
+
+    error, rust = await generate(transport, request, provider="acme")
+
+    assert isinstance(error, UnpricedModelError)
+    assert error.provider == "acme"
+    assert error.model == "acme/frontier-1"
+    assert error.code == "unpriced_model"
+    assert error.retryable is False
+    assert "'acme'" in str(error)
+    assert "'acme/frontier-1'" in str(error)
+    assert "cost cap" in str(error)
+    rust.generate.assert_not_called()
+    assert transport.complete_requests == [] and transport.fail_requests == []
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_call_to_an_unpriced_model_raises_the_same_error():
+    transport = SpendTransport(refusal=("unpriced_model", json.dumps(UNPRICED).encode()))
+    ctx = durable_context(transport)
+    token = set_current_context(ctx)
+    try:
+        with patch("agnt5.lm.client.RustLanguageModel") as rust_class:
+            rust = MagicMock()
+            rust_class.return_value = rust
+            client = LMClient(provider="acme")
+            request = GenerateRequest(model="acme/frontier-1", messages=[Message.user("hi")])
+            with pytest.raises(UnpricedModelError) as raised:
+                [event async for event in client.stream(request)]
+    finally:
+        token.var.reset(token)
+
+    assert (raised.value.provider, raised.value.model) == ("acme", "acme/frontier-1")
+    rust.stream_iter.assert_not_called()
+    assert transport.fail_requests == []
+
+
+@pytest.mark.asyncio
+async def test_an_unpriced_model_inside_a_step_fails_it_without_a_retry():
+    transport = SpendTransport()
+    client = ActivationClient(transport)
+    request = BeginActivationRequest(
+        project_id="p",
+        run_id="r",
+        parent_activation_id="",
+        kind=ActivationKind.STEP,
+        stable_key="step:research:0",
+        input_digest=b"\x00" * 32,
+        definition_digest=b"\x00" * 32,
+        recovery_policy=ActivationRecoveryPolicy.IDEMPOTENT_RETRY,
+        worker_session_id="w",
+        run_authority=b"r",
+        lease_authority=b"l",
+    )
+
+    async def step():
+        raise UnpricedModelError(**UNPRICED)
+
+    with pytest.raises(UnpricedModelError):
+        await client.run(
+            request,
+            step,
+            encode_output=lambda value: b"",
+            decode_output=lambda value: None,
+            latency_ms=lambda: 0,
+            failure_retryable=True,
+            max_attempts=3,
+        )
+    assert len(transport.fail_requests) == 1
+    assert transport.fail_requests[0]["retryable"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_workflow_function_does_not_retry_an_unpriced_model():
+    from agnt5._workflow_function import call_workflow_function
+    from agnt5.types import BackoffPolicy, RetryPolicy
+
+    calls = 0
+
+    async def handler(ctx):
+        nonlocal calls
+        calls += 1
+        raise UnpricedModelError(**UNPRICED)
+
+    config = SimpleNamespace(
+        retries=RetryPolicy(max_attempts=3),
+        backoff=BackoffPolicy(),
+        handler=handler,
+        needs_context=True,
+    )
+    with pytest.raises(UnpricedModelError):
+        await call_workflow_function(
+            SimpleNamespace(_activation_client=None),
+            config,
+            SimpleNamespace(),
+            "research",
+            (),
+            {},
+        )
+    assert calls == 1
 
 
 @pytest.mark.asyncio
@@ -503,6 +618,218 @@ async def test_a_refusal_inside_a_step_fails_it_without_a_retry():
 def test_run_cost_cap_error_is_exported():
     assert "RunCostCapError" in agnt5.__all__
     assert issubclass(RunCostCapError, agnt5.AGNT5Error)
+
+
+def test_unpriced_model_error_is_exported():
+    assert "UnpricedModelError" in agnt5.__all__
+    assert issubclass(UnpricedModelError, agnt5.AGNT5Error)
+
+
+
+# Usage on a failed model call
+
+
+class BilledProviderError(Exception):
+    """A provider error that carries the usage the provider billed."""
+
+    def __init__(self, message: str, usage: object) -> None:
+        super().__init__(message)
+        self.usage = usage
+
+
+async def generate_failing(
+    transport: SpendTransport, error: Exception
+) -> tuple[Exception | object, MagicMock]:
+    """A durable model call whose provider raises ``error``."""
+    ctx = durable_context(transport)
+    token = set_current_context(ctx)
+    try:
+        with patch("agnt5.lm.client.RustLanguageModel") as rust_class:
+            rust = MagicMock()
+            rust.generate = AsyncMock(side_effect=error)
+            rust_class.return_value = rust
+            client = LMClient(provider="anthropic")
+            request = GenerateRequest(
+                model="anthropic/claude-sonnet-5", messages=[Message.user("hello")]
+            )
+            try:
+                return await client.generate(request), rust
+            except Exception as raised:
+                return raised, rust
+    finally:
+        token.var.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_call_sends_the_usage_its_provider_error_carries():
+    transport = SpendTransport()
+    billed = BilledProviderError(
+        "provider failed after billing",
+        TokenUsage(prompt_tokens=120, completion_tokens=40, total_tokens=160, cached_tokens=16),
+    )
+
+    error, _ = await generate_failing(transport, billed)
+
+    assert error is billed
+    assert transport.complete_requests == []
+    usage = transport.fail_requests[0]["usage"]
+    assert (usage.tokens_in, usage.tokens_out, usage.cached_tokens) == (120, 40, 16)
+    assert (usage.provider, usage.model) == ("anthropic", "anthropic/claude-sonnet-5")
+    assert usage.latency_ms == transport.fail_requests[0]["latency_ms"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_call_without_reported_usage_sends_none():
+    transport = SpendTransport()
+
+    error, _ = await generate_failing(transport, ValueError("connection reset"))
+
+    assert isinstance(error, ValueError)
+    assert transport.fail_requests[0]["usage"] is None
+
+
+@pytest.mark.asyncio
+async def test_usage_of_zero_tokens_is_not_sent():
+    transport = SpendTransport()
+    error = BilledProviderError("nothing billed", TokenUsage(0, 0, 0))
+
+    await generate_failing(transport, error)
+
+    assert transport.fail_requests[0]["usage"] is None
+
+
+def stream_chunk(chunk_type: str, **fields) -> SimpleNamespace:
+    defaults = dict(
+        text="",
+        block_type="text",
+        index=0,
+        model="anthropic/claude-sonnet-5",
+        finish_reason=None,
+        usage=None,
+        tool_calls=None,
+    )
+    return SimpleNamespace(chunk_type=chunk_type, **{**defaults, **fields})
+
+
+async def stream_failing(transport: SpendTransport, chunks) -> Exception:
+    """A durable streamed model call whose provider stream raises."""
+    ctx = durable_context(transport)
+    token = set_current_context(ctx)
+    try:
+        with patch("agnt5.lm.client.RustLanguageModel") as rust_class:
+            rust = MagicMock()
+            rust.stream_iter = MagicMock(return_value=chunks())
+            rust_class.return_value = rust
+            client = LMClient(provider="anthropic")
+            request = GenerateRequest(
+                model="anthropic/claude-sonnet-5", messages=[Message.user("hi")]
+            )
+            with pytest.raises(Exception) as raised:
+                [event async for event in client.stream(request)]
+            return raised.value
+    finally:
+        token.var.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_a_stream_that_breaks_after_its_usage_sends_that_usage():
+    transport = SpendTransport()
+    usage = MagicMock(prompt_tokens=30, completion_tokens=12, total_tokens=42, cached_tokens=4)
+
+    async def chunks():
+        yield stream_chunk("delta", text="partial")
+        yield stream_chunk("completed", text="partial", finish_reason="stop", usage=usage)
+        raise ConnectionError("stream reset")
+
+    error = await stream_failing(transport, chunks)
+
+    assert isinstance(error, ConnectionError)
+    assert transport.complete_requests == []
+    failure = transport.fail_requests[0]
+    assert failure["error_code"] == "MODEL_STREAM_INTERRUPTED"
+    sent = failure["usage"]
+    assert (sent.tokens_in, sent.tokens_out, sent.cached_tokens) == (30, 12, 4)
+    assert (sent.provider, sent.model) == ("anthropic", "anthropic/claude-sonnet-5")
+    assert sent.latency_ms == failure["latency_ms"]
+
+
+@pytest.mark.asyncio
+async def test_a_stream_error_that_carries_usage_sends_it():
+    transport = SpendTransport()
+
+    async def chunks():
+        yield stream_chunk("delta", text="partial")
+        raise BilledProviderError(
+            "overloaded", TokenUsage(prompt_tokens=9, completion_tokens=3, total_tokens=12)
+        )
+
+    await stream_failing(transport, chunks)
+
+    sent = transport.fail_requests[0]["usage"]
+    assert (sent.tokens_in, sent.tokens_out) == (9, 3)
+
+
+@pytest.mark.asyncio
+async def test_a_stream_that_breaks_before_any_usage_sends_none():
+    transport = SpendTransport()
+
+    async def chunks():
+        yield stream_chunk("delta", text="partial")
+        raise ConnectionError("stream reset")
+
+    await stream_failing(transport, chunks)
+
+    assert transport.fail_requests[0]["usage"] is None
+
+
+def test_the_native_transport_sends_usage_only_on_a_failure_that_has_it():
+    calls: list[tuple[tuple, dict]] = []
+
+    class NativeClient:
+        async def fail_activation(self, *args, **kwargs):
+            calls.append((args, kwargs))
+            return SimpleNamespace(
+                activation_id="actv1_x",
+                attempt=1,
+                accepted_journal_offset=4,
+                status="FAILED",
+                replayed=False,
+            )
+
+    transport = NativeActivationTransport(NativeClient())
+    base = dict(
+        project_id="p",
+        run_id="r",
+        activation_id="actv1_x",
+        attempt=1,
+        fence_token=b"fence",
+        error_code="MODEL_FAILED",
+        error_data=b"{}",
+        retryable=False,
+        external_outcome_certainty="UNKNOWN",
+        evidence=(),
+        latency_ms=900,
+    )
+
+    asyncio.run(
+        transport.fail(
+            **base,
+            usage=ActivationUsage(
+                tokens_in=120,
+                tokens_out=40,
+                latency_ms=900,
+                provider="anthropic",
+                model="anthropic/claude-sonnet-5",
+                cached_tokens=16,
+            ),
+        )
+    )
+    asyncio.run(transport.fail(**base))
+
+    assert calls[0][1] == {
+        "usage": (120, 40, 0.0, 900, "anthropic", "anthropic/claude-sonnet-5", 16)
+    }
+    assert calls[1][1] == {}, "a failure without usage is unchanged"
 
 
 # The registered output limit

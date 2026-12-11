@@ -404,6 +404,36 @@ class RunCostCapError(AGNT5Error):
         self.reservation_micros = reservation_micros
 
 
+class UnpricedModelError(AGNT5Error):
+    """A model call refused because the run has a cost cap and the runtime
+    has no price for the call's model.
+
+    A run with a cost cap reserves each model call's cost before it runs,
+    and it can't reserve a call to a model it can't price, so the call never
+    reached the provider. Use a model the runtime prices, or run without a
+    cost cap. ``code`` is ``"unpriced_model"``, and it is not retryable: a
+    retry of the step gets the same refusal.
+
+    Attributes:
+        code: ``"unpriced_model"``.
+        retryable: Always ``False``.
+        provider: The provider the call was for.
+        model: The model the call was for.
+    """
+
+    code: str = "unpriced_model"
+    retryable: bool = False
+
+    def __init__(self, *, provider: str, model: str) -> None:
+        super().__init__(
+            f"This run has a cost cap, so it can't call model {model!r} from provider "
+            f"{provider!r}: the runtime has no price for that model, and a run with "
+            "a cost cap can't call a model it can't price."
+        )
+        self.provider = provider
+        self.model = model
+
+
 def _dollars(micros: int) -> str:
     """Micro-dollars as dollars, to the cent unless the amount is smaller."""
     dollars = micros / 1_000_000
