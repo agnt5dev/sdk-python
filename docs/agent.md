@@ -374,6 +374,72 @@ async def notify() -> None:
 
 All three are `AgentInstanceError`s with `code` and `retryable`.
 
+#### Creating an instance with its principals
+
+An instance's principals are the people it works for: each is one of your user ids with a role you give it, such as `"maintainer"`. The runtime treats every principal alike and only records the role. `create` creates an instance before any event and names them, and `set_principals` replaces the whole list later:
+
+```python
+from agnt5 import Client, Principal
+
+client = Client()
+billing = client.agent("triager").instance("acme/billing")
+
+instance = billing.create(principals=[
+    Principal(user_id="u_dana", role="maintainer"),
+    Principal(user_id="u_lee", role="maintainer"),
+])
+print(instance.generation, instance.principals)
+
+billing.set_principals([Principal(user_id="u_kim", role="owner")])
+```
+
+- `create(*, principals=())` returns an `Instance` with its `key`, `key_kind`, `generation` and `principals`. An instance its first event creates starts with no principals.
+- `set_principals(principals)` returns once the new list is committed. It applies from the next run that starts: a run already active keeps the list it started with.
+- A `user` instance's one principal is its user, so its list can't be set: principals on its `create`, and any `set_principals`, raise `InvalidInstanceRequestError`.
+- A user id follows the key rules, a role is 1 to 64 bytes, and an instance has at most 1,000 principals, each named once. A user id is compared after surrounding whitespace is trimmed, as a key is, and kept trimmed.
+- On an agent keyed by anything but user, `.user(user_id).create()` and `.user(user_id).set_principals(...)` raise `KeyKindMismatchError` and create nothing.
+
+Besides the errors `send` raises, they raise:
+
+| Error | When |
+| --- | --- |
+| `InstanceExistsError` | `create` named a key that already has an instance. Its `generation` is the live instance's. |
+| `InstanceNotFoundError` | `set_principals` named a key with no instance. |
+| `InvalidInstanceRequestError` | The runtime refused the key, a principal, a role or the list, or principals on a `user` instance. Its `reason` says which; a refused key has `code` `"INVALID_INBOX_ITEM"` and `reason` `"invalid_inbox_item"`. |
+
+### Answering an Instance's Approval Requests (preview)
+
+When a keyed agent's tool call waits for approval, your backend can list the request and answer it through the instance handle's `approvals`. The client's API key must hold the `approvals` scope to list, read or answer them.
+
+```python
+from agnt5 import Client
+
+approvals = Client().agent("support").user("u_123").approvals
+
+for request in approvals.pending():
+    print(request.tool, request.arguments, request.expires_at)
+    outcome = approvals.answer(request.approval_id, approve=True, token=request.token)
+    print(outcome.state, outcome.decided_by)
+```
+
+- `pending()` returns the instance's waiting requests, oldest first, as `ApprovalRequest`s.
+- `get(approval_id)` returns one request and its `state`. For an approved request, `call` says whether the call has run.
+- `answer(approval_id, *, approve, token, principal=None)` returns the `ApprovalOutcome`. `principal` is the user id the answer is recorded for. On a `user` instance it defaults to that user. Answering again the way the request was decided returns the same outcome.
+- On `AsyncClient` the methods are awaited.
+
+They raise, from `agnt5`:
+
+| Error | When |
+| --- | --- |
+| `ApprovalNotFoundError` | The instance has no request with that id. Its `approval_id` is the id. |
+| `ApprovalConflictError` | Another answer, or the request's expiry, decided it first. Its `winner` is that `ApprovalOutcome`. |
+| `ApproverNotAllowedError` | This client can't answer, such as an API key without the `approvals` scope. |
+| `ToolPolicyError` with `code` `invalid_token` | The token isn't this request's. Answer with the token from `get()` or `pending()` for the same request. |
+
+All of them are `ToolPolicyError`s. Any other refusal raises `httpx.HTTPStatusError`.
+
+Every request expires. `Agent(approval_expiry=timedelta(hours=24))` sets how long the agent's requests are good for: 72 hours by default, and at least one minute, or the constructor raises `ConfigurationError`. A request nobody answers in time ends `expired`, and the model gets `{"error": "expired"}` as the call's result. An approval that comes too late for its call to run gives `{"error": "expired", "reason": "approval_expired"}`. A call your own code makes raises `ApprovalExpiredError`, a `ToolPolicyError`, in both cases.
+
 ## Common Patterns
 
 ### Research Agent Pattern
