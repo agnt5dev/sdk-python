@@ -1431,35 +1431,49 @@ class Agent:
         callback_context: ToolCallbackContext,
         display_parent_correlation_id: str = "",
     ) -> Any:
+        """Run one tool call the model made, with the agent's tool callbacks.
+
+        The callbacks run inside the call's durable record: what the record
+        keeps is what the model reads, whether the tool ran or ``before_tool``
+        answered for it. A replay returns that without running the tool or
+        either callback again, so it can't show the model something else.
+        """
         before = self.callbacks.before_tool
-        if before is not None:
-            raw_result = await self._maybe_await_callback(before(callback_context))
-            has_value, value = self._callback_value(raw_result)
-            if has_value:
-                return value
+        after = self.callbacks.after_tool
 
         if callback_context.tool is None:
+            if before is not None:
+                raw_result = await self._maybe_await_callback(before(callback_context))
+                has_value, value = self._callback_value(raw_result)
+                if has_value:
+                    return value
             raise ValueError(f"Tool '{callback_context.tool_name}' not found")
+
+        async def around(run_tool):
+            if before is not None:
+                raw_result = await self._maybe_await_callback(before(callback_context))
+                has_value, value = self._callback_value(raw_result)
+                if has_value:
+                    return value
+            result = await run_tool()
+            if after is not None:
+                raw_result = await self._maybe_await_callback(after(callback_context, result))
+                has_value, value = self._callback_value(raw_result)
+                if has_value:
+                    return value
+            return result
 
         # A durable tool, and any agent it hands off to, is shown under the
         # iteration that called it.
         with display_parent_scope(display_parent_correlation_id):
-            result = await callback_context.tool.invoke_with_stable_key(
+            return await callback_context.tool.invoke_with_stable_key(
                 callback_context.context,
                 callback_context.arguments,
                 stable_key=callback_context.tool_call_id or None,
                 tool_call_id=callback_context.tool_call_id or None,
                 iteration=callback_context.iteration,
+                _around=around if before is not None or after is not None else None,
             )
-
-        after = self.callbacks.after_tool
-        if after is not None:
-            raw_result = await self._maybe_await_callback(after(callback_context, result))
-            has_value, value = self._callback_value(raw_result)
-            if has_value:
-                return value
-
-        return result
 
     async def _run_core(
         self,

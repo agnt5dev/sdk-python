@@ -232,7 +232,9 @@ def hosted(monkeypatch):
     monkeypatch.setattr(LMClient, "__init__", init)
     monkeypatch.setattr(LMClient, "_convert_response", lambda self, response: response)
 
-    def build(recovery_policy="unknown_outcome", before_model=None, tools=None):
+    def build(
+        recovery_policy="unknown_outcome", before_model=None, tools=None, **callbacks
+    ):
         @tool(name="act", recovery_policy=recovery_policy)
         async def act(ctx, x: str) -> str:
             """Do one thing."""
@@ -246,6 +248,7 @@ def hosted(monkeypatch):
             instructions="Use the tool",
             # A model callback keeps the loop on the non-streaming model path.
             before_model_callback=before_model or (lambda ctx, request: None),
+            **callbacks,
         )
 
     async def attempt(agent, number):
@@ -563,3 +566,55 @@ async def test_an_outage_before_a_tool_call_begins_fails_the_run(hosted, monkeyp
     recovered = await hosted.attempt(agent, 1)
     assert recovered.success, recovered.error_message
     assert hosted.counts == {"model": 2, "tool": 1}
+
+
+@pytest.mark.asyncio
+async def test_a_replayed_tool_call_shows_the_model_the_result_its_callback_gave(hosted):
+    """after_tool decides what the model reads. A replay must not run it again
+    and show the model something else."""
+    shown = []
+
+    def after_tool(callback_context, result):
+        shown.append(result)
+        return f"{result} (seen {len(shown)})"
+
+    hosted.plan.reply = lambda n: calls_tool(n, "act") if n == 1 else GenerateResponse(text="done")
+    hosted.plan.tool = lambda n: "ok"
+    hosted.plan.crash_in_model_call = 2
+    agent = hosted.build(after_tool_callback=after_tool)
+
+    with pytest.raises(asyncio.CancelledError):
+        await hosted.attempt(agent, 0)
+    hosted.transport.expire_lease()
+
+    recovered = await hosted.attempt(agent, 1)
+    assert recovered.success, recovered.error_message
+    assert hosted.counts["tool"] == 1
+    assert len(shown) == 1
+    assert tool_messages(hosted.model_inputs[-1]) == ['"ok (seen 1)"']
+
+
+@pytest.mark.asyncio
+async def test_a_call_a_before_tool_callback_answered_replays_that_answer(hosted):
+    """A before_tool answer is the call's recorded result, so a replay keeps
+    it even if the callback would decide differently now."""
+    decisions = iter([True, False])
+
+    def before_tool(callback_context):
+        if next(decisions):
+            return "answered by the callback"
+        return None
+
+    hosted.plan.reply = lambda n: calls_tool(n, "act") if n == 1 else GenerateResponse(text="done")
+    hosted.plan.tool = lambda n: "ran the tool"
+    hosted.plan.crash_in_model_call = 2
+    agent = hosted.build(before_tool_callback=before_tool)
+
+    with pytest.raises(asyncio.CancelledError):
+        await hosted.attempt(agent, 0)
+    hosted.transport.expire_lease()
+
+    recovered = await hosted.attempt(agent, 1)
+    assert recovered.success, recovered.error_message
+    assert hosted.counts["tool"] == 0
+    assert tool_messages(hosted.model_inputs[-1]) == ['"answered by the callback"']
