@@ -168,6 +168,25 @@ class _StreamedLMResponse:
     tool_calls: List[Dict[str, Any]]
     usage: Optional[Dict[str, int]] = None
     citations: List[Citation] = field(default_factory=list)
+    finish_reason: Optional[str] = None
+
+
+#: Finish reasons providers give for a reply that hit its output token limit:
+#: OpenAI's ``length``, Anthropic's and Bedrock's ``max_tokens``, Gemini's
+#: ``MAX_TOKENS``, and the Responses API's ``max_output_tokens``.
+_TOKEN_LIMIT_FINISH_REASONS = frozenset({"length", "max_tokens", "max_output_tokens"})
+
+#: What the model reads for each call of a reply cut off at the token limit.
+_CUT_OFF_CALL_RESULT = (
+    "Error: your reply reached the output token limit before it ended, so this "
+    "call may be incomplete and was not run. Make the call again, with a shorter "
+    "reply if you can."
+)
+
+
+def _cut_off_at_token_limit(finish_reason: Optional[str]) -> bool:
+    """Whether a reply stopped because it reached its output token limit."""
+    return bool(finish_reason) and finish_reason.lower() in _TOKEN_LIMIT_FINISH_REASONS
 
 
 @dataclass
@@ -1680,6 +1699,7 @@ class Agent:
                     # Stream LLM call and yield events
                     response_text = ""
                     response_tool_calls = []
+                    response_finish_reason: Optional[str] = None
 
                     async for item, seq in self._stream_lm_call(
                         request,
@@ -1693,6 +1713,7 @@ class Agent:
                         if isinstance(item, _StreamedLMResponse):
                             response_text = item.text
                             response_tool_calls = item.tool_calls
+                            response_finish_reason = item.finish_reason
                             add_unique_citations(all_citations, item.citations)
                             sequence = seq
                         else:
@@ -1784,6 +1805,34 @@ class Agent:
                         response_text,
                         tool_calls=response_tool_calls if response_tool_calls else None,
                     ))
+
+                    if response_tool_calls and _cut_off_at_token_limit(response_finish_reason):
+                        # A reply cut off at the token limit can carry a call
+                        # whose arguments end early yet still parse, such as a
+                        # truncated number. None of its calls run: the model
+                        # reads why, paired with each call, and tries again.
+                        self.logger.warning(
+                            "Model reply reached its output token limit; not running its %d tool call(s)",
+                            len(response_tool_calls),
+                        )
+                        for tool_call in response_tool_calls:
+                            messages.append(Message.tool_result(
+                                tool_call_id=tool_call.get("id") or "",
+                                content=_CUT_OFF_CALL_RESULT,
+                            ))
+                        context.restore_parent(original_iteration_parent)
+                        if context:
+                            await context._emit_checkpoint_async(AgentIterationCompleted(
+                                name=self.name,
+                                correlation_id=iteration_correlation_id,
+                                parent_correlation_id=agent_correlation_id,
+                                iteration=iteration + 1,
+                                duration_ms=int((_time.time() - iteration_start_time) * 1000),
+                                has_tool_calls=True,
+                                tool_calls_count=0,
+                                metadata={"name": self.name},
+                            ))
+                        continue
 
                     # Check if LLM wants to use tools
                     self.logger.debug(f"response_tool_calls count={len(response_tool_calls) if response_tool_calls else 0}")
@@ -2232,6 +2281,7 @@ class Agent:
         usage_dict = None
         tool_calls = []
         citations: List[Citation] = []
+        finish_reason: Optional[str] = None
 
         # Tool streaming is opt-in because older/custom LanguageModel
         # implementations may not include complete tool calls in LMCompleted.
@@ -2301,6 +2351,7 @@ class Agent:
 
             collected_text = response.text
             tool_calls = response.tool_calls or []
+            finish_reason = getattr(response, "finish_reason", None)
             # A custom LanguageModel may return a response without citations.
             citations = list(getattr(response, "citations", None) or [])
             if response.usage:
@@ -2335,6 +2386,7 @@ class Agent:
                             "output_tokens": event.output_tokens,
                             "cached_tokens": getattr(event, "cached_tokens", 0),
                         }
+                        finish_reason = event.finish_reason
                     else:
                         # Forward LM events (thinking/message start/delta/stop)
                         yield (event, sequence + 1)
@@ -2369,6 +2421,7 @@ class Agent:
                             "output_tokens": event.output_tokens,
                             "cached_tokens": getattr(event, "cached_tokens", 0),
                         }
+                        finish_reason = event.finish_reason
                     else:
                         # Forward LM events (thinking/message start/delta/stop)
                         yield (event, sequence + 1)
@@ -2384,6 +2437,7 @@ class Agent:
             tool_calls=tool_calls,
             usage=usage_dict,
             citations=citations,
+            finish_reason=finish_reason,
         ), sequence)
 
     async def stream(
