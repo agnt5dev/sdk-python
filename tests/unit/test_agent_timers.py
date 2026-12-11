@@ -27,7 +27,10 @@ from agnt5.exceptions import (
     AgentInstancesUnavailableError,
     InvalidTimerError,
     TimerAlreadyTakenError,
+    TimerLimitError,
     TimerNotFoundError,
+    TimerTooFarError,
+    TimerTooLargeError,
 )
 
 RUN_ID = "61676e35-0100-8000-8000-000000000001"
@@ -322,6 +325,68 @@ async def test_refusals_raise_typed_errors(instance_turn, code, error_type):
         assert raised.value.retryable is True
 
 
+async def test_set_raises_timer_too_far_error(instance_turn):
+    refusal = {"due_at_ns": DUE_AT_NS, "longest_delay_ms": 400 * 86_400_000}
+    worker = FakeWorker(InstanceTimerError("TIMER_TOO_FAR", "too far", False, refusal))
+
+    with pytest.raises(TimerTooFarError) as raised:
+        await context(worker).timers.set(timedelta(days=401), "x", key="k")
+
+    assert raised.value.code == "TIMER_TOO_FAR"
+    assert raised.value.retryable is False
+    assert raised.value.due_at == datetime(2026, 1, 1, tzinfo=timezone.utc)
+    assert raised.value.longest_delay == timedelta(days=400)
+    assert "400 days" in str(raised.value)
+
+
+async def test_set_raises_timer_limit_error(instance_turn):
+    worker = FakeWorker(
+        InstanceTimerError("TIMER_LIMIT_REACHED", "limit", False, {"limit": 100})
+    )
+
+    with pytest.raises(TimerLimitError) as raised:
+        await context(worker).timers.set(timedelta(hours=1), "x", key="k")
+
+    assert raised.value.code == "TIMER_LIMIT_REACHED"
+    assert raised.value.limit == 100
+    assert "100 timers pending" in str(raised.value)
+
+
+async def test_set_raises_timer_too_large_error(instance_turn):
+    refusal = {"size_bytes": 17_000, "limit_bytes": 16_384}
+    worker = FakeWorker(InstanceTimerError("TIMER_TOO_LARGE", "large", False, refusal))
+
+    with pytest.raises(TimerTooLargeError) as raised:
+        await context(worker).timers.set(timedelta(hours=1), "x" * 17_000, key="k")
+
+    assert raised.value.code == "TIMER_TOO_LARGE"
+    assert (raised.value.size_bytes, raised.value.limit_bytes) == (17_000, 16_384)
+    assert "16384" in str(raised.value)
+
+
+async def test_an_older_runtimes_refusal_is_still_invalid_timer_error(instance_turn):
+    # A runtime that predates the limits, or an sdk-core that can't read the
+    # refusal, answers INVALID_INPUT with no numbers.
+    worker = FakeWorker(InstanceTimerError("INVALID_INPUT", "too far", False, None))
+
+    with pytest.raises(InvalidTimerError):
+        await context(worker).timers.set(timedelta(days=401), "x", key="k")
+
+
+async def test_schedule_followup_answers_the_moved_due_time(instance_turn):
+    from agnt5.agent.instance_tools import schedule_followup_tool
+
+    worker = FakeWorker(native_timer(due_at_ns=SET_AT_NS + 60_000_000_000))
+
+    with pytest.warns(DeprecationWarning):
+        result = await schedule_followup_tool().handler(
+            followup_context(worker), delay_seconds=5, message="check CI", key="check-ci"
+        )
+
+    assert worker.sets[0]["delay_ms"] == 5_000
+    assert result == {"timer_id": "timer-abc", "due_in_seconds": 60}
+
+
 async def test_replayed_set_returns_recorded_timer(instance_turn):
     transport = ReplayTransport()
     first_worker = FakeWorker()
@@ -382,7 +447,7 @@ async def test_schedule_followup_warns_that_it_is_deprecated(instance_turn):
 async def test_schedule_followup_sets_a_timer_by_key(instance_turn):
     from agnt5.agent.instance_tools import schedule_followup_tool
 
-    worker = FakeWorker()
+    worker = FakeWorker(native_timer(due_at_ns=SET_AT_NS + 60_000_000_000))
     ctx = followup_context(worker)
 
     with pytest.warns(DeprecationWarning):
