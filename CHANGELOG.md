@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-11
+
 ### Upgrade
 
 - In a keyed agent's instance run, on a runtime with durable state on, values set with `ctx.state` now outlive the run: the instance's next run reads them. Pass `ephemeral=True` to `set` for a value that should last only for the run. `ctx.state.clear()` still removes only the run's values.
