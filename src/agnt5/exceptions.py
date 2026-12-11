@@ -592,6 +592,40 @@ class InstanceNotFoundError(AgentInstanceError):
         )
 
 
+class InboxFullError(AgentInstanceError):
+    """The instance's inbox holds its waiting limit of events. Retryable once
+    the instance has worked through some.
+
+    ``waiting_limit`` is the limit.
+    """
+
+    code = "INBOX_FULL"
+    retryable = True
+
+    def __init__(self, waiting_limit: int) -> None:
+        self.waiting_limit = waiting_limit
+        super().__init__(
+            f"The instance already has {waiting_limit} events waiting. Try again once it has "
+            "worked through some."
+        )
+
+
+class DeadLetterNotFoundError(AgentInstanceError):
+    """The instance has no dead-lettered event with this id: it never had one,
+    or it was already retried, discarded, or past the 30 days a dead letter is
+    kept. Not retryable.
+    """
+
+    code = "DEAD_LETTER_NOT_FOUND"
+
+    def __init__(self, event_id: str) -> None:
+        self.event_id = event_id
+        super().__init__(
+            f"The instance has no dead-lettered event {event_id!r}: list its dead letters "
+            "with dead_letters.list() to see the ones it keeps."
+        )
+
+
 # The API's error code for each reason. No API call answers "not_an_instance"
 # (it is decided in the run), so it has a code of its own here.
 _INSTANCES_UNAVAILABLE_CODES = {
