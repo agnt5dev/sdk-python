@@ -103,6 +103,24 @@ def _is_system_component(component: Any) -> bool:
     return metadata.get("source") == _BUILTIN_COMPONENT_SOURCE
 
 
+def _max_output_tokens_config(agent: Any) -> dict[str, str]:
+    """The largest output a call of the agent can ask for, as registered config.
+
+    It is the agent's ``max_tokens``, else the limit sdk-core sends its model
+    when none is set; omitted when neither is known, such as for a provider
+    that picks its own limit. Registration only, not a setting.
+    """
+    from ..lm._bounds import call_max_output_tokens
+
+    max_tokens = getattr(agent, "max_tokens", None)
+    model = getattr(agent, "model", None) or ""
+    if max_tokens is None and "/" not in model:
+        return {}
+    provider = model.split("/", 1)[0]
+    value = call_max_output_tokens(provider, model, max_tokens)
+    return {"max_output_tokens": str(value)} if value > 0 else {}
+
+
 def _instance_metadata(agent: Any) -> dict[str, str]:
     """An agent's key kind, and a resource's key name, as registered metadata."""
     metadata: dict[str, str] = {}
@@ -757,6 +775,9 @@ class Worker(ExecutorMixin):
                     config={
                         "model": agent.model,
                         "max_iterations": str(agent.max_iterations),
+                        # The runtime computes the agent's default run cost
+                        # cap from the largest call it can make.
+                        **_max_output_tokens_config(agent),
                         # The runtime fixes each approval request's expiry
                         # from this when the request is made.
                         **_approval_expiry_config(agent),

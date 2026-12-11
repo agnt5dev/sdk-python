@@ -18,7 +18,9 @@ pyo3-async-runtimes = { version = "0.27.0", features = ["tokio-runtime"] }
 tokio = { version = "1.48.0", features = ["full"] }
 
 # Shared AGNT5 runtime foundation
-agnt5-sdk-core = "0.6.0"
+# Pinned to the sdk-core commit that adds model call bounds, the spend
+# receipt and the timer-limit refusals, until they are released on crates.io.
+agnt5-sdk-core = { git = "https://github.com/agnt5dev/sdk-core.git", rev = "0398db7246a4b5f068c4eff993b9d26ba93208ef" }
 
 # Base64 decoding and JSON handling
 base64 = "0.22"
@@ -56,7 +58,3 @@ pyo3-build-config = "0.27"
 
 [dev-dependencies]
 opentelemetry_sdk = { version = "0.30", features = ["testing"] }
-
-# Until the sdk-core release with the timer-limit errors is published.
-[patch.crates-io]
-agnt5-sdk-core = { git = "https://github.com/agnt5dev/sdk-core", branch = "arun/timer-limits" }

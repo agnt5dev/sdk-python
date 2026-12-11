@@ -957,6 +957,14 @@ pub fn check_prompt(py: Python<'_>, prompt: Py<PyAny>) -> PyResult<()> {
     parse_prompt(py, &prompt).map(|_| ())
 }
 
+/// The output-token limit sdk-core sends to `provider` for `model` when the
+/// caller sets none, or `None` where it leaves the limit to the provider. A
+/// model call reports it as its bound, so it must match what is really sent.
+#[pyfunction]
+pub fn default_max_output_tokens(provider: &str, model: &str) -> Option<u32> {
+    agnt5_sdk_core::lm::default_max_output_tokens(provider, model)
+}
+
 /// A message's content as Python gave it: a string, or a list of parts.
 enum ParsedContent {
     Text(String),
@@ -2150,6 +2158,7 @@ pub fn register_language_model(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyAsyncStreamHandle>()?;
     m.add_class::<PyUsage>()?;
     m.add_function(wrap_pyfunction!(check_prompt, m)?)?;
+    m.add_function(wrap_pyfunction!(default_max_output_tokens, m)?)?;
     Ok(())
 }
 
