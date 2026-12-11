@@ -463,18 +463,24 @@ class LMClient(LanguageModel):
                     "model activation executed without admitted authority",
                 )
             activation_token = _set_current_activation(admitted)
-            execute_token = _model_activation_execute.set(True)
             try:
-                if hook is not None and hook.override is not None:
-                    response = hook.override
-                else:
-                    response = await self.generate(request)
+                execute_token = _model_activation_execute.set(True)
+                try:
+                    if hook is not None and hook.override is not None:
+                        response = hook.override
+                    else:
+                        response = await self.generate(request)
+                finally:
+                    _model_activation_execute.reset(execute_token)
+                # The callback runs while this call's activation is current,
+                # as on the stream path: a durable call it makes is keyed
+                # under this call, so a replay, which runs no callback, keys
+                # the run's later calls as the first attempt did.
+                if hook is not None and hook.after is not None:
+                    response = await hook.after(response)
+                return response
             finally:
-                _model_activation_execute.reset(execute_token)
                 _reset_current_activation(activation_token)
-            if hook is not None and hook.after is not None:
-                response = await hook.after(response)
-            return response
 
         result, _receipt = await activation_client.run(
             activation_request,
@@ -878,7 +884,31 @@ class LMClient(LanguageModel):
             if hook is not None and hook.after is not None:
                 # The streamed deltas showed the provider's reply; the
                 # completion event and the record carry what the agent uses.
-                terminal_response = await hook.after(terminal_response)
+                try:
+                    terminal_response = await hook.after(terminal_response)
+                except Exception as error:
+                    # The callback failed the call, so the call's record
+                    # says so, as it does when generate runs it: otherwise
+                    # the call stays open and the next attempt waits on it.
+                    await activation_client.fail(
+                        activation_request,
+                        decision,
+                        error_code="MODEL_FAILED",
+                        error_data=json.dumps(
+                            failure_error_data(error),
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        ).encode("utf-8"),
+                        retryable=policy
+                        in {
+                            ActivationRecoveryPolicy.IDEMPOTENT_RETRY,
+                            ActivationRecoveryPolicy.DURABLE_STEPS,
+                        },
+                        external_outcome_certainty="UNKNOWN",
+                        latency_ms=int((time.monotonic() - started) * 1000),
+                    )
+                    frame.close()
+                    raise
                 terminal = _completed_event(
                     terminal_response,
                     model=terminal.model or model,

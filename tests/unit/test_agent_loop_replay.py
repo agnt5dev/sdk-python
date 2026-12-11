@@ -25,7 +25,7 @@ from agnt5.activation import (
 )
 from agnt5.agent import Agent, AgentContext, handoff
 from agnt5.exceptions import ActivationError, ActivationErrorCode, AgentInstanceError
-from agnt5.lm import GenerateResponse, LMClient
+from agnt5.lm import GenerateRequest, GenerateResponse, LMClient, Message
 from agnt5.tool import tool
 from agnt5.worker._executors import ExecutorMixin
 
@@ -674,3 +674,69 @@ async def test_a_model_call_a_before_model_callback_answered_replays_that_answer
     # ran once, and only the second call reached the provider again.
     assert hosted.counts["tool"] == 1
     assert hosted.counts["model"] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_model_call_made_in_after_model_keeps_the_runs_later_keys_on_replay(
+    hosted, monkeypatch
+):
+    """after_model runs inside the call's record, so a durable call it makes
+    is keyed under that call. A replay runs no callback, and the run's later
+    model calls must keep the keys the first attempt gave them."""
+    # A provider without streamed tool calls takes the generate path.
+    monkeypatch.setattr(
+        LMClient, "supports_streaming_tools_for_provider", classmethod(lambda cls, p: False)
+    )
+    replies = {1: calls_tool(1, "act"), 2: GenerateResponse(text="looks fine")}
+    hosted.plan.reply = lambda n: replies.get(n, GenerateResponse(text="done"))
+    hosted.plan.tool = lambda n: "ok"
+    hosted.plan.crash_in_model_call = 3
+    judged = []
+
+    async def judge(ctx, request, response):
+        if not judged:
+            judged.append(True)
+            await LMClient(provider="openai").generate(
+                GenerateRequest(model=MODEL, messages=[Message.user("Is this reply fine?")])
+            )
+        return None
+
+    agent = hosted.build(after_model_callback=judge)
+
+    with pytest.raises(asyncio.CancelledError):
+        await hosted.attempt(agent, 0)
+    hosted.transport.expire_lease()
+
+    recovered = await hosted.attempt(agent, 1)
+    assert recovered.success, recovered.error_message
+    assert hosted.counts["model"] == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streams", [True, False], ids=["stream", "generate"])
+async def test_a_model_call_after_model_failed_is_recorded_as_failed(hosted, monkeypatch, streams):
+    """A callback that raises fails the call's record, so the run's next
+    attempt runs the call again instead of waiting on it."""
+    if not streams:
+        monkeypatch.setattr(
+            LMClient, "supports_streaming_tools_for_provider", classmethod(lambda cls, p: False)
+        )
+    hosted.plan.reply = lambda n: GenerateResponse(text="done")
+    blocked = []
+
+    def guardrail(ctx, request, response):
+        if not blocked:
+            blocked.append(True)
+            raise ValueError("blocked by the guardrail")
+        return None
+
+    agent = hosted.build(after_model_callback=guardrail)
+
+    first = await hosted.attempt(agent, 0)
+    assert not first.success
+    assert "blocked by the guardrail" in first.error_message
+    assert hosted.transport.status_of(f"model:{MODEL}:0") != "ACTIVE"
+
+    second = await hosted.attempt(agent, 1)
+    assert second.success, second.error_message
+    assert deserialize(second.output_data)["output"] == "done"
