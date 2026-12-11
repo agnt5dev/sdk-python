@@ -630,6 +630,11 @@ class ActivationDefinition:
         )
 
 
+#: The error code of a call whose error failed the run rather than the call,
+#: such as a tool that needs a person where the run cannot pause.
+RUN_FATAL_ERROR_CODE = "RUN_FATAL"
+
+
 class ActivationClient:
     """Fail-closed activation operations over an injected native transport."""
 
@@ -1004,10 +1009,17 @@ class ActivationClient:
                         ensure_ascii=False,
                         separators=(",", ":"),
                     ).encode("utf-8")
+                    # An error that fails the run, not the call, is recorded
+                    # under its own code: a replay then fails the run again,
+                    # instead of handing it to the caller as the call's result.
+                    run_fatal = failure_is_result and (
+                        isinstance(user_error, ToolCannotPauseError)
+                        or bool(getattr(user_error, "_agnt5_checkpoint_failure", False))
+                    )
                     receipt = await self.fail(
                         request,
                         decision,
-                        error_code=failure_error_code,
+                        error_code=RUN_FATAL_ERROR_CODE if run_fatal else failure_error_code,
                         error_data=error_data,
                         retryable=retryable,
                         external_outcome_certainty=failure_external_outcome_certainty,

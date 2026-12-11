@@ -740,3 +740,25 @@ async def test_a_model_call_after_model_failed_is_recorded_as_failed(hosted, mon
     second = await hosted.attempt(agent, 1)
     assert second.success, second.error_message
     assert deserialize(second.output_data)["output"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_a_replayed_run_fails_again_on_a_tool_that_could_not_pause(hosted):
+    """A tool that needs a person where the run cannot pause fails the run.
+    A replay must fail it again, not hand the error to the model."""
+    from agnt5.exceptions import ToolCannotPauseError
+
+    hosted.plan.reply = lambda n: calls_tool(1, "act") if n == 1 else GenerateResponse(text="carried on")
+
+    def needs_a_person(n):
+        raise ToolCannotPauseError("act needs a person", tool_name="act")
+
+    hosted.plan.tool = needs_a_person
+    agent = hosted.build()
+
+    first = await hosted.attempt(agent, 0)
+    second = await hosted.attempt(agent, 1)
+
+    assert not first.success
+    assert not second.success
+    assert hosted.counts == {"model": 1, "tool": 1}
