@@ -96,6 +96,14 @@ async def _wait_while_steps_in_flight(context: WorkflowContext, delay_ms: int) -
         return max(0, math.ceil((deadline - time.monotonic()) * 1000))
 
 
+def _record_timer(
+    context: WorkflowContext, timer_key: str, input_value: Any, *, recorded_by_runtime: bool
+) -> None:
+    context._workflow_entity.record_step_completion(
+        timer_key, "sleep", input_value, None, recorded_by_runtime=recorded_by_runtime
+    )
+
+
 async def run_durable_sleep(
     context: WorkflowContext,
     *,
@@ -150,14 +158,16 @@ async def run_durable_sleep(
                 "timer resume authority does not match the deterministic sleep activation",
                 activation_id=resumed_activation_id,
             )
-        context._workflow_entity.record_step_completion(timer_key, "sleep", input_value, None)
+        # A fired timer's activation stays suspended in the runtime, so a later
+        # begin for it would wait, not replay. Its pause keeps it instead.
+        _record_timer(context, timer_key, input_value, recorded_by_runtime=False)
         return
 
     client = context._activation_client
     with client.track(context.run_id):
         decision = await client.begin(request)
         if decision.kind is ActivationDecisionKind.REPLAY:
-            context._workflow_entity.record_step_completion(timer_key, "sleep", input_value, None)
+            _record_timer(context, timer_key, input_value, recorded_by_runtime=True)
             return
         if decision.kind is not ActivationDecisionKind.EXECUTE:
             from .activation import _decision_error
@@ -172,14 +182,24 @@ async def run_durable_sleep(
                 output=encode_activation_input(None),
                 usage=ActivationUsage(latency_ms=delay_ms),
             )
-            context._workflow_entity.record_step_completion(timer_key, "sleep", input_value, None)
+            _record_timer(context, timer_key, input_value, recorded_by_runtime=True)
             return
 
-    continuation: dict[str, Any] = {
-        "completed_steps": context._workflow_entity._completed_steps,
-        "step_events": context._workflow_entity._step_events,
-        "workflow_correlation_id": context._correlation_id,
-    }
+    entity = context._workflow_entity
+    if context._resume_state_by_reference:
+        # The resumed run replays recorded steps and timers from the runtime,
+        # and the runtime caps a continuation's size.
+        continuation: dict[str, Any] = {
+            "completed_steps": entity.resume_completed_steps(by_reference=True),
+            "step_events": entity.resume_step_events(by_reference=True),
+            "workflow_correlation_id": context._correlation_id,
+        }
+    else:
+        continuation = {
+            "completed_steps": entity._completed_steps,
+            "step_events": entity._step_events,
+            "workflow_correlation_id": context._correlation_id,
+        }
     state = context._workflow_entity._state
     if state is not None:
         continuation["workflow_state"] = state.get_state_snapshot()
@@ -459,5 +479,7 @@ async def run_durable_step(
         )
     finally:
         release()
-    context._workflow_entity.record_step_completion(step_key, handler_name, input_value, result)
+    context._workflow_entity.record_step_completion(
+        step_key, handler_name, input_value, result, recorded_by_runtime=True
+    )
     return result

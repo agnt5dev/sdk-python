@@ -22,6 +22,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - An agent's registration includes the largest output one of its calls can ask for, its `max_tokens` or else the SDK's default for its model, so the runtime can set the agent's default run cost cap. It isn't an argument, and nothing changes for an agent's code.
 - A timer is due at least a minute after it is set: the runtime moves a shorter delay up to a minute, and the returned `Timer.due_at` shows the moved time. The built-in `schedule_followup` tool's `due_in_seconds` now reports when the timer is due, not the delay asked for.
 
+### Fixed
+
+- A workflow whose earlier steps returned more than about 175 KB in total no longer fails when it pauses at `wait_for_user` or sleeps, on a runtime that offers resume state by reference: the pause and the sleep leave out the step results the runtime already keeps, and the resumed run replays them from the runtime without running the steps again. Earlier answers and `ctx.state` still ride the pause. On a runtime without it, a pause saves what it does today.
+
 ## [0.18.1] - 2026-12-11
 
 ### Added
