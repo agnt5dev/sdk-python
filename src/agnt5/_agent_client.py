@@ -42,6 +42,7 @@ from .exceptions import (
 )
 
 if TYPE_CHECKING:
+    from ._outbox import AsyncOutbox, Outbox
     from .client import AsyncClient, Client
 
 __all__ = [
@@ -242,6 +243,9 @@ class _InstanceHandle:
         # same request again is the same event.
         headers["Idempotency-Key"] = idempotency_key if idempotency_key is not None else uuid4().hex
         return self._url("events"), headers, body
+
+    def _outbox_parts(self) -> tuple[Any, str, str, str]:
+        return self._client, self._name, self._key, self._route
 
     def _accepted(self, response: httpx.Response) -> AcceptedEvent:
         if response.is_success:
@@ -628,6 +632,14 @@ class AgentInstanceProxy(_InstanceHandle):
             self._client._client.put(url, json=body, headers=headers), "the principals change"
         )
 
+    @property
+    def outbox(self) -> Outbox:
+        """The messages this instance sent (preview): ``list``, ``get`` and
+        ``retry``. A user handle's outbox is its ``user`` instance's."""
+        from ._outbox import Outbox
+
+        return Outbox(*self._outbox_parts())
+
 
 class AgentUserProxy(AgentInstanceProxy):
     """A ``user`` agent's instance for one user, through ``Client``."""
@@ -692,6 +704,14 @@ class AsyncAgentInstanceProxy(_InstanceHandle):
         url, headers, body = self._principals_parts(principals, "/principals")
         http = await self._client._ensure_client()
         self._changed(await http.put(url, json=body, headers=headers), "the principals change")
+
+    @property
+    def outbox(self) -> AsyncOutbox:
+        """The messages this instance sent (preview), as
+        ``AgentInstanceProxy.outbox``; its calls are awaited."""
+        from ._outbox import AsyncOutbox
+
+        return AsyncOutbox(*self._outbox_parts())
 
 
 class AsyncAgentUserProxy(AsyncAgentInstanceProxy):

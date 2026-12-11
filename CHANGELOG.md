@@ -13,10 +13,20 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `crons` on the instance handle (preview): `client.agent(name).instance(key).crons` and `.user(user_id).crons`, `Crons` on `Client` and `AsyncCrons` on `AsyncClient`, with `set(key, *, cron, timezone, content, thread_id=None, missed="fire_once", idempotency_key=None)`, `list()` and `cancel(key)`. `idempotency_key` makes a retried set take effect once; without one the SDK makes one for the call. The instance refusals map as `send`'s do.
 - Errors under `AgentEventError`, in `agnt5.exceptions` and exported from `agnt5`: `InvalidCronError` (`INVALID_CRON`, with `reason`) for an expression, time zone or key the runtime refuses; `CronLimitError` (`CRON_LIMIT_REACHED`, with `limit`); `CronTooLargeError` (`CRON_TOO_LARGE`, with `size_bytes` and `limit_bytes`); and `CronNotFoundError` (`CRON_NOT_FOUND`, with `key`) from `cancel`. None is retryable.
 - `Cron` and `MissedFire`, exported from `agnt5` and `agnt5.agent`. `Cron`'s times are in UTC.
+- `ctx.send(text, to=, key=)` (preview) lets an agent instance's own code message one of its principals, or any other user id in the customer's identity space. It returns a `SentMessage` with the message's id and `status="queued"` as soon as the message is recorded, without waiting for a delivery; the project's webhook subscriptions that select `message` deliver it. Without `to`, a `user` instance's message goes to its user. Needs a runtime with instance sends on; on another, it raises `AgentInstancesUnavailableError` with `reason="unsupported_runtime"`, and outside an agent instance's run with `reason="not_an_instance"`.
+- `AgentOutboxError` and its subclass `SendRefusedError` in `agnt5.exceptions`. `ctx.send` raises `SendRefusedError` when the runtime refuses a message, and nothing is recorded: its `reason` is the refusal's code (`empty_text`, `invalid_key`, `too_large`, `no_recipient`, `invalid_recipient`, `waiting_limit` or `instance_hourly_limit`) and its message one sentence saying what to do next. `retryable` for `waiting_limit` and `instance_hourly_limit`.
+- `outbox` on every agent instance handle (preview) lists an instance's messages with their status and attempts, and retries a failed one: `Outbox` on `Client`'s handles and `AsyncOutbox`, awaited, on `AsyncClient`'s. `list(thread_id=, status=, recipient=, limit=50, before=)` returns `Message`s newest first, `limit` at most 200; `get(message_id)` returns one with each `MessageDelivery`'s last 10 `MessageAttempt`s; `retry(message_id)` makes a Failed, Partly failed, or no-destination Undeliverable message Queued again with the same id. They raise `MessageNotFoundError` for an id the instance doesn't have or no longer keeps, and `MessageNotRetryableError`, with the message's `status`, for one that can't be retried. Needs a runtime with the messages route.
 
 ### Changed
 
 - Requires `agnt5-sdk-core` 0.6.0, for the Engine's cron RPCs.
+- The preview `send` tool's `not_per_user` refusal is now `not_an_instance`.
+- Each send is its own message: two sends with the same text send twice. A send interrupted by a worker crash is retried with the same message id, instead of reporting an unknown outcome. `ctx.send` runs as a recorded step that is safe to retry, and its message id comes from the step and a hash of its arguments, so a step retried or replayed in a later attempt returns the message it first recorded, and a replayed refusal raises again. The preview `send` tool is declared `idempotent_retry`.
+- `ctx.send` refuses an empty `to` with `invalid_recipient` and an empty `key` with `invalid_key`, before asking the runtime.
+
+### Deprecated
+
+- The built-in `send` tool on `user` agents. It keeps working, built on `ctx.send`, and warns with a `DeprecationWarning`; it will be removed in 0.19.0. Call `ctx.send` from your own tool instead. A refusal now reaches the model as `{"error": <code>, "reason": <sentence>}`. On a runtime without instance sends it asks on the run's journal, as before.
 
 ## [0.17.2] - 2026-12-11
 

@@ -42,6 +42,7 @@ from .events import (
     ToolCallStarted,
 )
 from .handoff import Handoff, handoff
+from .outbox import SentMessage
 from .registry import AgentRegistry
 from .result import AgentResult
 from .skill_events import SkillLoaded
@@ -57,6 +58,7 @@ __all__ = [
     "MissedFire",
     "Skill",
     "SkillLoaded",
+    "SentMessage",
     "Timer",
     "TimerState",
     # Skill discovery

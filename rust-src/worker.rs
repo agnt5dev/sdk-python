@@ -898,6 +898,43 @@ impl PyWorker {
         })
     }
 
+    /// Send a message from the agent instance of `run_id` (async).
+    ///
+    /// `metadata` is the run's dispatch metadata; the core worker adds the
+    /// lease authority it holds. Resolves to a `PyInstanceMessageOutcome`,
+    /// sent or refused, or raises `InstanceMessageError(code, message,
+    /// retryable)` when the call itself failed.
+    #[pyo3(signature = (run_id, metadata, text, to, key, step_key))]
+    #[allow(clippy::too_many_arguments)]
+    fn send_instance_message_async<'py>(
+        &self,
+        py: Python<'py>,
+        run_id: String,
+        metadata: HashMap<String, String>,
+        text: String,
+        to: Option<String>,
+        key: Option<String>,
+        step_key: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let worker = self.core_worker()?;
+        future_into_py(py, async move {
+            let outcome = worker
+                .send_instance_message(
+                    run_id,
+                    metadata,
+                    agnt5_sdk_core::instance_messages::SendInstanceMessage {
+                        text,
+                        to,
+                        key,
+                        step_key,
+                    },
+                )
+                .await
+                .map_err(crate::instance_messages::instance_message_error)?;
+            Ok(crate::instance_messages::PyInstanceMessageOutcome::from(outcome))
+        })
+    }
+
     /// Emit a batch of events in a single AppendBatch RPC (async).
     ///
     /// Reduces gRPC overhead by sending multiple non-terminal events together.
