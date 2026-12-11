@@ -3,7 +3,8 @@
 ``client.agent(name)`` names an agent, ``.instance(key)`` one of its
 instances and ``.user(user_id)`` a ``user`` agent's instance for that user.
 Getting a handle sends nothing; ``send`` adds an event to the instance's
-inbox and returns once the gateway has accepted it, without waiting for a run.
+inbox and returns once the gateway has accepted it, without waiting for a run,
+and ``approvals`` lists and answers the instance's approval requests.
 
 The sync and async handles share everything but the HTTP call: the request
 is built and the answer read in ``_InstanceHandle``, so the two can't drift.
@@ -19,6 +20,7 @@ from uuid import uuid4
 
 import httpx
 
+from ._approvals import AsyncInstanceApprovals, InstanceApprovals
 from .exceptions import (
     _INSTANCES_UNAVAILABLE_CODES,
     AgentInstanceError,
@@ -124,6 +126,11 @@ class _InstanceHandle:
         self._name = name
         self._key = key
 
+    def _url(self, resource: str) -> str:
+        # The agent's name goes as it does on every other route.
+        path = f"v1/agents/{self._name}/{self._route}/{_segment(self._key)}/{resource}"
+        return urljoin(self._client.gateway_url + "/", path)
+
     def _request_parts(
         self,
         content: str | Mapping[str, Any],
@@ -132,8 +139,6 @@ class _InstanceHandle:
     ) -> tuple[str, dict[str, str], Any]:
         """The URL, headers and JSON body of one ``send``."""
         body = _body(content)
-        # The agent's name goes as it does on every other route.
-        path = f"v1/agents/{self._name}/{self._route}/{_segment(self._key)}/events"
         # An event isn't pinned to the deployment this code runs in, as a run
         # isn't: only a deployment the client was given names one.
         headers = self._client._build_headers(
@@ -142,7 +147,7 @@ class _InstanceHandle:
         # One key for the whole call, made before the request, so sending the
         # same request again is the same event.
         headers["Idempotency-Key"] = idempotency_key if idempotency_key is not None else uuid4().hex
-        return urljoin(self._client.gateway_url + "/", path), headers, body
+        return self._url("events"), headers, body
 
     def _accepted(self, response: httpx.Response) -> AcceptedEvent:
         if response.is_success:
@@ -185,6 +190,11 @@ class AgentInstanceProxy(_InstanceHandle):
 
     def __init__(self, client: Client, name: str, key: str) -> None:
         super().__init__(client, name, key)
+
+    @property
+    def approvals(self) -> InstanceApprovals:
+        """The instance's approval requests (preview). Sends nothing."""
+        return InstanceApprovals(self._client, self._url("approvals"))
 
     def send(
         self,
@@ -248,6 +258,11 @@ class AsyncAgentInstanceProxy(_InstanceHandle):
 
     def __init__(self, client: AsyncClient, name: str, key: str) -> None:
         super().__init__(client, name, key)
+
+    @property
+    def approvals(self) -> AsyncInstanceApprovals:
+        """The instance's approval requests (preview). Sends nothing."""
+        return AsyncInstanceApprovals(self._client, self._url("approvals"))
 
     async def send(
         self,

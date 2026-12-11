@@ -374,6 +374,36 @@ async def notify() -> None:
 
 All three are `AgentInstanceError`s with `code` and `retryable`.
 
+### Answering an Instance's Approval Requests (preview)
+
+When a keyed agent's tool call waits for approval, your backend can list the request and answer it through the instance handle's `approvals`. The client's API key must hold the `approvals` scope to answer.
+
+```python
+from agnt5 import Client
+
+approvals = Client().agent("support").user("u_123").approvals
+
+for request in approvals.pending():
+    print(request.tool, request.arguments, request.expires_at)
+    outcome = approvals.answer(request.approval_id, approve=True, token=request.token)
+    print(outcome.state, outcome.decided_by)
+```
+
+- `pending()` returns the instance's waiting requests, oldest first, as `ApprovalRequest`s.
+- `get(approval_id)` returns one request and its `state`. For an approved request, `call` says whether the call has run.
+- `answer(approval_id, *, approve, token, principal=None)` returns the `ApprovalOutcome`. `principal` is the user id the answer is recorded for. On a `user` instance it defaults to that user. Answering again the way the request was decided returns the same outcome.
+- On `AsyncClient` the methods are awaited.
+
+They raise, from `agnt5`:
+
+| Error | When |
+| --- | --- |
+| `ApprovalNotFoundError` | The instance has no request with that id. Its `approval_id` is the id. |
+| `ApprovalConflictError` | Another answer, or the request's expiry, decided it first. Its `winner` is that `ApprovalOutcome`. |
+| `ApproverNotAllowedError` | This client can't answer, such as an API key without the `approvals` scope. |
+
+All three are `ToolPolicyError`s. Any other refusal raises `httpx.HTTPStatusError`.
+
 ## Common Patterns
 
 ### Research Agent Pattern

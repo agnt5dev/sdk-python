@@ -17,6 +17,7 @@ if not _agnt5_logger.handlers:
 
 from . import chat, eval, events, improvement, lm, serverless
 from ._agent_client import AcceptedEvent
+from ._approvals import ApprovalOutcome, ApprovalRequest
 from ._telemetry import get_logger, set_log_level
 from .activation import (
     ActivationEvidence,
@@ -120,7 +121,10 @@ from .exceptions import (
     AgentInstanceError,
     AgentInstancesUnavailableError,
     AGNT5Error,
+    ApprovalConflictError,
+    ApprovalNotFoundError,
     ApprovalRejectedError,
+    ApproverNotAllowedError,
     ConfigurationError,
     ExecutionError,
     FileTooLargeError,
@@ -461,6 +465,8 @@ __all__ = [
     "Timeout",
     # Client
     "AcceptedEvent",
+    "ApprovalOutcome",
+    "ApprovalRequest",
     "AsyncClient",
     "AsyncMappings",
     "Client",
@@ -525,6 +531,9 @@ __all__ = [
     "ToolCannotPauseError",
     "ToolPolicyError",
     "ApprovalRejectedError",
+    "ApprovalNotFoundError",
+    "ApprovalConflictError",
+    "ApproverNotAllowedError",
     "InvalidDataContentError",
     "UnsupportedFunctionalityError",
     "FileTooLargeError",

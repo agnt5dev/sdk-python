@@ -1,7 +1,10 @@
 """AGNT5 SDK exceptions and error types."""
 
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
+
+if TYPE_CHECKING:
+    from ._approvals import ApprovalOutcome
 
 
 class AGNT5Error(Exception):
@@ -94,6 +97,44 @@ class ApprovalRejectedError(ToolPolicyError):
             result=result,
         )
         self.decided_by = decided_by
+
+
+class ApprovalNotFoundError(ToolPolicyError):
+    """The instance has no approval request with this id.
+
+    Raised from ``approvals.get`` and ``approvals.answer`` on an instance
+    handle. Not retryable.
+
+    Attributes:
+        approval_id: The id that wasn't found.
+    """
+
+    def __init__(self, message: str, *, approval_id: str) -> None:
+        super().__init__(message, code="not_found", retryable=False)
+        self.approval_id = approval_id
+
+
+class ApprovalConflictError(ToolPolicyError):
+    """Another answer, or the request's expiry, decided it first.
+
+    The request is decided once, so this answer changed nothing. Not
+    retryable.
+
+    Attributes:
+        winner: The outcome that decided the request.
+    """
+
+    def __init__(self, message: str, *, winner: "ApprovalOutcome") -> None:
+        super().__init__(message, code="conflict", retryable=False)
+        self.winner = winner
+
+
+class ApproverNotAllowedError(ToolPolicyError):
+    """This caller can't answer the request, such as an API key without the
+    ``approvals`` scope. The request keeps waiting. Not retryable."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="approver_not_allowed", retryable=False)
 
 
 class AutoDiscoveryError(ConfigurationError):
