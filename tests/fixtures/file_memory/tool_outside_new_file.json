@@ -1,0 +1,18 @@
+{
+  "description": "memory_write of a new file under outside/ changes nothing: only the platform saves there (HMEM-29).",
+  "calls": [
+    {
+      "tool": "memory_write",
+      "arguments": {
+        "path": "outside/mine.md",
+        "content": "x"
+      },
+      "answer": {
+        "reason": "reserved_prefix",
+        "message": "a run can't create a key under outside/"
+      },
+      "result": "Files under outside/ can't be created: they hold content from outside, saved by the platform. Nothing changed."
+    }
+  ],
+  "state_after": {}
+}

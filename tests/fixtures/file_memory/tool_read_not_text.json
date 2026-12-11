@@ -1,0 +1,21 @@
+{
+  "description": "memory_read of a value that isn't text returns its JSON, and says edit and append won't work on it (HMEM-15).",
+  "state": [
+    {
+      "key": "memory/prefs.json",
+      "value": {
+        "currency": "EUR",
+        "seats": 3
+      }
+    }
+  ],
+  "calls": [
+    {
+      "tool": "memory_read",
+      "arguments": {
+        "path": "memory/prefs.json"
+      },
+      "result": "memory/prefs.json isn't text, so memory_edit and memory_append won't work on it. Its JSON:\n{\"currency\": \"EUR\", \"seats\": 3}"
+    }
+  ]
+}

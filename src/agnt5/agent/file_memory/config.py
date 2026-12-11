@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Mapping, Optional, Sequence
 
+from .paths import expand, key_problem, under_roots
+
 #: The files memory creates in a new instance, each with a first line that
 #: says what it holds. The memory instructions describe each file by it.
 DEFAULT_STARTER_FILES: Mapping[str, str] = MappingProxyType(
@@ -56,12 +58,60 @@ class FileMemory:
             always added.
         instructions: Text added after the generated memory instructions.
             It never replaces them.
+        budget_tokens: The loaded block's budget, counted as one token per
+            4 bytes of UTF-8.
     """
 
     starter_files: Mapping[str, str] = DEFAULT_STARTER_FILES
     core_files: Sequence[str] = DEFAULT_CORE_FILES
     roots: Sequence[str] = DEFAULT_ROOTS
     instructions: Optional[str] = None
+    budget_tokens: int = 8000
+
+    @property
+    def budget_bytes(self) -> int:
+        return self.budget_tokens * 4
+
+    def check(self) -> None:
+        """Raise ``ValueError`` naming the first field out of range. Called
+        when the agent is declared, so a mistake stops the worker before
+        anything registers."""
+        roots = self.roots
+        if isinstance(roots, str) or not all(
+            isinstance(root, str) and len(root) > 1 and root.endswith("/") for root in roots
+        ):
+            raise ValueError(
+                f"FileMemory roots must each be a folder that ends in '/', such as 'memory/': "
+                f"{roots!r}"
+            )
+        for path, content in self.starter_files.items():
+            problem = key_problem(path) if isinstance(path, str) else "not a string"
+            if problem:
+                raise ValueError(
+                    f"FileMemory starter_files path {path!r} isn't a valid key: {problem}"
+                )
+            if not isinstance(content, str):
+                raise ValueError(f"FileMemory starter_files text for {path!r} must be a string")
+            if not under_roots(path, self.memory_roots):
+                raise ValueError(
+                    f"FileMemory starter_files path {path!r} isn't under the roots "
+                    f"{', '.join(self.memory_roots)}"
+                )
+        if isinstance(self.core_files, str):
+            raise ValueError("FileMemory core_files must be a sequence of paths, not one string")
+        for path in self.core_files:
+            # A thread id stands in for {thread_id}, so the rest of the path
+            # is checked as the key it becomes.
+            problem = key_problem(expand(path, "t")) if isinstance(path, str) else "not a string"
+            if problem:
+                raise ValueError(
+                    f"FileMemory core_files path {path!r} isn't a valid key: {problem}"
+                )
+        budget = self.budget_tokens
+        if isinstance(budget, bool) or not isinstance(budget, int) or budget < 1:
+            raise ValueError(
+                f"FileMemory budget_tokens must be a whole number of 1 or more: {budget!r}"
+            )
 
     @property
     def memory_roots(self) -> tuple:

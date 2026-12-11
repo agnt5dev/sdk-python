@@ -9,11 +9,13 @@ The tools never pass ``expect_version``: a run's own changes need none, and
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Dict, List, Optional, Sequence
 
+from ...exceptions import StateRefusedError
 from ...tool import Tool
 from . import text
-from .paths import under_roots
+from .paths import key_problem, under_roots
 
 #: The tools' names, in the order the model's tool list ends with them.
 TOOL_NAMES = (
@@ -24,6 +26,49 @@ TOOL_NAMES = (
     "memory_list",
     "memory_delete",
 )
+
+
+# agent-state's limits, as its refusals name them.
+_VALUE_LIMIT_BYTES = 64 * 1024
+_TOTAL_LIMIT_BYTES = 1024 * 1024
+_RUN_CHANGE_LIMIT = 100
+
+
+def _first_number(message: str, pattern: str) -> Optional[int]:
+    found = re.search(pattern, message or "")
+    return int(found.group(1)) if found else None
+
+
+def refusal_text(error: StateRefusedError, path: str) -> str:
+    """The result the model gets for a change agent-state refused. Every one
+    says what to do next, and that nothing changed."""
+    reason, message = error.reason, str(error)
+    if reason == "text_not_found":
+        return text.text_not_found(path)
+    if reason == "text_ambiguous":
+        # The count is in agent-state's message; reading the file to count
+        # would be a second state call for one tool call.
+        count = _first_number(message, r"(\d+) times")
+        if count is not None:
+            return text.text_ambiguous(path, count)
+    if reason == "no_value":
+        return text.edit_missing(path)
+    if reason == "not_text":
+        return text.not_text(path)
+    if reason == "value_limit":
+        # The runtime says "would be N bytes"; the SDK's own check "is N bytes".
+        size = _first_number(message, r"(\d+) bytes")
+        if size is not None:
+            return text.value_limit(path, size, _VALUE_LIMIT_BYTES)
+    if reason == "total_limit":
+        return text.total_limit(_TOTAL_LIMIT_BYTES)
+    if reason == "run_change_limit":
+        return text.run_change_limit(_RUN_CHANGE_LIMIT)
+    if reason == "key_rule":
+        return text.key_rule(path, key_problem(path) or "a character that isn't allowed")
+    if reason == "reserved_prefix":
+        return text.outside_create()
+    return text.other_refusal(message)
 
 
 def _schema(properties: Dict[str, Any], required: Sequence[str]) -> Dict[str, Any]:
@@ -45,9 +90,14 @@ class _FileTools:
         self.roots = tuple(roots)
 
     def _outside(self, path: str) -> Optional[str]:
-        if under_roots(path, self.roots):
-            return None
-        return text.outside_roots(path, self.roots)
+        """The result for a path the tools won't send to agent-state: one
+        outside the roots, or one that breaks the key rules."""
+        if not under_roots(path, self.roots):
+            return text.outside_roots(path, self.roots)
+        problem = key_problem(path)
+        if problem is not None:
+            return text.key_rule(path, problem)
+        return None
 
     async def read(
         self, ctx: Any, path: str, offset: Optional[int] = None, limit: Optional[int] = None
@@ -76,21 +126,30 @@ class _FileTools:
         refused = self._outside(path)
         if refused:
             return refused
-        await ctx.state.edit(path, old_text, new_text)
+        try:
+            await ctx.state.edit(path, old_text, new_text)
+        except StateRefusedError as error:
+            return refusal_text(error, path)
         return text.edited(path)
 
     async def append(self, ctx: Any, path: str, text_to_add: str) -> str:
         refused = self._outside(path)
         if refused:
             return refused
-        await ctx.state.append(path, text_to_add)
+        try:
+            await ctx.state.append(path, text_to_add)
+        except StateRefusedError as error:
+            return refusal_text(error, path)
         return text.appended(path)
 
     async def write(self, ctx: Any, path: str, content: str) -> str:
         refused = self._outside(path)
         if refused:
             return refused
-        await ctx.state.set(path, content)
+        try:
+            await ctx.state.set(path, content)
+        except StateRefusedError as error:
+            return refusal_text(error, path)
         return text.wrote(path)
 
     async def list(self, ctx: Any, prefix: str = "") -> str:
@@ -124,7 +183,10 @@ class _FileTools:
         exists = any(info.key == path for info in await ctx.state.entries(path))
         if not exists:
             return text.delete_missing(path)
-        await ctx.state.delete(path)
+        try:
+            await ctx.state.delete(path)
+        except StateRefusedError as error:
+            return refusal_text(error, path)
         return text.deleted(path)
 
 
@@ -132,24 +194,27 @@ def build_tools(roots: Sequence[str]) -> List[Tool]:
     """The six tools, in order, for a run that reaches ``roots``."""
     files = _FileTools(roots)
 
+    # The handlers' ctx has no annotation: Tool warns about any but Context,
+    # and this module's annotations are strings.
+
     async def memory_read(
-        ctx: Any, path: str, offset: Optional[int] = None, limit: Optional[int] = None
+        ctx, path: str, offset: Optional[int] = None, limit: Optional[int] = None
     ) -> str:
         return await files.read(ctx, path, offset, limit)
 
-    async def memory_edit(ctx: Any, path: str, old_text: str, new_text: str) -> str:
+    async def memory_edit(ctx, path: str, old_text: str, new_text: str) -> str:
         return await files.edit(ctx, path, old_text, new_text)
 
-    async def memory_append(ctx: Any, path: str, text: str) -> str:
+    async def memory_append(ctx, path: str, text: str) -> str:
         return await files.append(ctx, path, text)
 
-    async def memory_write(ctx: Any, path: str, content: str) -> str:
+    async def memory_write(ctx, path: str, content: str) -> str:
         return await files.write(ctx, path, content)
 
-    async def memory_list(ctx: Any, prefix: str = "") -> str:
+    async def memory_list(ctx, prefix: str = "") -> str:
         return await files.list(ctx, prefix)
 
-    async def memory_delete(ctx: Any, path: str) -> str:
+    async def memory_delete(ctx, path: str) -> str:
         return await files.delete(ctx, path)
 
     return [

@@ -1,0 +1,99 @@
+{
+  "description": "The file list counts toward the budget: it is shortened from the end, and the block says how many files it left out (HMEM-38, HMEM-40).",
+  "memory": {
+    "budget_tokens": 200
+  },
+  "run": {
+    "thread_id": "thread-1"
+  },
+  "state": [
+    {
+      "key": "memory/index.md",
+      "value": "# One line per file, with its path and what it holds.\n"
+    },
+    {
+      "key": "memory/topics/t00.md",
+      "value": "# Topic 0\n"
+    },
+    {
+      "key": "memory/topics/t01.md",
+      "value": "# Topic 1\n"
+    },
+    {
+      "key": "memory/topics/t02.md",
+      "value": "# Topic 2\n"
+    },
+    {
+      "key": "memory/topics/t03.md",
+      "value": "# Topic 3\n"
+    },
+    {
+      "key": "memory/topics/t04.md",
+      "value": "# Topic 4\n"
+    },
+    {
+      "key": "memory/topics/t05.md",
+      "value": "# Topic 5\n"
+    },
+    {
+      "key": "memory/topics/t06.md",
+      "value": "# Topic 6\n"
+    },
+    {
+      "key": "memory/topics/t07.md",
+      "value": "# Topic 7\n"
+    },
+    {
+      "key": "memory/topics/t08.md",
+      "value": "# Topic 8\n"
+    },
+    {
+      "key": "memory/topics/t09.md",
+      "value": "# Topic 9\n"
+    },
+    {
+      "key": "memory/topics/t10.md",
+      "value": "# Topic 10\n"
+    },
+    {
+      "key": "memory/topics/t11.md",
+      "value": "# Topic 11\n"
+    },
+    {
+      "key": "memory/topics/t12.md",
+      "value": "# Topic 12\n"
+    },
+    {
+      "key": "memory/topics/t13.md",
+      "value": "# Topic 13\n"
+    },
+    {
+      "key": "memory/topics/t14.md",
+      "value": "# Topic 14\n"
+    },
+    {
+      "key": "memory/topics/t15.md",
+      "value": "# Topic 15\n"
+    },
+    {
+      "key": "memory/topics/t16.md",
+      "value": "# Topic 16\n"
+    },
+    {
+      "key": "memory/topics/t17.md",
+      "value": "# Topic 17\n"
+    },
+    {
+      "key": "memory/topics/t18.md",
+      "value": "# Topic 18\n"
+    },
+    {
+      "key": "memory/topics/t19.md",
+      "value": "# Topic 19\n"
+    }
+  ],
+  "expect": {
+    "block": "# Loaded memory\n\nConversation id: thread-1\n\n<file path=\"memory/index.md\" bytes=\"57\">\n# One line per file, with its path and what it holds.\n</file>\n<file path=\"memory/profile.md\" status=\"not written yet\"/>\n<file path=\"memory/notes.md\" status=\"not written yet\"/>\n<file path=\"threads/thread-1/summary.md\" status=\"not written yet\"/>\n\nOther files, not named in memory/index.md:\n- memory/topics/t00.md, 13 bytes\n- memory/topics/t01.md, 13 bytes\n- memory/topics/t02.md, 13 bytes\n- memory/topics/t03.md, 13 bytes\n- memory/topics/t04.md, 13 bytes\n- memory/topics/t05.md, 13 bytes\n- memory/topics/t06.md, 13 bytes\n- memory/topics/t07.md, 13 bytes\n- memory/topics/t08.md, 13 bytes\n- memory/topics/t09.md, 13 bytes\n- memory/topics/t10.md, 14 bytes\n9 more files left out to fit. Use memory_list to see them.",
+    "left_out_core": false
+  }
+}

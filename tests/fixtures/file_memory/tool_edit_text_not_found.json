@@ -1,0 +1,27 @@
+{
+  "description": "memory_edit whose old_text isn't in the file changes nothing, and tells the model to read it again (HMEM-24).",
+  "state": [
+    {
+      "key": "memory/notes.md",
+      "value": "# What you learned: corrections, facts and decisions.\n- Ships from Berlin\n"
+    }
+  ],
+  "calls": [
+    {
+      "tool": "memory_edit",
+      "arguments": {
+        "path": "memory/notes.md",
+        "old_text": "Munich",
+        "new_text": "Hamburg"
+      },
+      "answer": {
+        "reason": "text_not_found",
+        "message": "the text to replace was not found in \"memory/notes.md\""
+      },
+      "result": "The text to replace isn't in memory/notes.md. The file may have changed: read it again with memory_read, then retry. Nothing changed."
+    }
+  ],
+  "state_after": {
+    "memory/notes.md": "# What you learned: corrections, facts and decisions.\n- Ships from Berlin\n"
+  }
+}

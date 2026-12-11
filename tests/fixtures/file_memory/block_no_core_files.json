@@ -1,0 +1,23 @@
+{
+  "description": "With core_files=() no file loads, and the block holds only the file list (HMEM-50).",
+  "memory": {
+    "core_files": []
+  },
+  "run": {
+    "thread_id": "thread-1"
+  },
+  "state": [
+    {
+      "key": "memory/index.md",
+      "value": "# One line per file, with its path and what it holds.\n"
+    },
+    {
+      "key": "memory/notes.md",
+      "value": "# What you learned: corrections, facts and decisions.\n"
+    }
+  ],
+  "expect": {
+    "block": "# Loaded memory\n\nConversation id: thread-1\n\nOther files, not named in memory/index.md:\n- memory/index.md, 57 bytes\n- memory/notes.md, 57 bytes",
+    "left_out_core": false
+  }
+}

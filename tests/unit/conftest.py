@@ -270,9 +270,9 @@ class FakeStateEngine:
         op, key = request["op"], request["key"]
 
         def answer(outcome, *, reason=None, value_version=None, current_version=None,
-                   limit=None, ephemeral=False, landed=key):
+                   limit=None, ephemeral=False, landed=key, message=None):
             return SimpleNamespace(
-                outcome=outcome, reason=reason, message=reason or "", key=landed,
+                outcome=outcome, reason=reason, message=message or reason or "", key=landed,
                 value_version=value_version, state_version=self.state_version,
                 current_version=current_version, limit=limit, ephemeral=ephemeral,
                 offset=self.offset,
@@ -330,7 +330,11 @@ class FakeStateEngine:
             if found == 0:
                 return refused("text_not_found")
             if found > 1:
-                return refused("text_ambiguous")
+                # The runtime's message carries the count, as memory's result does.
+                return refused(
+                    "text_ambiguous",
+                    message=f"the text to replace occurs {found} times in {key!r}; it must occur once",
+                )
             new = current.replace(request["old_text"], request["new_text"], 1)
         elif op == "append":
             if has_value and not isinstance(current, str):
@@ -341,7 +345,11 @@ class FakeStateEngine:
 
         size = len(json.dumps(new, separators=(",", ":")))
         if size > self.VALUE_LIMIT:
-            return refused("value_limit", limit="value_limit")
+            return refused(
+                "value_limit", limit="value_limit",
+                message=f"the value for {key!r} would be {size} bytes, past the value limit "
+                f"of {self.VALUE_LIMIT} bytes",
+            )
         if ephemeral:
             ephemeral_values[key] = new
             run["count"] += 1

@@ -33,7 +33,7 @@ Keep files short and current. When you learn something that changes an earlier n
 
 _SAVED_AT_ONCE = (
     'Read any file with memory_read. Your changes are saved at once, but "Loaded '
-    'memory" doesn\'t change during this run.'
+    "memory\" doesn't change during this run."
 )
 
 
@@ -111,7 +111,9 @@ def memory_instructions(memory: FileMemory, *, who: str) -> str:
             f"when this run started, and lists other files. {_SAVED_AT_ONCE}"
         )
     else:
-        lines.append(f'At the end of this prompt, "Loaded memory" lists your files. {_SAVED_AT_ONCE}')
+        lines.append(
+            f'At the end of this prompt, "Loaded memory" lists your files. {_SAVED_AT_ONCE}'
+        )
     lines += ["", _TOOLS]
     text = "\n".join(lines)
     if memory.instructions:
@@ -122,8 +124,9 @@ def memory_instructions(memory: FileMemory, *, who: str) -> str:
 # -- the loaded block ----------------------------------------------------------
 
 
-def block_header(thread_id: str) -> str:
-    return f"# Loaded memory\n\nConversation id: {thread_id}\n\n"
+def block_header(thread_id: str, *, consolidation: bool = False) -> str:
+    mark = " (consolidation)" if consolidation else ""
+    return f"# Loaded memory\n\nConversation id: {thread_id}{mark}\n\n"
 
 
 def file_loaded(path: str, size: int, content: str) -> str:
@@ -135,6 +138,30 @@ def file_loaded(path: str, size: int, content: str) -> str:
 
 def file_not_written(path: str) -> str:
     return f'<file path="{path}" status="not written yet"/>\n'
+
+
+def file_too_large(path: str, size: int) -> str:
+    return (
+        f'<file path="{path}" bytes="{size}" status="not loaded: too large for this prompt; '
+        'read it with memory_read"/>\n'
+    )
+
+
+def other_files_heading(*, has_index: bool) -> str:
+    # Without an index, no file is left off the list for being named in it.
+    return "Other files, not named in memory/index.md:\n" if has_index else "Other files:\n"
+
+
+def other_file(path: str, size: int) -> str:
+    return f"- {path}, {size:,} bytes\n"
+
+
+def more_files_not_listed(count: int) -> str:
+    return f"{count} more files not listed. Use memory_list to see them.\n"
+
+
+def more_files_left_out(count: int) -> str:
+    return f"{count} more files left out to fit. Use memory_list to see them.\n"
 
 
 # -- tool descriptions ---------------------------------------------------------
@@ -229,3 +256,74 @@ def outside_roots(path: str, roots: Sequence[str]) -> str:
         f"{path} isn't in your memory. Paths start with one of: {', '.join(roots)}. "
         "Nothing changed."
     )
+
+
+# -- refusals --------------------------------------------------------------------
+
+_NOTHING_CHANGED = " Nothing changed."
+
+
+def text_not_found(path: str) -> str:
+    return (
+        f"The text to replace isn't in {path}. The file may have changed: read it again "
+        "with memory_read, then retry." + _NOTHING_CHANGED
+    )
+
+
+def text_ambiguous(path: str, count: int) -> str:
+    return (
+        f"The text to replace appears {count} times in {path}. Include more of the "
+        "surrounding text so it appears once." + _NOTHING_CHANGED
+    )
+
+
+def edit_missing(path: str) -> str:
+    return f"{path} doesn't exist. Use memory_write to create it." + _NOTHING_CHANGED
+
+
+def not_text(path: str) -> str:
+    return (
+        f"{path} isn't text, so it can't be edited or appended to. Use memory_write to "
+        "replace it." + _NOTHING_CHANGED
+    )
+
+
+def value_limit(path: str, size: int, limit: int) -> str:
+    return (
+        f"{path} would be {size:,} bytes, over the limit of {limit:,} bytes for one file. "
+        "Shorten the text, or split it into several files." + _NOTHING_CHANGED
+    )
+
+
+def total_limit(limit: int) -> str:
+    return (
+        f"Memory would be over its limit of {limit:,} bytes in all. Delete or merge files "
+        "you no longer need, then retry." + _NOTHING_CHANGED
+    )
+
+
+def run_change_limit(limit: int) -> str:
+    return (
+        f"This run has made {limit} changes, its limit, so no more memory changes can be "
+        "made in this run." + _NOTHING_CHANGED
+    )
+
+
+def key_rule(path: str, rule: str) -> str:
+    return (
+        f"{path} isn't a valid path: {rule}. Use letters, digits, '-', '_', '.' and '/', at "
+        "most 200 bytes, with no empty, '.' or '..' part." + _NOTHING_CHANGED
+    )
+
+
+def outside_create() -> str:
+    return (
+        "Files under outside/ can't be created: they hold content from outside, saved by "
+        "the platform." + _NOTHING_CHANGED
+    )
+
+
+def other_refusal(message: str) -> str:
+    # A refusal with no text of its own still tells the model nothing changed.
+    message = message.rstrip(".")
+    return f"{message[:1].upper()}{message[1:]}." + _NOTHING_CHANGED

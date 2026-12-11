@@ -605,6 +605,7 @@ class Agent:
 
         if not isinstance(memory, FileMemory):
             raise TypeError(f"memory must be a FileMemory, not {type(memory).__name__}")
+        memory.check()
         if self.per is None:
             raise ValueError(
                 "memory needs a keyed agent: declare it with per=..., so each instance has "

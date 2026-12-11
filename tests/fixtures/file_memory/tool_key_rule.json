@@ -1,0 +1,37 @@
+{
+  "description": "A path under the roots that breaks the key rules changes nothing and names the rule in words (HMEM-29).",
+  "calls": [
+    {
+      "tool": "memory_write",
+      "arguments": {
+        "path": "memory/my notes.md",
+        "content": "x"
+      },
+      "result": "memory/my notes.md isn't a valid path: a character that isn't allowed. Use letters, digits, '-', '_', '.' and '/', at most 200 bytes, with no empty, '.' or '..' part. Nothing changed."
+    },
+    {
+      "tool": "memory_append",
+      "arguments": {
+        "path": "memory//notes.md",
+        "text": "x"
+      },
+      "result": "memory//notes.md isn't a valid path: an empty, '.' or '..' part. Use letters, digits, '-', '_', '.' and '/', at most 200 bytes, with no empty, '.' or '..' part. Nothing changed."
+    },
+    {
+      "tool": "memory_read",
+      "arguments": {
+        "path": "memory/../orders/4412"
+      },
+      "result": "memory/../orders/4412 isn't a valid path: an empty, '.' or '..' part. Use letters, digits, '-', '_', '.' and '/', at most 200 bytes, with no empty, '.' or '..' part. Nothing changed."
+    },
+    {
+      "tool": "memory_write",
+      "arguments": {
+        "path": "memory/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "content": "x"
+      },
+      "result": "memory/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa isn't a valid path: too long. Use letters, digits, '-', '_', '.' and '/', at most 200 bytes, with no empty, '.' or '..' part. Nothing changed."
+    }
+  ],
+  "state_after": {}
+}

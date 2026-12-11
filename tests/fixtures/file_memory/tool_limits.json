@@ -1,0 +1,52 @@
+{
+  "description": "A change past the value limit, the total limit or the run change limit changes nothing, and says which limit and what to do (HMEM-28).",
+  "state": [
+    {
+      "key": "memory/notes.md",
+      "value": "# What you learned: corrections, facts and decisions.\n"
+    }
+  ],
+  "calls": [
+    {
+      "tool": "memory_append",
+      "arguments": {
+        "path": "memory/notes.md",
+        "text": "- more\n"
+      },
+      "answer": {
+        "reason": "value_limit",
+        "limit": "value_limit",
+        "message": "the value for \"memory/notes.md\" would be 70002 bytes, past the value limit of 65536 bytes"
+      },
+      "result": "memory/notes.md would be 70,002 bytes, over the limit of 65,536 bytes for one file. Shorten the text, or split it into several files. Nothing changed."
+    },
+    {
+      "tool": "memory_write",
+      "arguments": {
+        "path": "memory/projects/apollo.md",
+        "content": "# Apollo\n"
+      },
+      "answer": {
+        "reason": "total_limit",
+        "limit": "total_limit",
+        "message": "the instance's values would be 1048590 bytes, past the total limit of 1048576 bytes"
+      },
+      "result": "Memory would be over its limit of 1,048,576 bytes in all. Delete or merge files you no longer need, then retry. Nothing changed."
+    },
+    {
+      "tool": "memory_delete",
+      "arguments": {
+        "path": "memory/notes.md"
+      },
+      "answer": {
+        "reason": "run_change_limit",
+        "limit": "run_change_limit",
+        "message": "the run has made 100 state changes, the run change limit"
+      },
+      "result": "This run has made 100 changes, its limit, so no more memory changes can be made in this run. Nothing changed."
+    }
+  ],
+  "state_after": {
+    "memory/notes.md": "# What you learned: corrections, facts and decisions.\n"
+  }
+}

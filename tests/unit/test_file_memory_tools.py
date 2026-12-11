@@ -135,3 +135,109 @@ async def test_an_edit_made_since_the_run_read_the_file_is_kept(
     await tools["memory_append"].handler(ctx, path="memory/notes.md", text="- two\n")
 
     assert state_engine.value("memory/notes.md") == "- 1\n- from Studio\n- two\n"
+
+
+async def test_a_refusal_reaches_the_model_as_a_result_and_changes_nothing(
+    tools, instance_context, state_engine
+):
+    ctx = instance_context()
+    state_engine.api_set("memory/notes.md", "- Berlin\n- Berlin\n")
+
+    result = await tools["memory_edit"].handler(
+        ctx, path="memory/notes.md", old_text="Berlin", new_text="Hamburg"
+    )
+    assert result == (
+        "The text to replace appears 2 times in memory/notes.md. Include more of the "
+        "surrounding text so it appears once. Nothing changed."
+    )
+    result = await tools["memory_edit"].handler(
+        ctx, path="memory/notes.md", old_text="- Berlin\n- Berlin", new_text="- Hamburg"
+    )
+    assert result == "Edited memory/notes.md."
+    assert state_engine.value("memory/notes.md") == "- Hamburg\n"
+
+
+class _Unreachable:
+    """``ctx.state`` when the state can't be reached: every call fails with
+    an error that isn't a refusal."""
+
+    def __getattr__(self, name):
+        from agnt5.exceptions import AgentStateError
+
+        async def fail(*args, **kwargs):
+            raise AgentStateError("the state can't be reached", reason="unavailable")
+
+        return fail
+
+
+async def test_a_state_error_that_isnt_a_refusal_fails_the_tool_call(tools):
+    from types import SimpleNamespace
+
+    from agnt5.exceptions import AgentStateError
+
+    ctx = SimpleNamespace(state=_Unreachable())
+    for name, arguments in [
+        ("memory_read", {"path": "memory/notes.md"}),
+        ("memory_edit", {"path": "memory/notes.md", "old_text": "a", "new_text": "b"}),
+        ("memory_append", {"path": "memory/notes.md", "text": "x"}),
+        ("memory_write", {"path": "memory/notes.md", "content": "x"}),
+        ("memory_list", {"prefix": "memory/"}),
+        ("memory_delete", {"path": "memory/notes.md"}),
+    ]:
+        with pytest.raises(AgentStateError):
+            await tools[name].handler(ctx, **arguments)
+
+
+async def test_memory_changes_no_key_outside_its_roots(instance_turn, state_engine):
+    from agnt5.agent.file_memory.run import MemoryRun
+
+    state_engine.api_set("orders/4412", "kept")
+    state_engine.api_set("agnt5-memory/consolidation", {"rearm_bytes": 10})
+    memory = FileMemory()
+    tools = {tool.name: tool for tool in build_tools(memory.memory_roots)}
+    paths = [
+        "orders/4412",
+        "agnt5-memory/consolidation",
+        "memory/../orders/4412",
+        "memoryx/notes.md",
+        "/memory/notes.md",
+        "memory/notes.md",
+        "threads/t1/summary.md",
+        "offload/lookup-1",
+    ]
+
+    with instance_turn() as ctx:
+        await MemoryRun(memory, ctx, who="the user", thread_id="thread-1").start()
+        for path in paths:
+            await tools["memory_write"].handler(ctx, path=path, content="x")
+            await tools["memory_append"].handler(ctx, path=path, text="y")
+            await tools["memory_edit"].handler(ctx, path=path, old_text="x", new_text="z")
+            await tools["memory_read"].handler(ctx, path=path)
+            await tools["memory_delete"].handler(ctx, path=path)
+        for prefix in ["", "orders/", "agnt5-memory/", "mem"]:
+            listing = await tools["memory_list"].handler(ctx, prefix=prefix)
+            assert "orders/4412" not in listing
+            assert "agnt5-memory/consolidation" not in listing
+
+    assert state_engine.changes, "the tools made changes under the roots"
+    for change in state_engine.changes:
+        assert any(change["key"].startswith(root) for root in memory.memory_roots), change
+    assert state_engine.value("orders/4412") == "kept"
+    assert state_engine.value("agnt5-memory/consolidation") == {"rearm_bytes": 10}
+    assert not any(
+        read["key"] in ("orders/4412", "agnt5-memory/consolidation")
+        for read in state_engine.reads
+        if read.get("key")
+    )
+
+
+async def test_a_change_past_the_budget_is_accepted(instance_context, state_engine):
+    memory = FileMemory(budget_tokens=1)
+    tools = {tool.name: tool for tool in build_tools(memory.memory_roots)}
+    ctx = instance_context()
+    big = "x" * 10_000
+
+    assert await tools["memory_write"].handler(ctx, path="memory/notes.md", content=big) == (
+        "Wrote memory/notes.md."
+    )
+    assert state_engine.value("memory/notes.md") == big

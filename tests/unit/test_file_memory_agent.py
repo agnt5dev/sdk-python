@@ -85,9 +85,7 @@ async def _three_paths(scripted_model, enter, **options) -> dict:
 async def _golden_shapes(scripted_model, instance_turn) -> dict:
     return {
         "instance_run": await _three_paths(scripted_model, instance_turn),
-        "plain_run": await _three_paths(
-            scripted_model, lambda: instance_turn(stamped=False)
-        ),
+        "plain_run": await _three_paths(scripted_model, lambda: instance_turn(stamped=False)),
     }
 
 

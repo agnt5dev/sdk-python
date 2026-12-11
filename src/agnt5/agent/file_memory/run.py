@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional
 from ...exceptions import StateConflictError
 from ...tool import Tool
 from ..timers import _InstanceSteps
-from .block import ListedFile, render_block
+from .block import INDEX, ListedFile, render_block
 from .config import FileMemory
 from .paths import expand, key_problem
 from .text import memory_instructions
@@ -24,11 +24,20 @@ from .tools import TOOL_NAMES, build_tools
 class MemoryRun:
     """Memory for one instance run of an agent declared with ``memory=``."""
 
-    def __init__(self, memory: FileMemory, ctx: Any, *, who: str, thread_id: str) -> None:
+    def __init__(
+        self,
+        memory: FileMemory,
+        ctx: Any,
+        *,
+        who: str,
+        thread_id: str,
+        consolidation: bool = False,
+    ) -> None:
         self.memory = memory
         self.ctx = ctx
         self.who = who
         self.thread_id = thread_id
+        self.consolidation = consolidation
         self.roots = memory.memory_roots
         self.block = ""
         self.left_out_core = False
@@ -69,6 +78,10 @@ class MemoryRun:
     def _core_paths(self) -> List[str]:
         paths = []
         for path in self.memory.core_files:
+            if self.consolidation and "{thread_id}" in path:
+                # A consolidation run isn't part of any conversation, so it
+                # loads no conversation's files.
+                continue
             expanded = expand(path, self.thread_id)
             # A thread id that isn't a valid key part leaves out the files
             # named after it, since no file can be kept under it.
@@ -84,12 +97,21 @@ class MemoryRun:
                 listing.append(ListedFile(info.key, info.size, info.ephemeral))
         core_paths = self._core_paths()
         values: Dict[str, Any] = {}
-        for path in core_paths:
+        # The index is read even when it isn't a core file: the file list
+        # leaves out the files it names.
+        listed = {item.key for item in listing}
+        reads = core_paths + ([INDEX] if INDEX in listed and INDEX not in core_paths else [])
+        for path in reads:
             entry = await state.get_entry(path)
             if entry is not None:
                 values[path] = entry.value
         return render_block(
-            thread_id=self.thread_id, core_paths=core_paths, listing=listing, values=values
+            thread_id=self.thread_id,
+            core_paths=core_paths,
+            listing=listing,
+            values=values,
+            budget_bytes=self.memory.budget_bytes,
+            consolidation=self.consolidation,
         )
 
     # -- what the run gets ------------------------------------------------------

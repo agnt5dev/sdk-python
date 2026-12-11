@@ -1,0 +1,12 @@
+{
+  "description": "memory_read of a path with no value says so and points to memory_list (HMEM-23).",
+  "calls": [
+    {
+      "tool": "memory_read",
+      "arguments": {
+        "path": "memory/projects/apollo.md"
+      },
+      "result": "memory/projects/apollo.md doesn't exist. Use memory_list to see your files."
+    }
+  ]
+}

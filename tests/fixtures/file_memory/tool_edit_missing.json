@@ -1,0 +1,19 @@
+{
+  "description": "memory_edit of a path with no value changes nothing, and points to memory_write (HMEM-26).",
+  "calls": [
+    {
+      "tool": "memory_edit",
+      "arguments": {
+        "path": "memory/projects/apollo.md",
+        "old_text": "a",
+        "new_text": "b"
+      },
+      "answer": {
+        "reason": "no_value",
+        "message": "key \"memory/projects/apollo.md\" has no value to edit"
+      },
+      "result": "memory/projects/apollo.md doesn't exist. Use memory_write to create it. Nothing changed."
+    }
+  ],
+  "state_after": {}
+}
