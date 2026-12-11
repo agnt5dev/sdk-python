@@ -171,6 +171,24 @@ async def test_past_the_mark_sets_the_timer(scripted_model, instance_turn, sched
     assert timer_sets(schedules) == [("timer_set", TIMER_KEY, 0, CONTENT_TIMER, "thread-7")]
 
 
+async def test_a_run_without_an_explicit_context_still_checks_the_mark(
+    scripted_model, instance_turn, schedules, state_engine
+):
+    # The run finds its context as the current one, as code inside a worker
+    # turn does when it calls run() with no context.
+    from agnt5.context import _current_context, set_current_context
+
+    fill(state_engine, NEAR_LIMIT_BYTES + 1_000)
+    with instance_turn(thread_id="thread-7") as ctx:
+        token = set_current_context(ctx)
+        try:
+            await support(scripted_model()).run("hello")
+        finally:
+            _current_context.reset(token)
+
+    assert timer_sets(schedules) == [("timer_set", TIMER_KEY, 0, CONTENT_TIMER, "thread-7")]
+
+
 async def test_under_the_mark_sets_no_timer(scripted_model, instance_turn, schedules, state_engine):
     fill(state_engine, NEAR_LIMIT_BYTES - 1_000)
     with instance_turn() as ctx:

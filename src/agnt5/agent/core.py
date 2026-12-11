@@ -2411,7 +2411,10 @@ class Agent:
 
             # Yield agent.completed event with the result
             if result:
-                await self._finish_memory(context)
+                # The run kept its memory on the context it resolved, which
+                # isn't the one passed in when the run found the current
+                # context itself or wrapped a workflow's.
+                await self._finish_memory(result.context or context)
                 yield AgentCompleted(
                     name=self.name,
                     correlation_id=run_correlation_id,
