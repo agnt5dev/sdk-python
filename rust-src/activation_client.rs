@@ -258,6 +258,29 @@ async fn reconnect_after_panic<A, T>(
     }
 }
 
+/// A model call's usage as Python passes it: tokens in, tokens out, cost in
+/// dollars, latency in milliseconds, provider, model and cached tokens.
+type PyActivationUsage = (i64, i64, f64, i64, String, String, i64);
+
+/// The usage a failed activation reports, when Python passed one. A model
+/// call the provider billed before it failed still counts against the run's
+/// cost cap, so its usage goes with the failure; anything else sends none.
+fn failure_usage(usage: Option<PyActivationUsage>) -> Option<ActivationUsage> {
+    usage.map(
+        |(tokens_in, tokens_out, cost_usd, latency_ms, provider, model, cached_tokens)| {
+            ActivationUsage {
+                tokens_in,
+                tokens_out,
+                cost_usd,
+                latency_ms,
+                provider,
+                model,
+                cached_tokens,
+            }
+        },
+    )
+}
+
 fn decision_to_python(decision: ActivationDecision) -> PyResult<PyActivationDecision> {
     match decision {
         ActivationDecision::Execute(receipt) => Ok(PyActivationDecision {
@@ -555,6 +578,20 @@ impl PyActivationClient {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        project_id,
+        run_id,
+        activation_id,
+        attempt,
+        fence_token,
+        error_code,
+        error_data,
+        retryable,
+        external_outcome_certainty,
+        evidence,
+        latency_ms,
+        usage = None,
+    ))]
     fn fail_activation<'py>(
         &self,
         py: Python<'py>,
@@ -569,6 +606,9 @@ impl PyActivationClient {
         external_outcome_certainty: String,
         evidence: Vec<(String, Vec<u8>, Vec<u8>)>,
         latency_ms: i64,
+        // What a model call billed before it failed, when the provider
+        // reported it; None for every other failure.
+        usage: Option<PyActivationUsage>,
     ) -> PyResult<Bound<'py, PyAny>> {
         if external_outcome_certainty != "UNKNOWN" {
             return Err(bridge_error(
@@ -602,8 +642,7 @@ impl PyActivationClient {
                             as i32,
                         evidence: inline_evidence(evidence),
                         latency_ms,
-                        // What a failed model call billed isn't reported yet.
-                        usage: None,
+                        usage: failure_usage(usage),
                     })
                     .await
                     .map_err(activation_error)?;
@@ -774,6 +813,31 @@ mod tests {
         .expect("EXECUTE decision");
         assert_eq!(uncapped.spend_max_output_tokens, None);
         assert_eq!(uncapped.spend_reservation_micros, None);
+    }
+
+    #[test]
+    fn a_failure_carries_the_usage_python_passed_and_none_otherwise() {
+        assert_eq!(failure_usage(None), None);
+        assert_eq!(
+            failure_usage(Some((
+                120,
+                40,
+                0.0,
+                900,
+                "anthropic".to_string(),
+                "anthropic/claude-sonnet-5".to_string(),
+                16,
+            ))),
+            Some(ActivationUsage {
+                tokens_in: 120,
+                tokens_out: 40,
+                cost_usd: 0.0,
+                latency_ms: 900,
+                provider: "anthropic".to_string(),
+                model: "anthropic/claude-sonnet-5".to_string(),
+                cached_tokens: 16,
+            })
+        );
     }
 
     #[test]

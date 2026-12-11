@@ -16,6 +16,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Changed
 
 - A durable model call now tells the runtime the most it can cost: its provider and model, the output-token limit it sends (your `max_tokens`, else the limit the SDK sends that model by default, else none), and the UTF-8 size of the messages, system prompt and tool schemas it sends. On a run with a cost cap, the runtime reserves that before the call runs, and the call then sends the provider the output limit the runtime reserved. A run without a cap, or a runtime without cost caps, runs the call as before.
+- A durable model call that fails after its provider reported usage now sends that usage with the failure, so the run's spend counts what the provider billed. That covers a stream that breaks after its final usage arrived, and a provider error that carries usage. A failure with no reported usage sends none, as before.
 - An agent's registration includes the largest output one of its calls can ask for, its `max_tokens` or else the SDK's default for its model, so the runtime can set the agent's default run cost cap. It isn't an argument, and nothing changes for an agent's code.
 - A timer is due at least a minute after it is set: the runtime moves a shorter delay up to a minute, and the returned `Timer.due_at` shows the moved time. The built-in `schedule_followup` tool's `due_in_seconds` now reports when the timer is due, not the delay asked for.
 
