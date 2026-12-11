@@ -326,6 +326,64 @@ _INSTANCES_UNAVAILABLE_MESSAGES = {
 }
 
 
+class AgentOutboxError(AGNT5Error):
+    """The root of the outbox's errors: a message send or a message history
+    request that didn't succeed.
+
+    ``code`` is the stable error code to branch on, and ``retryable`` says
+    whether the same request can succeed later as it stands.
+    """
+
+    code: str = "AGENT_OUTBOX_ERROR"
+    retryable: bool = False
+
+    def __init__(
+        self, message: str, *, code: Optional[str] = None, retryable: Optional[bool] = None
+    ) -> None:
+        super().__init__(message)
+        if code is not None:
+            self.code = code
+        if retryable is not None:
+            self.retryable = retryable
+
+
+#: The sentence each refusal of ``ctx.send`` carries: what happened and what
+#: to do next. The runtime holds the same table.
+_SEND_REFUSAL_SENTENCES = {
+    "empty_text": "text must not be empty",
+    "invalid_key": "key must be 1 to 128 bytes of letters, digits and -_.:#",
+    "too_large": "the message is over 512 KiB; send a shorter one",
+    "no_recipient": "this run has no single recipient to default to; name the recipient with to",
+    "invalid_recipient": "to must be 1 to 256 bytes with no control character",
+    "recipient_denied": "the policy doesn't allow messages to that recipient",
+    "approval_refused": "the approval to message that recipient was refused",
+    "approval_expired": "the approval to message that recipient expired",
+    "waiting_limit": "too many messages are still being delivered; try again later",
+    "instance_hourly_limit": "the hourly message limit is reached; try again later",
+}
+
+# Refusals that pass with time, so the same send can succeed later.
+_RETRYABLE_SEND_REFUSALS = frozenset({"waiting_limit", "instance_hourly_limit"})
+
+
+class SendRefusedError(AgentOutboxError):
+    """``ctx.send`` was refused, and nothing was recorded.
+
+    ``reason`` is the refusal's code, such as ``"waiting_limit"``; ``code``
+    carries the same value. The message is one sentence saying what happened
+    and what to do next. ``retryable`` for ``waiting_limit`` and
+    ``instance_hourly_limit``.
+    """
+
+    def __init__(self, reason: str, message: Optional[str] = None) -> None:
+        self.reason = reason
+        super().__init__(
+            message or _SEND_REFUSAL_SENTENCES.get(reason, reason),
+            code=reason,
+            retryable=reason in _RETRYABLE_SEND_REFUSALS,
+        )
+
+
 class AgentEventError(AGNT5Error):
     """A timer, cron or event request the runtime refused.
 

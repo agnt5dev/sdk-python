@@ -20,6 +20,7 @@ mod chat;
 mod checkpoint_client;
 mod entity_state;
 mod eval;
+mod instance_messages;
 mod instance_timers;
 mod language_model;
 mod mcp;
@@ -907,6 +908,11 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Worker-related classes
     m.add_class::<PyWorkerConfig>()?;
     m.add_class::<PyWorker>()?;
+    m.add_class::<instance_messages::PyInstanceMessageOutcome>()?;
+    m.add(
+        "InstanceMessageError",
+        m.py().get_type::<instance_messages::InstanceMessageError>(),
+    )?;
     m.add_class::<instance_timers::PyInstanceTimer>()?;
     m.add_class::<instance_timers::PyInstanceTimerCancel>()?;
     m.add(

@@ -10,6 +10,9 @@
   step so a replay takes the same path.
 - ``send`` messages the user. The platform delivers it to the app's webhook,
   in the order the agent sent its messages, with an id a retry keeps.
+  Deprecated: it sends through ``ctx.send``, which an agent's own tool can
+  call instead. On a runtime without sends from a run it asks on the run's
+  journal as before.
 
 Both ask the platform on the run's own journal; the platform does the rest
 for the run's own instance only.
@@ -41,6 +44,10 @@ _FOLLOWUP_REMOVED_IN = "0.18.0"
 _FOLLOWUP_REPLACEMENT = (
     "Give the model your own tool that calls ctx.timers.set, or use a template that does."
 )
+
+#: The release that removes the built-in ``send`` tool.
+_SEND_REMOVED_IN = "0.19.0"
+_SEND_REPLACEMENT = "Call ctx.send from your own tool instead."
 
 _KEY_PATTERN = re.compile(r"^[A-Za-z0-9_.:#-]{1,128}$")
 
@@ -199,23 +206,9 @@ def message_id(run_id: str, message_key: str) -> str:
     return f"msg-{run_id}-{message_key}"
 
 
-async def _send(ctx: Any, text: str, key: Optional[str] = None) -> dict:
-    """Send the user a message now, in this conversation.
-
-    Use it when something is worth telling the user without waiting for them
-    to ask: a review landed, a check failed. Your final answer to a message
-    from the user is sent anyway; you don't need this for it.
-
-    Args:
-        text: What to tell the user.
-        key: Optional name for this message; sending the same text with the
-            same key again sends nothing new.
-    """
-    turn = current_instance_turn.get()
-    if turn is None:
-        return {"error": "send is only available to agents declared per='user'"}
-    if not text:
-        return {"error": "text must not be empty"}
+async def _append_message_request(ctx: Any, turn: _InstanceTurn, text: str, key: Optional[str]) -> dict:
+    """Ask for the message on the run's journal, as before ``ctx.send``: for a
+    runtime that doesn't offer sends from a run."""
     # The call's key plus a hash of what it sends: a replay sends nothing
     # new, and a different message under the same key is a different one.
     digest = hashlib.sha256(text.encode()).hexdigest()[:16]
@@ -238,8 +231,55 @@ async def _send(ctx: Any, text: str, key: Optional[str] = None) -> dict:
     return {"message_id": message_id(turn.run_id, message_key)}
 
 
+async def _send(ctx: Any, text: str, key: Optional[str] = None) -> dict:
+    """Send the user a message now, in this conversation.
+
+    Use it when something is worth telling the user without waiting for them
+    to ask: a review landed, a check failed. Your final answer to a message
+    from the user is sent anyway; you don't need this for it.
+
+    Args:
+        text: What to tell the user.
+        key: Optional name for this message, shown in its history.
+    """
+    from ..exceptions import AgentInstancesUnavailableError, SendRefusedError
+    from .outbox import _RunOutbox
+
+    warn_deprecated(
+        "The built-in send tool",
+        replacement=_SEND_REPLACEMENT,
+        removed_in=_SEND_REMOVED_IN,
+    )
+    turn = current_instance_turn.get()
+    if turn is None:
+        return {
+            "error": "not_an_instance",
+            "reason": "send is only available in an agent instance's run",
+        }
+    if getattr(ctx, "_worker", None) is not None:
+        try:
+            message = await _RunOutbox(ctx).send(text, key=key or None)
+        except SendRefusedError as error:
+            return {"error": error.reason, "reason": str(error)}
+        except AgentInstancesUnavailableError as error:
+            if error.reason != "unsupported_runtime":
+                return {"error": error.reason, "reason": str(error)}
+        else:
+            return {"message_id": message.message_id}
+    # The runtime doesn't offer sends from a run (it is off there, or older):
+    # ask on the run's journal, as before.
+    if not text:
+        return {"error": "empty_text", "reason": "text must not be empty"}
+    return await _append_message_request(ctx, turn, text, key)
+
+
 def send_tool() -> Tool:
-    """The built-in ``send`` tool every per-user agent gets."""
+    """The built-in ``send`` tool every per-user agent gets.
+
+    .. deprecated:: 0.18.0
+        Removed in 0.19.0. Give the model your own tool that calls
+        ``ctx.send``.
+    """
     return Tool(
         name="send",
         description="Send the user a message now, in this conversation.",
