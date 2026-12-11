@@ -29,6 +29,13 @@ _STANDARD_LOGGING_KWARGS = frozenset({
 # control plane could not attribute them to a run (AGNT5-1070). The worker
 # binds this once per invocation and every record emitted inside that scope
 # inherits it, without each log site having to know the run id.
+# Set while the handler sends a record as an event. Sending can log (the
+# emitter warns when it has no worker), and that record must not be sent as
+# an event again, or each one logs the next until the stack runs out.
+_emitting_log_event: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "agnt5_emitting_log_event", default=False
+)
+
 _current_run_id: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "agnt5_current_run_id", default=None
 )
@@ -165,7 +172,11 @@ class OpenTelemetryHandler(logging.Handler):
                 attributes=attributes,
             )
 
-            # Also emit as event for SSE streaming (if we have an active context)
+            # Also emit as event for SSE streaming (if we have an active context),
+            # unless this record was logged while sending another one.
+            if _emitting_log_event.get():
+                return
+            emitting = _emitting_log_event.set(True)
             try:
                 import time
 
@@ -220,6 +231,8 @@ class OpenTelemetryHandler(logging.Handler):
                         )
             except Exception:
                 pass
+            finally:
+                _emitting_log_event.reset(emitting)
 
         except Exception:
             self.handleError(record)
