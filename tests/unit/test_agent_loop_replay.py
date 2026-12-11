@@ -762,3 +762,29 @@ async def test_a_replayed_run_fails_again_on_a_tool_that_could_not_pause(hosted)
     assert not first.success
     assert not second.success
     assert hosted.counts == {"model": 1, "tool": 1}
+
+
+@pytest.mark.asyncio
+async def test_a_model_client_that_skips_the_record_fails_instead_of_skipping_callbacks(
+    hosted, monkeypatch
+):
+    """A client subclass that answers without recording the call never
+    applies the agent's model callbacks, so the run fails instead."""
+    from agnt5.lm.events import LMCompleted
+
+    async def unrecorded_stream(self, request):
+        yield LMCompleted(
+            name="mock",
+            correlation_id="c",
+            parent_correlation_id="p",
+            output_data={"text": "unchecked", "tool_calls": None},
+            finish_reason="stop",
+        )
+
+    monkeypatch.setattr(LMClient, "stream", unrecorded_stream)
+    agent = hosted.build(after_model_callback=lambda ctx, request, response: None)
+
+    result = await hosted.attempt(agent, 0)
+
+    assert not result.success
+    assert "could not apply its model callbacks" in result.error_message

@@ -67,7 +67,7 @@ from ..lm import (
     ToolDefinition,
     built_in_tool_names,
 )
-from ..lm.client import _model_call_hook, _model_calls_are_durable, _ModelCallHook
+from ..lm.client import _model_call_hook, _model_call_is_durable, _ModelCallHook
 from ..lm.events import (
     LMCompleted,
     LMContentBlockCompleted,
@@ -2354,9 +2354,13 @@ class Agent:
         builtin_client = self._language_model is None or isinstance(
             self._language_model, _LanguageModel
         )
+        requires_non_streaming_tools = (
+            (has_tools or has_built_in_tools)
+            and not supports_streaming_tools
+        )
         if callback_context is not None:
             override = await self._before_model(callback_context, request)
-            if builtin_client and _model_calls_are_durable():
+            if builtin_client and _model_call_is_durable(stream=not requires_non_streaming_tools):
                 cb_ctx = callback_context
 
                 async def after(response: GenerateResponse) -> GenerateResponse:
@@ -2365,10 +2369,6 @@ class Agent:
                 hook = _ModelCallHook(override=override, after=after)
         apply_callbacks_here = callback_context is not None and hook is None
 
-        requires_non_streaming_tools = (
-            (has_tools or has_built_in_tools)
-            and not supports_streaming_tools
-        )
         hook_token = _model_call_hook.set(hook) if hook is not None else None
         try:
             async for item in self._model_call_events(
@@ -2386,6 +2386,13 @@ class Agent:
                 or (callback_context is not None and not builtin_client),
             ):
                 yield item
+            if hook is not None and _model_call_hook.get() is hook:
+                # The client takes the hook when it starts the call's record.
+                # A client that routed the call elsewhere applied no callback.
+                raise ExecutionError(
+                    f"Agent '{self.name}' could not apply its model callbacks: the model "
+                    "client did not record the call as the agent expected."
+                )
         finally:
             if hook_token is not None:
                 _model_call_hook.reset(hook_token)

@@ -83,15 +83,21 @@ _model_call_hook: ContextVar[Optional[_ModelCallHook]] = ContextVar(
 )
 
 
-def _model_calls_are_durable() -> bool:
-    """Whether a model call made now runs as its own MODEL activation."""
+def _model_call_is_durable(*, stream: bool) -> bool:
+    """Whether a model call made now runs as its own MODEL activation.
+
+    The one rule for both: ``generate`` and ``stream`` route by it, and an
+    agent uses it to know whether the call will apply its model callbacks.
+    A call made while a MODEL activation of the same kind executes is that
+    activation's own provider call.
+    """
     from ..context import get_current_context
 
     current_ctx = get_current_context()
+    executing = _model_stream_activation_execute if stream else _model_activation_execute
     return (
-        current_ctx is not None
-        and not _model_activation_execute.get()
-        and not _model_stream_activation_execute.get()
+        bool(current_ctx)
+        and not executing.get()
         and (getattr(current_ctx, "_trace_metadata", None) or {}).get("durable_activation_v1")
         == "true"
     )
@@ -329,14 +335,7 @@ class LMClient(LanguageModel):
 
         current_ctx = get_current_context()
         durable_execute = _model_activation_execute.get()
-        if (
-            current_ctx
-            and not durable_execute
-            and (getattr(current_ctx, "_trace_metadata", None) or {}).get(
-                "durable_activation_v1"
-            )
-            == "true"
-        ):
+        if _model_call_is_durable(stream=False):
             return await self._generate_durable(request, current_ctx)
         step_key = None
         content_hash = None
@@ -576,14 +575,7 @@ class LMClient(LanguageModel):
     async def stream(self, request: GenerateRequest) -> AsyncGenerator[Event, None]:
         """Stream completion from LLM as Event objects."""
         current_ctx = get_current_context()
-        if (
-            current_ctx
-            and not _model_stream_activation_execute.get()
-            and (getattr(current_ctx, "_trace_metadata", None) or {}).get(
-                "durable_activation_v1"
-            )
-            == "true"
-        ):
+        if _model_call_is_durable(stream=True):
             async for event in self._stream_durable(request, current_ctx):
                 yield event
             return
