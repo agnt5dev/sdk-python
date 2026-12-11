@@ -31,6 +31,7 @@ dependencies = [
 [[package]]
 name = "agnt5-eval-scorers"
 version = "0.1.0"
+source = "git+https://github.com/agnt5dev/sdk-core?branch=arun%2Ftimer-limits#3351f4aa879a2a7349b2381a73a8a82c8913c666"
 dependencies = [
  "serde_json",
 ]
@@ -38,6 +39,7 @@ dependencies = [
 [[package]]
 name = "agnt5-sdk-core"
 version = "0.6.0"
+source = "git+https://github.com/agnt5dev/sdk-core?branch=arun%2Ftimer-limits#3351f4aa879a2a7349b2381a73a8a82c8913c666"
 dependencies = [
  "agnt5-eval-scorers",
  "anyhow",
