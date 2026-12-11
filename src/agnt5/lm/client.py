@@ -504,6 +504,9 @@ class LMClient(LanguageModel):
             model_bounds=model_call_bounds(request, self._call_provider(request.model)),
         )
         admitted: ActivationDecision | None = None
+        # The provider's reply, once it answered. The provider bills the call
+        # even if the after-model callback then fails it.
+        billed: GenerateResponse | None = None
         started = time.monotonic()
 
         def on_admitted(decision: ActivationDecision) -> None:
@@ -511,6 +514,8 @@ class LMClient(LanguageModel):
             admitted = decision
 
         async def execute() -> GenerateResponse:
+            nonlocal billed
+            billed = None
             if admitted is None:
                 from ..exceptions import ActivationError, ActivationErrorCode
 
@@ -526,6 +531,7 @@ class LMClient(LanguageModel):
                         response = hook.override
                     else:
                         response = await self.generate(_within_reservation(request, admitted))
+                        billed = response
                 finally:
                     _model_activation_execute.reset(execute_token)
                 # The callback runs while this call's activation is current,
@@ -563,9 +569,11 @@ class LMClient(LanguageModel):
             ),
             completion_evidence=_model_terminal_evidence,
             # A provider error that carries the usage it billed, the same
-            # usage a completed call would have reported.
+            # usage a completed call would have reported, or the reply of a
+            # call the after-model callback failed.
             failure_usage=lambda error: _failed_call_usage(
                 getattr(error, "usage", None),
+                billed.usage if billed is not None else None,
                 provider=self._call_provider(request.model),
                 model=request.model,
             ),
@@ -958,6 +966,18 @@ class LMClient(LanguageModel):
                     # The callback failed the call, so the call's record
                     # says so, as it does when generate runs it: otherwise
                     # the call stays open and the next attempt waits on it.
+                    # A reply the provider gave was billed, so the failure
+                    # carries its usage for the run's cost cap.
+                    failed_latency_ms = int((time.monotonic() - started) * 1000)
+                    failed_usage = (
+                        _failed_call_usage(
+                            terminal_response.usage,
+                            provider=self._call_provider(model),
+                            model=model,
+                        )
+                        if hook.override is None
+                        else None
+                    )
                     await activation_client.fail(
                         activation_request,
                         decision,
@@ -973,7 +993,12 @@ class LMClient(LanguageModel):
                             ActivationRecoveryPolicy.DURABLE_STEPS,
                         },
                         external_outcome_certainty="UNKNOWN",
-                        latency_ms=int((time.monotonic() - started) * 1000),
+                        latency_ms=failed_latency_ms,
+                        usage=(
+                            replace(failed_usage, latency_ms=failed_latency_ms)
+                            if failed_usage is not None
+                            else None
+                        ),
                     )
                     frame.close()
                     raise

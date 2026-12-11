@@ -25,7 +25,7 @@ from agnt5.activation import (
 )
 from agnt5.agent import Agent, AgentContext, handoff
 from agnt5.exceptions import ActivationError, ActivationErrorCode, AgentInstanceError
-from agnt5.lm import GenerateRequest, GenerateResponse, LMClient, Message
+from agnt5.lm import GenerateRequest, GenerateResponse, LMClient, Message, TokenUsage
 from agnt5.tool import tool
 from agnt5.worker._executors import ExecutorMixin
 
@@ -39,6 +39,7 @@ class RuntimeTransport:
     def __init__(self):
         self.activations = {}
         self.decisions = []
+        self.failures = []
         self.crash_before_begin = None
         self.fail_complete_of = None
 
@@ -124,6 +125,7 @@ class RuntimeTransport:
                 ActivationErrorCode.INVALID_ARGUMENT,
                 "failure bridge requires UNKNOWN external outcome certainty",
             )
+        self.failures.append(request)
         state = self.activations[request["activation_id"]]
         self._settle_failure(
             state,
@@ -731,10 +733,13 @@ async def test_a_model_call_made_in_after_model_keeps_the_runs_later_keys_on_rep
 @pytest.mark.parametrize("streams", [True, False], ids=["stream", "generate"])
 async def test_a_model_call_after_model_failed_is_recorded_as_failed(hosted, monkeypatch, streams):
     """A callback that raises fails the call's record, so the run's next
-    attempt runs the call again instead of waiting on it."""
+    attempt runs the call again instead of waiting on it. The provider billed
+    the reply the callback refused, so the failure carries its usage."""
     if not streams:
         take_generate_path(monkeypatch)
-    hosted.plan.reply = lambda n: GenerateResponse(text="done")
+    hosted.plan.reply = lambda n: GenerateResponse(
+        text="done", usage=TokenUsage(prompt_tokens=7, completion_tokens=3, total_tokens=10)
+    )
     blocked = []
 
     def guardrail(ctx, request, response):
@@ -749,6 +754,8 @@ async def test_a_model_call_after_model_failed_is_recorded_as_failed(hosted, mon
     assert not first.success
     assert "blocked by the guardrail" in first.error_message
     assert hosted.transport.status_of(f"model:{MODEL}:0") != "ACTIVE"
+    [failure] = hosted.transport.failures
+    assert (failure["usage"].tokens_in, failure["usage"].tokens_out) == (7, 3)
 
     second = await hosted.attempt(agent, 1)
     assert second.success, second.error_message
