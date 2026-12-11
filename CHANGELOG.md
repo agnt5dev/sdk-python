@@ -11,6 +11,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - `RunCostCapError`, exported from `agnt5`, is raised by a model call that a run's cost cap refused before the call was made. Its `cap_micros`, `spent_micros` and `reservation_micros` give the run's cap, what the run had spent and reserved, and what the call could have cost, in micro-dollars, and its message names them in dollars. `code` is `"run_cost_cap"` and it isn't retryable: a retry of the step gets the same refusal. Catch it to carry on, such as by asking for a shorter answer or ending the run.
 - `TimerTooFarError`, `TimerLimitError` and `TimerTooLargeError` in `agnt5.exceptions`. `ctx.timers.set` raises them when the runtime refuses a timer under its limits: due more than 400 days ahead (`due_at`, `longest_delay`), an instance that already has 100 timers pending (`limit`), or content over 16 KiB (`size_bytes`, `limit_bytes`). Nothing is set. On a runtime that predates the limits, `set` behaves as before.
+- `UnpricedModelError`, exported from `agnt5`, is raised by a model call on a run with a cost cap when the runtime has no price for the call's model, so it can't reserve what the call could cost. Its `provider` and `model` name the model, and its message says why the call was refused. `code` is `"unpriced_model"` and it isn't retryable: a retry of the step gets the same refusal. Use a model the runtime prices, or run without a cost cap.
 
 ### Changed
 

@@ -23,6 +23,7 @@ from .exceptions import (
     RunCostCapError,
     ToolCannotPauseError,
     ToolPolicyError,
+    UnpricedModelError,
     _ApprovalPending,
     _ModelInputError,
 )
@@ -1026,7 +1027,13 @@ class ActivationClient:
                     retryable = (
                         failure_retryable
                         and not isinstance(
-                            user_error, (ToolCannotPauseError, _ModelInputError, RunCostCapError)
+                            user_error,
+                            (
+                                ToolCannotPauseError,
+                                _ModelInputError,
+                                RunCostCapError,
+                                UnpricedModelError,
+                            ),
                         )
                         and (max_attempts is None or decision.attempt < max_attempts)
                     )
@@ -1449,19 +1456,22 @@ def policy_denial(request: BeginActivationRequest, decision: ActivationDecision)
 
 
 RUN_COST_CAP = "run_cost_cap"
+UNPRICED_MODEL = "unpriced_model"
 
 
-def _run_cost_cap_error(decision: ActivationDecision) -> RunCostCapError | None:
-    """The error for a model call the run's cost cap refused, or None.
+def _cost_cap_refusal(decision: ActivationDecision) -> RunCostCapError | UnpricedModelError | None:
+    """The error for a model call a run with a cost cap refused, or None.
 
-    The runtime records the refusal, so every retry of the step gets the same
-    answer with the same numbers, and the error is the same each time.
+    ``run_cost_cap`` is a call that would pass the cap; ``unpriced_model`` is
+    a call to a model the runtime can't price, so it can't reserve it. The
+    runtime records the refusal, so every retry of the step gets the same
+    answer with the same data, and the error is the same each time.
     """
 
-    if (
-        decision.kind is not ActivationDecisionKind.UNKNOWN_OUTCOME
-        or decision.error_code != RUN_COST_CAP
-    ):
+    if decision.kind is not ActivationDecisionKind.UNKNOWN_OUTCOME or decision.error_code not in {
+        RUN_COST_CAP,
+        UNPRICED_MODEL,
+    }:
         return None
     try:
         data = json.loads((decision.error_data or b"{}").decode("utf-8"))
@@ -1469,6 +1479,12 @@ def _run_cost_cap_error(decision: ActivationDecision) -> RunCostCapError | None:
         data = {}
     if not isinstance(data, dict):
         data = {}
+
+    if decision.error_code == UNPRICED_MODEL:
+        return UnpricedModelError(
+            provider=str(data.get("provider") or ""),
+            model=str(data.get("model") or ""),
+        )
 
     def micros(name: str) -> int:
         try:
@@ -1483,8 +1499,10 @@ def _run_cost_cap_error(decision: ActivationDecision) -> RunCostCapError | None:
     )
 
 
-def _decision_error(decision: ActivationDecision) -> ActivationError | RunCostCapError:
-    refused = _run_cost_cap_error(decision)
+def _decision_error(
+    decision: ActivationDecision,
+) -> ActivationError | RunCostCapError | UnpricedModelError:
+    refused = _cost_cap_refusal(decision)
     if refused is not None:
         return refused
     codes = {
