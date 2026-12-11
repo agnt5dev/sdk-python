@@ -38,6 +38,32 @@ DEFAULT_ROOTS: Sequence[str] = ("memory/", "threads/", OUTSIDE_ROOT, "offload/")
 
 
 @dataclass(frozen=True)
+class Offload:
+    """How a tool result or event too large for the prompt reaches the model.
+
+    Args:
+        threshold_bytes: A tool result's or an event's text larger than
+            this, in bytes of UTF-8, is saved under ``offload/`` and the model
+            gets a pointer to it. At least 1024.
+        durable: ``False`` saves it as an ephemeral value, gone when the run
+            ends; ``True`` keeps it as a durable value.
+    """
+
+    threshold_bytes: int = 16384
+    durable: bool = False
+
+    def check(self) -> None:
+        threshold = self.threshold_bytes
+        if isinstance(threshold, bool) or not isinstance(threshold, int) or threshold < 1024:
+            raise ValueError(
+                "FileMemory offload threshold_bytes must be a whole number of 1024 or more: "
+                f"{threshold!r}"
+            )
+        if not isinstance(self.durable, bool):
+            raise ValueError(f"FileMemory offload durable must be True or False: {self.durable!r}")
+
+
+@dataclass(frozen=True)
 class FileMemory:
     """Memory a keyed agent's model keeps as files in its instance's durable
     state. Pass it as ``Agent(per=..., memory=FileMemory())``.
@@ -56,17 +82,20 @@ class FileMemory:
             ``{thread_id}`` is the run's thread id. ``()`` loads no file.
         roots: The key prefixes the file tools reach. ``outside/`` is
             always added.
-        instructions: Text added after the generated memory instructions.
-            It never replaces them.
         budget_tokens: The loaded block's budget, counted as one token per
             4 bytes of UTF-8.
+        offload: How large tool results and events reach the model.
+            ``None`` gives the model every result whole.
+        instructions: Text added after the generated memory instructions.
+            It never replaces them.
     """
 
     starter_files: Mapping[str, str] = DEFAULT_STARTER_FILES
     core_files: Sequence[str] = DEFAULT_CORE_FILES
     roots: Sequence[str] = DEFAULT_ROOTS
-    instructions: Optional[str] = None
     budget_tokens: int = 8000
+    offload: Optional[Offload] = Offload()
+    instructions: Optional[str] = None
 
     @property
     def budget_bytes(self) -> int:
@@ -112,6 +141,13 @@ class FileMemory:
             raise ValueError(
                 f"FileMemory budget_tokens must be a whole number of 1 or more: {budget!r}"
             )
+        if self.offload is not None:
+            if not isinstance(self.offload, Offload):
+                raise ValueError(
+                    "FileMemory offload must be an Offload or None, not "
+                    f"{type(self.offload).__name__}"
+                )
+            self.offload.check()
 
     @property
     def memory_roots(self) -> tuple:

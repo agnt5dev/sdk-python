@@ -6,6 +6,7 @@ import pytest
 from agnt5 import Agent
 from agnt5.agent import AgentRegistry
 from agnt5.agent.file_memory import FileMemory
+from agnt5.agent.file_memory.config import Offload
 from agnt5.lm import GenerateResponse, LanguageModel, TokenUsage
 
 
@@ -42,6 +43,10 @@ def declare(memory: FileMemory) -> Agent:
         (FileMemory(core_files=("m" * 201,)), "core_files"),
         (FileMemory(budget_tokens=0), "budget_tokens"),
         (FileMemory(budget_tokens=True), "budget_tokens"),
+        (FileMemory(offload=Offload(threshold_bytes=1023)), "threshold_bytes"),
+        (FileMemory(offload=Offload(threshold_bytes=2048.0)), "threshold_bytes"),
+        (FileMemory(offload=Offload(durable="yes")), "durable"),
+        (FileMemory(offload=16384), "offload"),
     ],
 )
 def test_a_field_out_of_range_raises_naming_it(memory, field):

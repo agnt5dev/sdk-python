@@ -660,6 +660,49 @@ class Agent:
             return result
         return _serialize_tool_result(result)
 
+    async def _model_result_text(
+        self,
+        memory_run: Optional[Any],
+        tool_name: str,
+        tool_call_id: Optional[str],
+        result_text: str,
+    ) -> str:
+        """The text the model's message holds for a tool's result: the
+        result, or a pointer to it when memory offloads it. Events and spans
+        keep the whole result."""
+        if memory_run is None:
+            return result_text
+        return await memory_run.model_text(tool_name, tool_call_id, result_text)
+
+    async def _offload_items(self, context: Any, items: List[Any]) -> List[Any]:
+        """The inbox items a run starts with, each event too large for the
+        prompt replaced by a pointer to its saved content. Unchanged unless
+        memory acts in this run."""
+        from .file_memory.run import current_thread_id
+
+        memory = self.memory
+        if memory is None or memory.offload is None:
+            return items
+        metadata = getattr(context, "_trace_metadata", None) or {}
+        if current_thread_id() is None or not is_durable_run(metadata):
+            return items
+        if not _runs_own_instance(context, self.name):
+            return items
+        from .file_memory.offload import Offloader
+        from .file_memory.run import item_text
+
+        offloader = Offloader(memory.offload, context, run_id=context.run_id)
+        given = []
+        for item in items:
+            text = item_text(item)
+            item_id = item.get("item_id") if isinstance(item, dict) else None
+            if text is None or not item_id:
+                given.append(item)
+                continue
+            content = await offloader.event(str(item_id), text)
+            given.append(item if content == text else {**item, "content": content})
+        return given
+
     @property
     def cumulative_cost_usd(self) -> float:
         """Get cumulative cost of all LLM calls for this agent.
@@ -1765,7 +1808,9 @@ class Agent:
                                 tool_results.append({
                                     "tool": tool_name,
                                     "tool_call_id": tool_call_id,
-                                    "result": result_text,
+                                    "result": await self._model_result_text(
+                                        memory_run, tool_name, tool_call_id, result_text
+                                    ),
                                     "error": None,
                                 })
 
@@ -2706,8 +2751,11 @@ class Agent:
 
                                         result_text = self._tool_result_text(tool_name, result, memory_run)
 
+                                    model_text = await self._model_result_text(
+                                        memory_run, tool_name, tool_call_id, result_text
+                                    )
                                     tool_results.append(
-                                        {"tool": tool_name, "result": result_text, "error": None}
+                                        {"tool": tool_name, "result": model_text, "error": None}
                                     )
 
                                     # Emit tool call completed event
@@ -3150,8 +3198,11 @@ class Agent:
 
                             result_text = self._tool_result_text(tool_name, result, memory_run)
 
+                        model_text = await self._model_result_text(
+                            memory_run, tool_name, tool_call.get("id"), result_text
+                        )
                         tool_results.append(
-                            {"tool": tool_name, "result": result_text, "error": None}
+                            {"tool": tool_name, "result": model_text, "error": None}
                         )
 
                     except WaitingForUserInputException as e:

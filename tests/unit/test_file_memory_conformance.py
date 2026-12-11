@@ -16,7 +16,8 @@ from typing import Any, Dict, List, Optional
 
 import pytest
 
-from agnt5.agent.file_memory.config import FileMemory
+from agnt5.agent.file_memory.config import FileMemory, Offload
+from agnt5.agent.file_memory.offload import Offloader
 from agnt5.agent.file_memory.run import MemoryRun
 from agnt5.agent.file_memory.text import memory_instructions, who_for
 from agnt5.agent.file_memory.tools import build_tools
@@ -58,16 +59,19 @@ class FixtureState:
                 limit=refusal.get("limit"),
             )
 
-    def _write(self, key: str, value: Any) -> StateWrite:
-        self.version += 1
+    def _write(self, key: str, value: Any, ephemeral: Optional[bool] = None) -> StateWrite:
         current = self.values.get(key, {})
+        if ephemeral is None:
+            ephemeral = current.get("ephemeral", False)
+        if not ephemeral:
+            self.version += 1
         self.values[key] = {
             "value": value,
-            "version": self.version,
+            "version": None if ephemeral else self.version,
             "label": "unknown",
-            "ephemeral": current.get("ephemeral", False),
+            "ephemeral": ephemeral,
         }
-        return StateWrite(key=key, version=self.version)
+        return StateWrite(key=key, version=None if ephemeral else self.version)
 
     async def get_entry(self, key: str) -> Optional[StateEntry]:
         self.calls.append(("get_entry", key))
@@ -97,12 +101,14 @@ class FixtureState:
             if key.startswith(prefix)
         ]
 
-    async def set(self, key: str, value: Any, *, expect_version: Any = None, **_: Any):
+    async def set(
+        self, key: str, value: Any, *, ephemeral: bool = False, expect_version: Any = None
+    ):
         self.calls.append(("set", key, expect_version))
         self._refuse(key)
         if expect_version == "new" and key in self.values:
             raise StateConflictError("exists", reason="exists", key=key)
-        return self._write(key, value)
+        return self._write(key, value, ephemeral)
 
     async def edit(self, key: str, old_text: str, new_text: str, **options: Any):
         self.calls.append(("edit", key, options.get("expect_version")))
@@ -132,7 +138,14 @@ def _memory(fixture: Dict[str, Any]) -> FileMemory:
     for name in ("core_files", "roots"):
         if name in settings:
             settings[name] = tuple(settings[name])
+    if isinstance(settings.get("offload"), dict):
+        settings["offload"] = Offload(**settings["offload"])
     return FileMemory(**settings)
+
+
+def _text(spec: Any) -> str:
+    # A long text is written as a piece and how many times it repeats.
+    return spec if isinstance(spec, str) else spec["repeat"] * spec["times"]
 
 
 def _who(fixture: Dict[str, Any]) -> str:
@@ -169,6 +182,28 @@ async def test_fixture(name: str):
         result = await tools[call["tool"]].handler(ctx, **call["arguments"])
         assert result == call["result"], call
         assert state.refusal is None or call.get("answer") is None or call.get("unused_answer")
+
+    if "offloads" in fixture:
+        offloader = Offloader(memory.offload, ctx, run_id=run["run_id"])
+        for offload in fixture["offloads"]:
+            state.refusal = offload.get("answer")
+            text = _text(offload["text"])
+            if "item_id" in offload:
+                pointer = await offloader.event(offload["item_id"], text)
+            else:
+                pointer = await offloader.tool_result(
+                    offload["tool"], offload["tool_call_id"], text
+                )
+            assert pointer == offload["pointer"]
+        saved = {
+            key: {"text": entry["value"], "ephemeral": entry["ephemeral"]}
+            for key, entry in state.values.items()
+            if key.startswith("offload/")
+        }
+        assert saved == {
+            key: {"text": _text(entry["text"]), "ephemeral": entry["ephemeral"]}
+            for key, entry in fixture["saved"].items()
+        }
 
     if "state_after" in fixture:
         after = {key: entry["value"] for key, entry in state.values.items()}

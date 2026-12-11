@@ -1,0 +1,25 @@
+{
+  "description": "An event's content past the threshold is saved the same way, under a key from its item id (HMEM-74, HMEM-75).",
+  "run": {
+    "run_id": "61676e35-0100-8000-8000-0000000000a1"
+  },
+  "offloads": [
+    {
+      "item_id": "item-7",
+      "text": {
+        "repeat": "0123456789abcdef\n",
+        "times": 1200
+      },
+      "pointer": "An event's content was 20,400 bytes, too large to show here, so it was saved to offload/event-de549e25f961. It lasts until this run ends, so save anything worth keeping in a memory file. Read it with memory_read; offset and limit read it in parts. It starts:\n\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123"
+    }
+  ],
+  "saved": {
+    "offload/event-de549e25f961": {
+      "text": {
+        "repeat": "0123456789abcdef\n",
+        "times": 1200
+      },
+      "ephemeral": true
+    }
+  }
+}

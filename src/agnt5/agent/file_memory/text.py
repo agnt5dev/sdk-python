@@ -327,3 +327,59 @@ def other_refusal(message: str) -> str:
     # A refusal with no text of its own still tells the model nothing changed.
     message = message.rstrip(".")
     return f"{message[:1].upper()}{message[1:]}." + _NOTHING_CHANGED
+
+
+# -- pointers ----------------------------------------------------------------------
+
+_READ_IT = "Read it with memory_read; offset and limit read it in parts. It starts:\n\n"
+
+
+def tool_result_what(tool: str) -> str:
+    return f"The result of {tool}"
+
+
+EVENT_WHAT = "An event's content"
+
+
+def pointer(
+    what: str,
+    size: int,
+    saved_to: str,
+    *,
+    durable: bool,
+    unsaved: int,
+    preview: str,
+) -> str:
+    """``saved_to`` is the key, or the parts, with their versions when
+    durable."""
+    text = f"{what} was {size:,} bytes, too large to show here, so it was {saved_to}. "
+    if unsaved:
+        text += f"The last {unsaved:,} bytes weren't saved. "
+    if durable:
+        text += "It is kept. "
+    else:
+        text += "It lasts until this run ends, so save anything worth keeping in a memory file. "
+    return text + _READ_IT + preview
+
+
+def saved_to(name: str) -> str:
+    return f"saved to {name}"
+
+
+def saved_in_parts(parts: Sequence[str]) -> str:
+    return f"saved in {len(parts)} parts: " + ", ".join(parts)
+
+
+def part_name(key: str, version: Optional[int]) -> str:
+    return key + (f" (version {version})" if version is not None else "")
+
+
+CUT_AT_RUN_LIMIT = "this run has made its limit of changes"
+CUT_MEMORY_FULL = "memory is full"
+
+
+def cut(text: str, size: int, threshold: int, reason: str) -> str:
+    return (
+        f"{text}\n\n[Cut: this result was {size:,} bytes. Only the first {threshold:,} are "
+        f"shown, because {reason}.]"
+    )

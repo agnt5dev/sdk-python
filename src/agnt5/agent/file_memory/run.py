@@ -16,6 +16,7 @@ from ...tool import Tool
 from ..timers import _InstanceSteps
 from .block import INDEX, ListedFile, render_block
 from .config import FileMemory
+from .offload import Offloader
 from .paths import expand, key_problem
 from .text import memory_instructions
 from .tools import TOOL_NAMES, build_tools
@@ -38,6 +39,7 @@ class MemoryRun:
         self.who = who
         self.thread_id = thread_id
         self.consolidation = consolidation
+        self._offloader: Optional[Offloader] = None
         self.roots = memory.memory_roots
         self.block = ""
         self.left_out_core = False
@@ -125,6 +127,31 @@ class MemoryRun:
 
     def owns_tool(self, name: str) -> bool:
         return name in TOOL_NAMES
+
+    async def model_text(self, tool_name: str, tool_call_id: Optional[str], text: str) -> str:
+        """What the model reads for a tool's result: the text, or a pointer
+        when it is too large. A file tool's result is never offloaded: the
+        model asked for that text, and offset and limit already cut it."""
+        if self.memory.offload is None or self.owns_tool(tool_name):
+            return text
+        if self._offloader is None:
+            self._offloader = Offloader(self.memory.offload, self.ctx, run_id=self.ctx.run_id)
+        return await self._offloader.tool_result(tool_name, tool_call_id, text)
+
+
+def item_text(item: Any) -> Optional[str]:
+    """An inbox item's text, as the run's first message joins it, or
+    ``None`` when it has none."""
+    import json
+
+    content = item.get("content") if isinstance(item, dict) else item
+    if isinstance(content, dict) and isinstance(content.get("message"), str):
+        return content["message"]
+    if isinstance(content, str):
+        return content
+    if content is not None:
+        return json.dumps(content, sort_keys=True)
+    return None
 
 
 def current_thread_id() -> Optional[str]:
