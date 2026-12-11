@@ -300,3 +300,32 @@ async def test_the_start_step_is_replayed_on_retry_and_resume(
     versions = {key: entry["version"] for key, entry in state_engine.values.items()}
     assert versions["memory/index.md"] == 1
     assert versions["memory/profile.md"] == 2
+
+
+def test_the_workers_registration_says_the_agent_has_memory(scripted_model):
+    from agnt5.agent.file_memory.config import Consolidation
+    from agnt5.worker._core import _instance_metadata
+
+    agent = plain_agent(scripted_model())
+    assert "memory" not in _instance_metadata(agent)
+    AgentRegistry.clear()
+
+    from agnt5.agent.file_memory import FileMemory
+
+    agent = plain_agent(
+        scripted_model(),
+        memory=FileMemory(
+            roots=("notes/",),
+            starter_files={},
+            core_files=(),
+            consolidation=Consolidation(cron="0 4 * * 1"),
+        ),
+    )
+    metadata = _instance_metadata(agent)
+    assert json.loads(metadata["memory"]) == {
+        "roots": ["notes/", "outside/"],
+        "consolidation_cron": "0 4 * * 1",
+    }
+    AgentRegistry.clear()
+    agent = plain_agent(scripted_model(), memory=FileMemory(consolidation=None))
+    assert json.loads(_instance_metadata(agent)["memory"])["consolidation_cron"] is None
