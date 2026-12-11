@@ -4,7 +4,9 @@
 instances and ``.user(user_id)`` a ``user`` agent's instance for that user.
 Getting a handle sends nothing; ``send`` adds an event to the instance's
 inbox and returns once the gateway has accepted it, without waiting for a run.
-``.state`` reads and changes the instance's durable state.
+``create`` creates the instance with its principals, ``set_principals``
+replaces them, ``approvals`` lists and answers the instance's approval
+requests, and ``.state`` reads and changes the instance's durable state.
 
 The sync and async handles share everything but the HTTP call: the request
 is built and the answer read in ``_InstanceHandle``, so the two can't drift.
@@ -13,7 +15,7 @@ is built and the answer read in ``_InstanceHandle``, so the two can't drift.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
@@ -22,10 +24,14 @@ from uuid import uuid4
 
 import httpx
 
+from ._approvals import AsyncInstanceApprovals, InstanceApprovals
 from .exceptions import (
     _INSTANCES_UNAVAILABLE_CODES,
     AgentInstanceError,
     AgentInstancesUnavailableError,
+    InstanceExistsError,
+    InstanceNotFoundError,
+    InvalidInstanceRequestError,
     KeyKindMismatchError,
     StateConflictError,
     StateRefusedError,
@@ -44,7 +50,9 @@ __all__ = [
     "AsyncAgentProxy",
     "AsyncAgentUserProxy",
     "AsyncInstanceStateStore",
+    "Instance",
     "InstanceStateStore",
+    "Principal",
 ]
 
 
@@ -54,6 +62,61 @@ class AcceptedEvent:
 
     event_id: str
     """The event's id."""
+
+
+@dataclass(frozen=True)
+class Principal:
+    """One of an instance's principals: a person it works for."""
+
+    user_id: str
+    """Your id for the person."""
+
+    role: str
+    """A label you give the person, such as ``"maintainer"``. The runtime
+    treats every principal alike and only records the role."""
+
+
+@dataclass(frozen=True)
+class Instance:
+    """An agent instance, as the runtime holds it."""
+
+    key: str | None
+    """The instance's key, such as a repository; ``None`` for an ``agent``
+    instance."""
+
+    key_kind: str
+    """The agent's key kind, such as ``"resource"`` or ``"user"``."""
+
+    generation: int
+    """Counts up each time the key's instance is deleted and created again."""
+
+    principals: tuple[Principal, ...]
+    """The people it works for. A ``user`` instance's one principal is its user."""
+
+
+def _principals(principals: Sequence[Principal]) -> list[dict[str, str]]:
+    if isinstance(principals, (str, bytes, Mapping)):
+        raise TypeError("principals must be a sequence of Principal")
+    wire = []
+    for principal in principals:
+        if not isinstance(principal, Principal):
+            raise TypeError(
+                f"principals must be a sequence of Principal, not {type(principal).__name__}"
+            )
+        wire.append({"user_id": principal.user_id, "role": principal.role})
+    return wire
+
+
+def _instance(body: Mapping[str, Any]) -> Instance:
+    return Instance(
+        key=body.get("key"),
+        key_kind=str(body.get("key_kind", "")),
+        generation=int(body.get("generation", 1)),
+        principals=tuple(
+            Principal(user_id=str(p["user_id"]), role=str(p["role"]))
+            for p in body.get("principals") or ()
+        ),
+    )
 
 
 # The reason for each API code that says the agent can't take events here.
@@ -109,6 +172,23 @@ def _refusal(
 
     if code == "KEY_KIND_MISMATCH":
         return KeyKindMismatchError(str(body.get("key_kind") or "unknown"), agent=agent, key=key)
+    if code == "INVALID_INSTANCE_REQUEST":
+        return InvalidInstanceRequestError(
+            str(body.get("error") or "The runtime refused the request"),
+            reason=str(body.get("reason") or "invalid"),
+        )
+    if code == "INVALID_INBOX_ITEM":
+        # A key, or an event's body, the runtime refuses: the events route's
+        # code, which the create and principals routes share for a key.
+        return InvalidInstanceRequestError(
+            str(body.get("error") or "The runtime refused the key or the event"),
+            reason="invalid_inbox_item",
+            code=code,
+        )
+    if code == "INSTANCE_EXISTS":
+        return InstanceExistsError(int(body.get("generation") or 1), agent=agent, key=key)
+    if code == "INSTANCE_NOT_FOUND":
+        return InstanceNotFoundError(agent=agent, key=key)
     if code in _UNAVAILABLE_REASONS:
         return AgentInstancesUnavailableError(_UNAVAILABLE_REASONS[code])
     error = body.get("error")
@@ -134,6 +214,11 @@ class _InstanceHandle:
         self._name = name
         self._key = key
 
+    def _url(self, resource: str) -> str:
+        # The agent's name goes as it does on every other route.
+        path = f"v1/agents/{self._name}/{self._route}/{_segment(self._key)}/{resource}"
+        return urljoin(self._client.gateway_url + "/", path)
+
     def _request_parts(
         self,
         content: str | Mapping[str, Any],
@@ -142,8 +227,6 @@ class _InstanceHandle:
     ) -> tuple[str, dict[str, str], Any]:
         """The URL, headers and JSON body of one ``send``."""
         body = _body(content)
-        # The agent's name goes as it does on every other route.
-        path = f"v1/agents/{self._name}/{self._route}/{_segment(self._key)}/events"
         # An event isn't pinned to the deployment this code runs in, as a run
         # isn't: only a deployment the client was given names one.
         headers = self._client._build_headers(
@@ -152,12 +235,49 @@ class _InstanceHandle:
         # One key for the whole call, made before the request, so sending the
         # same request again is the same event.
         headers["Idempotency-Key"] = idempotency_key if idempotency_key is not None else uuid4().hex
-        return urljoin(self._client.gateway_url + "/", path), headers, body
+        return self._url("events"), headers, body
 
     def _accepted(self, response: httpx.Response) -> AcceptedEvent:
         if response.is_success:
             return AcceptedEvent(event_id=response.json()["event_id"])
         raise _refusal(response, self._name, self._key)
+
+    def _principals_parts(
+        self, principals: Sequence[Principal], suffix: str = ""
+    ) -> tuple[str, dict[str, str], Any]:
+        """The URL, headers and JSON body of a ``create`` or, with the
+        ``/principals`` suffix, a ``set_principals``.
+
+        A user handle goes through the users route, so an agent keyed by
+        anything but user refuses it rather than taking the user id as its key.
+        """
+        path = f"v1/agents/{self._name}/{self._route}/{_segment(self._key)}{suffix}"
+        headers = self._client._build_headers(include_ambient_deployment_id=False)
+        body = {"principals": _principals(principals)}
+        return urljoin(self._client.gateway_url + "/", path), headers, body
+
+    def _create_parts(self, principals: Sequence[Principal]) -> tuple[str, dict[str, str], Any]:
+        url, headers, body = self._principals_parts(principals)
+        # The same request sent again, such as by a retrying proxy, answers
+        # as the first did rather than as a second create.
+        headers["Idempotency-Key"] = uuid4().hex
+        return url, headers, body
+
+    def _changed(self, response: httpx.Response, what: str) -> httpx.Response:
+        if response.is_success:
+            return response
+        try:
+            coded = isinstance(response.json().get("error_code"), str)
+        except (ValueError, AttributeError):
+            coded = False
+        # A runtime older than these routes answers a create with the events
+        # route's not-found and a replace with 405, neither with a code.
+        if response.status_code in (404, 405) and not coded:
+            raise AgentInstancesUnavailableError("unsupported_runtime")
+        raise _refusal(response, self._name, self._key, what)
+
+    def _created(self, response: httpx.Response) -> Instance:
+        return _instance(self._changed(response, "the create").json())
 
 
 ExpectVersion = int | Literal["new"]
@@ -559,6 +679,11 @@ class AgentInstanceProxy(_InstanceHandle):
     def __init__(self, client: Client, name: str, key: str) -> None:
         super().__init__(client, name, key)
 
+    @property
+    def approvals(self) -> InstanceApprovals:
+        """The instance's approval requests (preview). Sends nothing."""
+        return InstanceApprovals(self._client, self._url("approvals"))
+
     def send(
         self,
         content: str | Mapping[str, Any],
@@ -590,6 +715,55 @@ class AgentInstanceProxy(_InstanceHandle):
         """
         url, headers, body = self._request_parts(content, thread_id, idempotency_key)
         return self._accepted(self._client._client.post(url, json=body, headers=headers))
+
+    def create(self, *, principals: Sequence[Principal] = ()) -> Instance:
+        """Create the instance, naming its principals (preview).
+
+        An instance is also created by its first event, with no principals;
+        ``create`` names them before any event.
+
+        Args:
+            principals: The people the instance works for, each one of your
+                user ids with a role you give it. Not allowed on a ``user``
+                instance, whose one principal is its user.
+
+        Returns:
+            The new instance, with its generation and principals.
+
+        Raises:
+            InstanceExistsError: The key already has a live instance.
+            InvalidInstanceRequestError: The runtime refused a principal, a
+                role or the list, or principals on a ``user`` instance.
+            KeyKindMismatchError: The key doesn't fit the agent's key kind.
+            AgentInstancesUnavailableError: The agent keeps no instances, the
+                project doesn't have them, or the runtime doesn't serve this
+                call.
+            AgentInstanceError: Any other refusal, with the API's ``code``.
+            TypeError: A principal isn't a ``Principal``.
+        """
+        url, headers, body = self._create_parts(principals)
+        return self._created(self._client._client.post(url, json=body, headers=headers))
+
+    def set_principals(self, principals: Sequence[Principal]) -> None:
+        """Replace the instance's principals with ``principals`` (preview).
+
+        Returns once the new list is committed. It applies from the next run
+        that starts; a run already active keeps the list it started with.
+        Works on every key kind but ``user``.
+
+        Raises:
+            InstanceNotFoundError: The key has no instance.
+            InvalidInstanceRequestError: The runtime refused a principal, a
+                role or the list, or the instance is a ``user`` instance.
+            KeyKindMismatchError: The key doesn't fit the agent's key kind.
+            AgentInstancesUnavailableError: As for ``create``.
+            AgentInstanceError: Any other refusal, with the API's ``code``.
+            TypeError: A principal isn't a ``Principal``.
+        """
+        url, headers, body = self._principals_parts(principals, "/principals")
+        self._changed(
+            self._client._client.put(url, json=body, headers=headers), "the principals change"
+        )
 
     @property
     def state(self) -> InstanceStateStore:
@@ -627,6 +801,11 @@ class AsyncAgentInstanceProxy(_InstanceHandle):
     def __init__(self, client: AsyncClient, name: str, key: str) -> None:
         super().__init__(client, name, key)
 
+    @property
+    def approvals(self) -> AsyncInstanceApprovals:
+        """The instance's approval requests (preview). Sends nothing."""
+        return AsyncInstanceApprovals(self._client, self._url("approvals"))
+
     async def send(
         self,
         content: str | Mapping[str, Any],
@@ -638,6 +817,18 @@ class AsyncAgentInstanceProxy(_InstanceHandle):
         url, headers, body = self._request_parts(content, thread_id, idempotency_key)
         http = await self._client._ensure_client()
         return self._accepted(await http.post(url, json=body, headers=headers))
+
+    async def create(self, *, principals: Sequence[Principal] = ()) -> Instance:
+        """Create the instance with its principals (preview), as ``AgentInstanceProxy.create``."""
+        url, headers, body = self._create_parts(principals)
+        http = await self._client._ensure_client()
+        return self._created(await http.post(url, json=body, headers=headers))
+
+    async def set_principals(self, principals: Sequence[Principal]) -> None:
+        """Replace the principals (preview), as ``AgentInstanceProxy.set_principals``."""
+        url, headers, body = self._principals_parts(principals, "/principals")
+        http = await self._client._ensure_client()
+        self._changed(await http.put(url, json=body, headers=headers), "the principals change")
 
     @property
     def state(self) -> AsyncInstanceStateStore:

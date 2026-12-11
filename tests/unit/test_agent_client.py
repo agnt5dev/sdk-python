@@ -26,6 +26,7 @@ from agnt5.client import AsyncClient, Client
 from agnt5.exceptions import (
     AgentInstanceError,
     AgentInstancesUnavailableError,
+    InvalidInstanceRequestError,
     KeyKindMismatchError,
 )
 
@@ -423,11 +424,30 @@ def test_a_404_with_an_error_but_no_code_is_a_plain_refusal(mode: str) -> None:
     assert "agent 'triagr' not found" in str(raised.value)
 
 
+# INST-10: a key or event the runtime refuses raises InvalidInstanceRequestError
+# with the API's own code, not retryable.
+@pytest.mark.parametrize("mode", MODES)
+def test_a_refused_key_or_event_raises_invalid_instance_request_error(mode: str) -> None:
+    response = httpx.Response(
+        400,
+        json={
+            "error": "key must not contain control characters",
+            "error_code": "INVALID_INBOX_ITEM",
+        },
+    )
+    with pytest.raises(InvalidInstanceRequestError) as raised:
+        _send(mode, _answering(response), _repo, "hello")
+    error = raised.value
+    assert error.code == "INVALID_INBOX_ITEM"
+    assert error.reason == "invalid_inbox_item"
+    assert error.retryable is False
+    assert "control characters" in str(error)
+
+
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize(
     ("status", "code", "retryable"),
     [
-        (400, "INVALID_INBOX_ITEM", False),
         (409, "IDEMPOTENCY_KEY_CONFLICT", False),
         (413, "REQUEST_TOO_LARGE", False),
         (429, "INBOX_FULL", True),

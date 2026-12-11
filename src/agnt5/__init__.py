@@ -16,7 +16,13 @@ if not _agnt5_logger.handlers:
     _agnt5_logger.setLevel(_logging.DEBUG if _debug else _logging.INFO)
 
 from . import chat, eval, events, improvement, lm, serverless
-from ._agent_client import AcceptedEvent
+from ._agent_client import AcceptedEvent, Instance, Principal
+from ._approvals import (
+    ApprovalOutcome,
+    ApprovalRequest,
+    AsyncInstanceApprovals,
+    InstanceApprovals,
+)
 from ._telemetry import get_logger, set_log_level
 from .activation import (
     ActivationEvidence,
@@ -121,12 +127,19 @@ from .exceptions import (
     AgentInstancesUnavailableError,
     AgentStateError,
     AGNT5Error,
+    ApprovalConflictError,
+    ApprovalExpiredError,
+    ApprovalNotFoundError,
     ApprovalRejectedError,
+    ApproverNotAllowedError,
     ChildAgentDepthError,
     ConfigurationError,
     ExecutionError,
     FileTooLargeError,
+    InstanceExistsError,
+    InstanceNotFoundError,
     InvalidDataContentError,
+    InvalidInstanceRequestError,
     InvalidMappingError,
     InvalidTimerError,
     KeyKindMismatchError,
@@ -481,11 +494,17 @@ __all__ = [
     "Timeout",
     # Client
     "AcceptedEvent",
+    "ApprovalOutcome",
+    "ApprovalRequest",
     "AsyncClient",
+    "AsyncInstanceApprovals",
     "AsyncMappings",
     "Client",
+    "Instance",
+    "InstanceApprovals",
     "Mapping",
     "Mappings",
+    "Principal",
     "ReceivedEvent",
     "RunError",
     # Batch components
@@ -526,6 +545,9 @@ __all__ = [
     "AgentEventError",
     "AgentInstanceError",
     "AgentInstancesUnavailableError",
+    "InstanceExistsError",
+    "InstanceNotFoundError",
+    "InvalidInstanceRequestError",
     "KeyKindMismatchError",
     "InvalidMappingError",
     "InvalidTimerError",
@@ -549,6 +571,10 @@ __all__ = [
     "ToolCannotPauseError",
     "ToolPolicyError",
     "ApprovalRejectedError",
+    "ApprovalExpiredError",
+    "ApprovalNotFoundError",
+    "ApprovalConflictError",
+    "ApproverNotAllowedError",
     "InvalidDataContentError",
     "UnsupportedFunctionalityError",
     "FileTooLargeError",

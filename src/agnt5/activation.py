@@ -18,6 +18,7 @@ from ._serialization import serialize
 from .exceptions import (
     ActivationError,
     ActivationErrorCode,
+    ApprovalExpiredError,
     ApprovalRejectedError,
     ToolCannotPauseError,
     ToolPolicyError,
@@ -1348,6 +1349,25 @@ def policy_denial(request: BeginActivationRequest, decision: ActivationDecision)
     if decision.policy_reason == "rejected":
         return ApprovalRejectedError(
             f"An approver rejected the call to '{name}', so it did not run.",
+            tool=tool,
+            step_id=decision.activation_id,
+            result=result,
+        )
+    # The result says the call expired, whatever reason the receipt gives,
+    # so the error matches what the model would have been told.
+    if isinstance(result, dict) and result.get("error") == "expired":
+        if result.get("reason") == "approval_expired":
+            message = (
+                f"The call to '{name}' was approved, but the approval expired before the "
+                "call could run, so it did not run. Make the call again to ask again."
+            )
+        else:
+            message = (
+                f"Nobody answered the approval request for the call to '{name}' before it "
+                "expired, so it did not run. Make the call again to ask again."
+            )
+        return ApprovalExpiredError(
+            message,
             tool=tool,
             step_id=decision.activation_id,
             result=result,

@@ -1874,16 +1874,28 @@ class WorkflowEntity:
         sanitized_input = _sanitize_for_json(input_data)
         sanitized_result = _sanitize_for_json(result)
 
-        self._step_events.append(
-            {
-                "step_name": step_name,
-                "handler_name": handler_name,
-                "input": sanitized_input,
-                "result": sanitized_result,
-            }
-        )
+        event = {
+            "step_name": step_name,
+            "handler_name": handler_name,
+            "input": sanitized_input,
+            "result": sanitized_result,
+        }
+        self._save_step_event(event)
         self._completed_steps[step_name] = result
         logger.debug("Recorded step completion: %s", step_name)
+
+    def _save_step_event(self, event: Dict[str, Any]) -> None:
+        """Save a step for the next pause, replacing an entry with its name.
+
+        A resumed run starts with the steps its last pause saved and then
+        replays them, which records each one again. Every copy goes into the
+        next pause, and enough of them push it past the runtime's record limit.
+        """
+        for index in range(len(self._step_events) - 1, -1, -1):
+            if self._step_events[index].get("step_name") == event["step_name"]:
+                self._step_events[index] = event
+                return
+        self._step_events.append(event)
 
     def resume_step_events(self) -> list[Dict[str, Any]]:
         """Recorded steps as a pause saves them: what replay needs, no inputs.
@@ -1939,7 +1951,7 @@ class WorkflowEntity:
 
         # Also add to step_events so it gets serialized to metadata on next pause
         # This ensures previous user responses are preserved across resumes
-        self._step_events.append(
+        self._save_step_event(
             {
                 "step_name": response_key,
                 "handler_name": "user_response",
