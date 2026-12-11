@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-12-10
+
 ### Added
 
 - `ctx.send(text, to=, key=)` (preview) lets an agent instance's own code message one of its principals, or any other user id in the customer's identity space. It returns a `SentMessage` with the message's id and `status="queued"` as soon as the message is recorded, without waiting for a delivery; the project's webhook subscriptions that select `message` deliver it. Without `to`, a `user` instance's message goes to its user. Needs a runtime with instance sends on; on another, it raises `AgentInstancesUnavailableError` with `reason="unsupported_runtime"`, and outside an agent instance's run with `reason="not_an_instance"`.
