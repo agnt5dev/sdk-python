@@ -6,6 +6,7 @@ import logging
 import secrets
 import time as _time
 from dataclasses import dataclass, field, replace
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, AsyncGenerator, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -38,7 +39,12 @@ from ..callbacks import (
 )
 from ..context import Context, get_current_context, set_current_context
 from ..events import Event
-from ..exceptions import ToolCannotPauseError, WaitingForUserInputException, _ApprovalPending
+from ..exceptions import (
+    ConfigurationError,
+    ToolCannotPauseError,
+    WaitingForUserInputException,
+    _ApprovalPending,
+)
 from ..lm import (
     BuiltInTool,
     Citation,
@@ -224,6 +230,33 @@ def _check_triggers(agent: str, per: Optional[str], triggers: Sequence[TriggerSp
 # runtime's call, so a kind's release needs no SDK release.
 _KEY_KINDS = ("user", "group", "resource", "agent", "task")
 
+# How long an approval request is good for, unless the agent says otherwise.
+# The runtime fixes each request's expiry from the registered value; under a
+# minute, the skew between the node that makes a request and the one that
+# checks it would matter.
+_DEFAULT_APPROVAL_EXPIRY = timedelta(hours=72)
+_MIN_APPROVAL_EXPIRY = timedelta(minutes=1)
+
+
+def _check_approval_expiry(expiry: timedelta) -> timedelta:
+    if not isinstance(expiry, timedelta):
+        raise TypeError(f"approval_expiry must be a timedelta, not {type(expiry).__name__}")
+    if expiry < _MIN_APPROVAL_EXPIRY:
+        raise ConfigurationError(
+            f"approval_expiry must be at least one minute, got {expiry}. "
+            "Pass a longer timedelta, such as timedelta(hours=24)."
+        )
+    return expiry
+
+
+def approval_expiry_config(agent: Any) -> Dict[str, str]:
+    """The agent's approval expiry as its registered config entry, in whole
+    seconds; empty for an object that isn't an ``Agent``."""
+    expiry = getattr(agent, "approval_expiry", None)
+    if not isinstance(expiry, timedelta):
+        return {}
+    return {"approval_expiry_s": str(int(expiry.total_seconds()))}
+
 
 class Agent:
     """Autonomous LLM-driven agent with tool orchestration.
@@ -295,6 +328,7 @@ class Agent:
         per: Optional[str] = None,
         key_name: Optional[str] = None,
         triggers: Optional[Sequence[TriggerSpec]] = None,
+        approval_expiry: timedelta = _DEFAULT_APPROVAL_EXPIRY,
     ):
         """Initialize agent.
 
@@ -363,6 +397,10 @@ class Agent:
                 a third party's payload can't name a user by itself. On a
                 ``per="resource"`` agent, each trigger names its key with
                 ``key`` and no ``mapping``.
+            approval_expiry: (Preview) How long each of the agent's approval
+                requests is good for, 72 hours by default and at least one
+                minute. A request nobody answers in time expires, and the
+                call returns ``{"error": "expired"}`` to the model.
 
         Raises:
             ValueError: An unknown ``per``; ``per="resource"`` without
@@ -370,7 +408,10 @@ class Agent:
                 trigger whose ``key`` doesn't fit the agent, such as a
                 ``per="user"`` agent's ``webhook()`` trigger with no
                 ``mapping``.
+            ConfigurationError: ``approval_expiry`` is under one minute.
+            TypeError: ``approval_expiry`` isn't a ``timedelta``.
         """
+        self.approval_expiry = _check_approval_expiry(approval_expiry)
         if per is not None and per not in _KEY_KINDS:
             kinds = ", ".join(f'"{kind}"' for kind in _KEY_KINDS)
             raise ValueError(f"per must be one of {kinds} or None, got {per!r}")

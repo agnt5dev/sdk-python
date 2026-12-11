@@ -404,6 +404,8 @@ They raise, from `agnt5`:
 
 All three are `ToolPolicyError`s. Any other refusal raises `httpx.HTTPStatusError`.
 
+Every request expires. `Agent(approval_expiry=timedelta(hours=24))` sets how long the agent's requests are good for: 72 hours by default, and at least one minute, or the constructor raises `ConfigurationError`. A request nobody answers in time ends `expired`, and the model gets `{"error": "expired"}` as the call's result. An approval that comes too late for its call to run gives `{"error": "expired", "reason": "approval_expired"}`. A call your own code makes raises `ApprovalExpiredError`, a `ToolPolicyError`, in both cases.
+
 ## Common Patterns
 
 ### Research Agent Pattern

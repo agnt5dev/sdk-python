@@ -99,6 +99,34 @@ class ApprovalRejectedError(ToolPolicyError):
         self.decided_by = decided_by
 
 
+class ApprovalExpiredError(ToolPolicyError):
+    """The call's approval request expired unanswered, or its approval expired
+    before the call could run, so it didn't run.
+
+    ``result`` says which: ``{"error": "expired"}`` for a request nobody
+    answered in time, ``{"error": "expired", "reason": "approval_expired"}``
+    for an approval that came too late to run. Making the call again asks
+    again. Not retryable as it stands.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        tool: Optional[str] = None,
+        step_id: Optional[str] = None,
+        result: Any = None,
+    ) -> None:
+        super().__init__(
+            message,
+            code="expired",
+            retryable=False,
+            tool=tool,
+            step_id=step_id,
+            result=result,
+        )
+
+
 class ApprovalNotFoundError(ToolPolicyError):
     """The instance has no approval request with this id.
 

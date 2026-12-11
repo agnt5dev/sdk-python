@@ -20,6 +20,7 @@ from ._context_param import takes_context
 from ._ids import generate_cid
 from ._serialization import deserialize, serialize
 from .agent import AgentContext, AgentRegistry
+from .agent.core import approval_expiry_config
 from .context import runtime_context_from_metadata, set_current_context
 from .function import FunctionContext, FunctionRegistry
 from .tool import ToolRegistry
@@ -896,6 +897,10 @@ def _manifest_component(component: WorkerlessComponent) -> dict[str, Any]:
         )
     elif component.component_type == "agent":
         metadata["model"] = getattr(config, "model_name", getattr(config, "model", ""))
+        # Registered as the worker registers it, in the component's config.
+        agent_config = approval_expiry_config(config)
+        if agent_config:
+            payload["config"] = agent_config
     if metadata:
         payload["metadata"] = metadata
     triggers = getattr(config, "triggers", None)
