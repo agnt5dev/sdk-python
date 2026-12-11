@@ -10,6 +10,7 @@ from ..context import Context
 from ..lm import Message
 
 if TYPE_CHECKING:
+    from .outbox import SentMessage
     from .timers import _RunTimers
 
 logger = logging.getLogger(__name__)
@@ -186,6 +187,41 @@ class AgentContext(Context):
         if timers is None:
             timers = self.__dict__["_timers"] = _RunTimers(self)
         return timers
+
+    async def send(
+        self,
+        text: str,
+        *,
+        to: Optional[str] = None,
+        key: Optional[str] = None,
+    ) -> "SentMessage":
+        """Send a message from this run's agent instance (preview).
+
+        The message goes to ``to``, a user id in your identity space, or,
+        without ``to``, to a ``user`` instance's own user. It joins this
+        run's thread, and the project's webhook subscriptions that select
+        ``message`` deliver it. ``key`` is an optional name the message
+        history shows.
+
+        Returns once the message is recorded, with its id and
+        ``status="queued"``; it never waits for a delivery::
+
+            message = await ctx.send("Your card was charged twice for this order.")
+
+        Raises:
+            SendRefusedError: the runtime refused the message, and recorded
+                nothing; ``reason`` is the refusal's code, such as
+                ``"waiting_limit"``.
+            AgentInstancesUnavailableError: this run isn't an agent instance's
+                run (``reason="not_an_instance"``), or the runtime doesn't
+                offer sends (``reason="unsupported_runtime"``).
+        """
+        from .outbox import _RunOutbox
+
+        outbox = self.__dict__.get("_outbox")
+        if outbox is None:
+            outbox = self.__dict__["_outbox"] = _RunOutbox(self)
+        return await outbox.send(text, to=to, key=key)
 
     @property
     def state(self):
