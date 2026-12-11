@@ -7,6 +7,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- `.approvals` on the instance handles (preview), `InstanceApprovals` on `Client`'s and `AsyncInstanceApprovals` on `AsyncClient`'s, lists and answers an instance's approval requests from your backend. `pending()` returns the waiting requests, oldest first, `get(approval_id)` one request and its state, and `answer(approval_id, *, approve, token, principal=None)` the outcome. Listing, reading and answering need an API key with the new `approvals` scope. `principal` is recorded, not checked; on a `user` instance it defaults to that user. Requests are `ApprovalRequest` and outcomes `ApprovalOutcome`, frozen dataclasses; they and both handle classes are exported from `agnt5`. Needs a runtime with the instance approvals routes turned on.
+- `ApprovalNotFoundError`, `ApprovalConflictError` and `ApproverNotAllowedError` in `agnt5.exceptions`, each a `ToolPolicyError` with `code` and `retryable`. `ApprovalNotFoundError` carries the `approval_id` the instance has no request for, and `ApprovalConflictError` the `winner`, the `ApprovalOutcome` of the answer or expiry that decided the request first. `ApproverNotAllowedError` is raised for an API key without the `approvals` scope, and a `ToolPolicyError` with `code` `invalid_token` for a token that isn't the request's. Any other refusal of the approvals routes raises `httpx.HTTPStatusError`.
+- `Agent(approval_expiry=)` (preview), a `timedelta`, says how long each of the agent's approval requests is good for: 72 hours by default. Under one minute raises `ConfigurationError`, and a value that isn't a `timedelta` raises `TypeError`. The worker registers it in the agent's config as `approval_expiry_s`, in whole seconds; a serverless agent's requests keep the default. A request nobody answers in time expires, and a call the model proposed gets `{"error": "expired"}` as its result; an approval that comes too late for its call to run gives `{"error": "expired", "reason": "approval_expired"}`. Needs a runtime that expires requests; an older one ignores the setting.
+- `ApprovalExpiredError` in `agnt5.exceptions`, a `ToolPolicyError` with `code` `"expired"`, raised when a call your own code makes had its approval request, or its approval, expire. Its `result` is the platform's result, and making the call again asks again.
+
 ## [0.17.1] - 2026-12-10
 
 ### Added

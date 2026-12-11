@@ -17,6 +17,12 @@ if not _agnt5_logger.handlers:
 
 from . import chat, eval, events, improvement, lm, serverless
 from ._agent_client import AcceptedEvent, Instance, Principal
+from ._approvals import (
+    ApprovalOutcome,
+    ApprovalRequest,
+    AsyncInstanceApprovals,
+    InstanceApprovals,
+)
 from ._telemetry import get_logger, set_log_level
 from .activation import (
     ActivationEvidence,
@@ -120,7 +126,11 @@ from .exceptions import (
     AgentInstanceError,
     AgentInstancesUnavailableError,
     AGNT5Error,
+    ApprovalConflictError,
+    ApprovalExpiredError,
+    ApprovalNotFoundError,
     ApprovalRejectedError,
+    ApproverNotAllowedError,
     ConfigurationError,
     ExecutionError,
     FileTooLargeError,
@@ -464,13 +474,17 @@ __all__ = [
     "Timeout",
     # Client
     "AcceptedEvent",
-    "Instance",
-    "Principal",
+    "ApprovalOutcome",
+    "ApprovalRequest",
     "AsyncClient",
+    "AsyncInstanceApprovals",
     "AsyncMappings",
     "Client",
+    "Instance",
+    "InstanceApprovals",
     "Mapping",
     "Mappings",
+    "Principal",
     "ReceivedEvent",
     "RunError",
     # Batch components
@@ -533,6 +547,10 @@ __all__ = [
     "ToolCannotPauseError",
     "ToolPolicyError",
     "ApprovalRejectedError",
+    "ApprovalExpiredError",
+    "ApprovalNotFoundError",
+    "ApprovalConflictError",
+    "ApproverNotAllowedError",
     "InvalidDataContentError",
     "UnsupportedFunctionalityError",
     "FileTooLargeError",
