@@ -89,3 +89,14 @@ async def test_a_result_without_its_call_is_kept_as_text():
 
     assert sent[0].tool_call_id is None
     assert sent[0].content == "orphan"
+
+
+async def test_history_content_made_of_parts_keeps_its_parts():
+    from agnt5.lm import FilePart, TextPart
+
+    photo = FilePart(data="eA==", media_type="image/png")
+    sent = await sent_history(
+        [{"role": "user", "content": [TextPart(text="What is this?"), photo]}]
+    )
+
+    assert sent[0].content == [TextPart(text="What is this?"), photo]

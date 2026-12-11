@@ -242,7 +242,8 @@ def _history_tool_call(call: Dict[str, Any]) -> Dict[str, Any]:
     return dict(call)
 
 
-def _history_text(content: Any) -> str:
+def _history_result_text(content: Any) -> str:
+    """A tool result's content, which a provider takes as text."""
     if content is None:
         return ""
     if isinstance(content, str):
@@ -279,10 +280,18 @@ def _messages_from_history(history: List[Any]) -> List[Message]:
             messages.append(entry)
             continue
         role = entry.get("role", "user")
-        content = _history_text(entry.get("content"))
         call_id = entry.get("tool_call_id")
         if call_id and call_id in paired:
-            messages.append(Message.tool_result(call_id, content))
+            messages.append(Message.tool_result(call_id, _history_result_text(entry.get("content"))))
+            continue
+        # Other content goes to the message as it is, so a list of text and
+        # file parts keeps its files. A reply that only made calls has none.
+        content = entry.get("content")
+        if content is None:
+            content = ""
+        if call_id or role == "tool":
+            # A result whose call isn't in the history: kept as its text.
+            messages.append(Message.user(_history_result_text(content)))
         elif role == "assistant":
             calls = [_history_tool_call(c) for c in entry.get("tool_calls") or []]
             kept = calls if calls and all(c.get("id") in paired for c in calls) else None
