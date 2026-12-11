@@ -26,7 +26,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 from .._deprecation import warn_deprecated
 from ..events import Event
@@ -56,6 +56,8 @@ _KEY_PATTERN = re.compile(r"^[A-Za-z0-9_.:#-]{1,128}$")
 class _InstanceTurn:
     run_id: str
     conversation_id: str
+    items: tuple = ()
+    """The inbox items the run takes, as the platform gave them."""
 
 
 #: The per-user turn being run, set by the worker for its duration.
@@ -64,9 +66,11 @@ current_instance_turn: contextvars.ContextVar[Optional[_InstanceTurn]] = context
 )
 
 
-def enter_instance_turn(run_id: str, conversation_id: str) -> contextvars.Token:
+def enter_instance_turn(
+    run_id: str, conversation_id: str, *, items: Sequence[Any] = ()
+) -> contextvars.Token:
     """Mark the code that follows as running a per-user agent's turn."""
-    return current_instance_turn.set(_InstanceTurn(run_id, conversation_id))
+    return current_instance_turn.set(_InstanceTurn(run_id, conversation_id, tuple(items)))
 
 
 @dataclass

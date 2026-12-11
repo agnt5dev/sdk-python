@@ -208,6 +208,8 @@ async def test_memory_changes_no_key_outside_its_roots(instance_turn, state_engi
 
     with instance_turn() as ctx:
         await MemoryRun(memory, ctx, who="the user", thread_id="thread-1").start()
+        # The start step reads the bookkeeping value; the tools never do.
+        reads_before = len(state_engine.reads)
         for path in paths:
             await tools["memory_write"].handler(ctx, path=path, content="x")
             await tools["memory_append"].handler(ctx, path=path, text="y")
@@ -226,7 +228,7 @@ async def test_memory_changes_no_key_outside_its_roots(instance_turn, state_engi
     assert state_engine.value("agnt5-memory/consolidation") == {"rearm_bytes": 10}
     assert not any(
         read["key"] in ("orders/4412", "agnt5-memory/consolidation")
-        for read in state_engine.reads
+        for read in state_engine.reads[reads_before:]
         if read.get("key")
     )
 

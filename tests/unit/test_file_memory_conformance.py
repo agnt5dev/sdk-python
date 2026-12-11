@@ -166,11 +166,21 @@ async def test_fixture(name: str):
 
     if "instructions" in expect:
         assert memory_instructions(memory, who=_who(fixture)) == expect["instructions"]
+    if "consolidation_instructions" in expect:
+        from agnt5.agent.file_memory.consolidation import consolidation_instructions
+
+        assert consolidation_instructions(memory) == expect["consolidation_instructions"]
 
     state = FixtureState(fixture.get("state") or [])
     ctx = FixtureContext(state)
     if "block" in expect:
-        memory_run = MemoryRun(memory, ctx, who=_who(fixture), thread_id=run["thread_id"])
+        memory_run = MemoryRun(
+            memory,
+            ctx,
+            who=_who(fixture),
+            thread_id=run["thread_id"],
+            consolidation=run.get("consolidation", False),
+        )
         block = await memory_run._read_block()
         assert block.text == expect["block"]
         if "left_out_core" in expect:

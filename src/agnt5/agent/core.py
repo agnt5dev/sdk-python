@@ -1,5 +1,6 @@
 """Agent class - core LLM-driven agent with tool orchestration."""
 
+import contextvars
 import hashlib
 import inspect
 import json
@@ -265,6 +266,12 @@ _KEY_KINDS = ("user", "group", "resource", "agent", "task")
 # minute, the skew between the node that makes a request and the one that
 # checks it would matter.
 _DEFAULT_APPROVAL_EXPIRY = timedelta(hours=72)
+
+# The model a run uses in place of its agent's: (agent, model, model_name,
+# language_model). Memory's consolidation runs set it for the run's task.
+_run_model: contextvars.ContextVar[Optional[tuple]] = contextvars.ContextVar(
+    "agnt5_agent_run_model", default=None
+)
 _MIN_APPROVAL_EXPIRY = timedelta(minutes=1)
 
 
@@ -289,6 +296,35 @@ def _approval_expiry_config(agent: Any) -> Dict[str, str]:
 
 
 class Agent:
+    # The model attributes read the run's model when one is set for this
+    # agent, so every model call in the loop follows it with no change.
+    @property
+    def model(self) -> str:
+        override = _run_model.get()
+        return override[1] if override and override[0] is self else self._agent_model
+
+    @model.setter
+    def model(self, value: str) -> None:
+        self._agent_model = value
+
+    @property
+    def model_name(self) -> str:
+        override = _run_model.get()
+        return override[2] if override and override[0] is self else self._agent_model_name
+
+    @model_name.setter
+    def model_name(self, value: str) -> None:
+        self._agent_model_name = value
+
+    @property
+    def _language_model(self) -> Optional[LanguageModel]:
+        override = _run_model.get()
+        return override[3] if override and override[0] is self else self._agent_language_model
+
+    @_language_model.setter
+    def _language_model(self, value: Optional[LanguageModel]) -> None:
+        self._agent_language_model = value
+
     """Autonomous LLM-driven agent with tool orchestration.
 
     Current features:
@@ -623,9 +659,14 @@ class Agent:
         """Memory's part of this run, started, or ``None`` when memory doesn't
         act: no ``memory=``, or a run that isn't this agent's own instance
         run with durable state."""
+        override = _run_model.get()
+        if override is not None and override[0] is self:
+            _run_model.set(None)
         if self.memory is None:
             return None
+        from .file_memory.consolidation import is_consolidation_run
         from .file_memory.run import MemoryRun, current_thread_id
+        from .instance_tools import current_instance_turn
 
         thread_id = current_thread_id()
         metadata = getattr(context, "_trace_metadata", None) or {}
@@ -637,17 +678,53 @@ class Agent:
             return None
         from .file_memory.text import who_for
 
+        turn = current_instance_turn.get()
+        consolidation = is_consolidation_run(turn.items if turn is not None else ())
         memory_run = MemoryRun(
-            self.memory, context, who=who_for(self.per, self.key_name), thread_id=thread_id
+            self.memory,
+            context,
+            who=who_for(self.per, self.key_name),
+            thread_id=thread_id,
+            consolidation=consolidation,
         )
         await memory_run.start()
+        if consolidation and self.memory.consolidation is not None:
+            self._use_run_model(self.memory.consolidation.model)
+        # Kept for the run's end, when memory checks whether to ask for
+        # consolidation.
+        context._memory_run = memory_run
         return memory_run
+
+    def _use_run_model(self, model: Any) -> None:
+        """Use ``model`` for the rest of this run, in place of the agent's."""
+        if model is None:
+            return
+        if isinstance(model, str):
+            provider, name = lm._parse_model(model)
+            _run_model.set((self, f"{provider}/{name}", f"{provider}/{name}", None))
+        else:
+            _run_model.set((self, "mock-model", "mock-model", model))
+
+    async def _finish_memory(self, context: Any) -> None:
+        """At the run's final answer: memory's end-of-run check, then the
+        agent's own model again."""
+        override = _run_model.get()
+        if override is not None and override[0] is self:
+            _run_model.set(None)
+        memory_run = getattr(context, "_memory_run", None)
+        if memory_run is not None:
+            context._memory_run = None
+            await memory_run.finish()
 
     def _tools_for_run(self, memory_run: Optional[Any]) -> Dict[str, Tool]:
         """The tools the model gets in this run: the agent's own, then
         memory's file tools in an instance run with memory."""
         if memory_run is None:
             return self.tools
+        if memory_run.consolidation:
+            # A consolidation run gets the file tools only: no developer
+            # tool, handoff or built-in tool, so it can send nothing.
+            return {memory_tool.name: memory_tool for memory_tool in memory_run.tools()}
         tools = dict(self.tools)
         for memory_tool in memory_run.tools():
             tools[memory_tool.name] = memory_tool
@@ -1062,6 +1139,7 @@ class Agent:
         context_vars: Optional[Dict[str, Any]] = None,
         *,
         memory_text: Optional[str] = None,
+        memory_only: bool = False,
     ) -> str:
         """Render instructions and append the on-demand skills catalog.
 
@@ -1070,6 +1148,9 @@ class Agent:
         leaving their prompt byte-for-byte unchanged. ``memory_text``, in an
         instance run with memory, comes last.
         """
+        if memory_only and memory_text:
+            # A consolidation run: memory's text is the whole prompt.
+            return memory_text
         rendered = self._render_prompt(self.instructions, context_vars)
         blocks = [rendered]
         if self._agents_md_guidance:
@@ -1500,7 +1581,9 @@ class Agent:
 
                 # Render system prompt
                 rendered_instructions = self._compose_system_prompt(
-                    prompt_context, memory_text=memory_run.prompt_text() if memory_run else None
+                    prompt_context,
+                    memory_text=memory_run.prompt_text() if memory_run else None,
+                    memory_only=bool(memory_run and memory_run.consolidation),
                 )
 
                 # Reasoning loop
@@ -1539,7 +1622,10 @@ class Agent:
                         messages=messages,
                         tools=tool_defs if tool_defs else [],
                     )
-                    self._apply_generation_config(request, include_built_in_tools=True)
+                    self._apply_generation_config(
+                        request,
+                        include_built_in_tools=not (memory_run and memory_run.consolidation),
+                    )
 
                     # Stream LLM call and yield events
                     response_text = ""
@@ -2325,6 +2411,7 @@ class Agent:
 
             # Yield agent.completed event with the result
             if result:
+                await self._finish_memory(context)
                 yield AgentCompleted(
                     name=self.name,
                     correlation_id=run_correlation_id,
@@ -2560,6 +2647,7 @@ class Agent:
                     rendered_instructions = self._compose_system_prompt(
                         prompt_context,
                         memory_text=memory_run.prompt_text() if memory_run else None,
+                        memory_only=bool(memory_run and memory_run.consolidation),
                     )
                     if prompt_context:
                         self.logger.debug(f"Rendered system prompt with {len(prompt_context)} context variables")
@@ -3094,7 +3182,8 @@ class Agent:
         memory_run = await self._start_memory(context)
         run_tools = self._tools_for_run(memory_run)
         system_prompt = self._compose_system_prompt(
-            memory_text=memory_run.prompt_text() if memory_run else None
+            memory_text=memory_run.prompt_text() if memory_run else None,
+            memory_only=bool(memory_run and memory_run.consolidation),
         )
 
         # Prepare tool definitions

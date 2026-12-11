@@ -396,9 +396,83 @@ class FakeStateEngine:
         )
 
 
+class FakeSchedules:
+    """An agent instance's crons and timers, as the runtime keeps them,
+    behind the native worker's calls. ``cron_answer`` is the next cron
+    set's answer, or the error it raises; ``timer_error`` the next timer
+    set's error."""
+
+    def __init__(self) -> None:
+        self.crons: dict = {}
+        self.timers: dict = {}
+        self.calls: list = []
+        self.cron_answer = None
+        self.timer_error = None
+
+    @staticmethod
+    def _native_cron(run_id, key, cron, timezone, content, thread_id, missed, version):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            key=key, cron=cron, timezone=timezone, content=content, thread_id=thread_id,
+            missed=missed, version=version, next_occurrence_ns=None, last_fired_ns=None,
+            set_by_run_id=run_id, set_at_ns=0, state="active",
+        )
+
+    async def set_instance_cron_async(
+        self, run_id, metadata, key, cron, timezone, content, thread_id, missed, step_key
+    ):
+        import json
+        from types import SimpleNamespace
+
+        self.calls.append(("cron_set", key, cron, timezone, json.loads(content), thread_id, missed))
+        if self.cron_answer is not None:
+            answer, self.cron_answer = self.cron_answer, None
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+        current = self.crons.get(key)
+        version = 1 if current is None else current.version + 1
+        native = self._native_cron(run_id, key, cron, timezone, bytes(content), thread_id,
+                                   missed, version)
+        self.crons[key] = native
+        return SimpleNamespace(outcome="set", cron=native, reason=None, limit=None,
+                               size_bytes=None, limit_bytes=None)
+
+    async def cancel_instance_cron_async(self, run_id, metadata, key, step_key):
+        from types import SimpleNamespace
+
+        self.calls.append(("cron_cancel", key))
+        native = self.crons.pop(key, None)
+        return SimpleNamespace(outcome="not_found" if native is None else "cancelled", cron=native)
+
+    async def list_instance_crons_async(self, run_id, metadata):
+        self.calls.append(("cron_list",))
+        return list(self.crons.values())
+
+    async def set_instance_timer_async(
+        self, run_id, metadata, key, delay_ms, content, step_key, thread_id
+    ):
+        import json
+        from types import SimpleNamespace
+
+        self.calls.append(("timer_set", key, delay_ms, json.loads(content), thread_id))
+        if self.timer_error is not None:
+            error, self.timer_error = self.timer_error, None
+            raise error
+        native = SimpleNamespace(
+            timer_id=f"timer-{len(self.calls)}", key=key, state="pending", due_at_ns=delay_ms,
+            thread_id=thread_id, content=content, set_at_ns=0, set_by_run_id=run_id,
+            event_id=None, taken_by_run_id=None,
+        )
+        self.timers[key] = native
+        return native
+
+
 class FakeStateWorker:
-    """A native worker whose instance-state calls go to a ``FakeStateEngine``
-    and whose event calls do nothing."""
+    """A native worker whose instance-state calls go to a ``FakeStateEngine``,
+    whose cron and timer calls go to the engine's ``schedules`` when it has
+    them, and whose other event calls do nothing."""
 
     def __init__(self, engine: FakeStateEngine) -> None:
         self.engine = engine
@@ -408,6 +482,9 @@ class FakeStateWorker:
         self.instance_state_history_async = engine.instance_state_history_async
 
     def __getattr__(self, name):
+        schedules = getattr(self.engine, "schedules", None)
+        if schedules is not None and hasattr(schedules, name):
+            return getattr(schedules, name)
         if name.endswith("_async"):
 
             async def ignored(*_args, **_kwargs):
@@ -420,6 +497,13 @@ class FakeStateWorker:
 @pytest.fixture
 def state_engine() -> FakeStateEngine:
     return FakeStateEngine()
+
+
+@pytest.fixture
+def schedules(state_engine) -> "FakeSchedules":
+    """Give the fake worker crons and timers, and return them."""
+    state_engine.schedules = FakeSchedules()
+    return state_engine.schedules
 
 
 @pytest.fixture
@@ -504,9 +588,11 @@ def instance_turn(instance_context):
     from agnt5.agent.instance_tools import current_instance_turn, enter_instance_turn
 
     @contextlib.contextmanager
-    def enter(*, thread_id: str = "thread-1", stamped: bool = True, **context_options):
+    def enter(
+        *, thread_id: str = "thread-1", stamped: bool = True, items=(), **context_options
+    ):
         ctx = instance_context(stamped=stamped, **context_options)
-        token = enter_instance_turn(ctx.run_id, thread_id)
+        token = enter_instance_turn(ctx.run_id, thread_id, items=items)
         try:
             yield ctx
         finally:

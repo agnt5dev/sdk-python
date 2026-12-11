@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Mapping, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 from .paths import expand, key_problem, under_roots
 
@@ -35,6 +35,100 @@ DEFAULT_CORE_FILES: Sequence[str] = (
 OUTSIDE_ROOT = "outside/"
 
 DEFAULT_ROOTS: Sequence[str] = ("memory/", "threads/", OUTSIDE_ROOT, "offload/")
+
+
+# The cron grammar agent instance crons take: five fields of numbers, "*",
+# ranges, steps and comma lists, with no names or macros. Checked here so a
+# schedule the runtime would refuse stops the worker when it starts.
+_CRON_FIELDS = (
+    ("minute", 0, 59),
+    ("hour", 0, 23),
+    ("day of month", 1, 31),
+    ("month", 1, 12),
+    ("day of week", 0, 7),
+)
+
+
+def _field_number(text: str, low: int, high: int) -> int:
+    if not text.isdigit():
+        raise ValueError(f"invalid cron value {text!r}")
+    number = int(text)
+    if not low <= number <= high:
+        raise ValueError(f"cron value {number} outside range {low}-{high}")
+    return number
+
+
+def cron_problem(expression: Any) -> Optional[str]:
+    """Why the runtime would refuse ``expression``, or ``None``."""
+    if not isinstance(expression, str):
+        return "it isn't a string"
+    fields = expression.split()
+    if len(fields) != 5:
+        return "expected five fields: minute hour day-of-month month day-of-week"
+    try:
+        for field, (_name, low, high) in zip(fields, _CRON_FIELDS):
+            for item in field.split(","):
+                if not item:
+                    raise ValueError("empty cron field item")
+                base, _, step = item.partition("/")
+                if "/" in item and (not step.isdigit() or int(step) == 0):
+                    raise ValueError(f"invalid step in field {field!r}")
+                if base == "*":
+                    continue
+                start, dash, end = base.partition("-")
+                first = _field_number(start, low, high)
+                last = _field_number(end, low, high) if dash else first
+                if first > last:
+                    raise ValueError(f"invalid descending range {base!r}")
+    except ValueError as error:
+        return str(error)
+    return None
+
+
+def timezone_problem(zone: Any) -> Optional[str]:
+    """Why the runtime would refuse the IANA zone ``zone``, or ``None``."""
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    if not isinstance(zone, str) or not zone or zone != zone.strip():
+        return "name an IANA zone, such as Europe/Berlin"
+    try:
+        ZoneInfo(zone)
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        return f"unknown time zone {zone!r}: name an IANA zone"
+    return None
+
+
+@dataclass(frozen=True)
+class Consolidation:
+    """When memory is consolidated, and by which model.
+
+    Args:
+        cron: The schedule of each instance's consolidation cron, five
+            fields read in ``timezone``. Weekly, on Sunday at 03:00, by
+            default.
+        timezone: The IANA time zone the schedule is read in.
+        model: The model consolidation runs use, as ``Agent(model=...)``
+            takes it. ``None`` uses the agent's model.
+    """
+
+    cron: str = "0 3 * * 0"
+    timezone: str = "UTC"
+    model: Optional[Any] = None
+
+    def check(self) -> None:
+        problem = cron_problem(self.cron)
+        if problem:
+            raise ValueError(f"FileMemory consolidation cron {self.cron!r} is refused: {problem}")
+        problem = timezone_problem(self.timezone)
+        if problem:
+            raise ValueError(f"FileMemory consolidation timezone {self.timezone!r}: {problem}")
+        from ...lm import LanguageModel
+
+        if self.model is not None and not isinstance(self.model, (str, LanguageModel)):
+            raise ValueError(
+                "FileMemory consolidation model must be a model name or a LanguageModel, not "
+                f"{type(self.model).__name__}"
+            )
 
 
 @dataclass(frozen=True)
@@ -84,6 +178,8 @@ class FileMemory:
             always added.
         budget_tokens: The loaded block's budget, counted as one token per
             4 bytes of UTF-8.
+        consolidation: The consolidation schedule and model. ``None`` sets
+            no cron, and cancels the one memory set.
         offload: How large tool results and events reach the model.
             ``None`` gives the model every result whole.
         instructions: Text added after the generated memory instructions.
@@ -94,6 +190,7 @@ class FileMemory:
     core_files: Sequence[str] = DEFAULT_CORE_FILES
     roots: Sequence[str] = DEFAULT_ROOTS
     budget_tokens: int = 8000
+    consolidation: Optional[Consolidation] = Consolidation()
     offload: Optional[Offload] = Offload()
     instructions: Optional[str] = None
 
@@ -141,6 +238,13 @@ class FileMemory:
             raise ValueError(
                 f"FileMemory budget_tokens must be a whole number of 1 or more: {budget!r}"
             )
+        if self.consolidation is not None:
+            if not isinstance(self.consolidation, Consolidation):
+                raise ValueError(
+                    "FileMemory consolidation must be a Consolidation or None, not "
+                    f"{type(self.consolidation).__name__}"
+                )
+            self.consolidation.check()
         if self.offload is not None:
             if not isinstance(self.offload, Offload):
                 raise ValueError(

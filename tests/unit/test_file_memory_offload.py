@@ -98,7 +98,7 @@ async def test_the_tool_event_keeps_the_whole_result(scripted_model, instance_tu
 
 
 async def test_a_memory_tools_large_result_is_never_offloaded(
-    scripted_model, instance_turn, state_engine
+    scripted_model, instance_turn, state_engine, schedules
 ):
     big = "- a note\n" * 5_000
     state_engine.api_set("memory/notes.md", big)

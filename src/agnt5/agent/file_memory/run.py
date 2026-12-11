@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional
 from ...exceptions import StateConflictError
 from ...tool import Tool
 from ..timers import _InstanceSteps
+from . import consolidation as consolidating
 from .block import INDEX, ListedFile, render_block
 from .config import FileMemory
 from .offload import Offloader
@@ -43,6 +44,7 @@ class MemoryRun:
         self.roots = memory.memory_roots
         self.block = ""
         self.left_out_core = False
+        self.rearm_bytes: Optional[int] = None
 
     # -- the start step -------------------------------------------------------
 
@@ -53,17 +55,25 @@ class MemoryRun:
         )
         self.block = recorded["block"]
         self.left_out_core = bool(recorded.get("left_out_core"))
+        self.rearm_bytes = recorded.get("rearm_bytes")
+        # Each cron call is a recorded step of its own, so a retry or resume
+        # gets what the first attempt did.
+        await consolidating.keep_cron(self.ctx, self.memory)
 
     async def _start(self, _step_key: str) -> Dict[str, Any]:
         # The clock is read once, so every comparison in the step agrees.
         now = time.time()
         await self._create_starter_files()
         block = await self._read_block()
+        bookkeeping = await self.ctx.state.get_entry(consolidating.BOOKKEEPING_KEY)
+        value = bookkeeping.value if bookkeeping is not None else None
+        rearm = value.get("rearm_bytes") if isinstance(value, dict) else None
         return {
             "block": block.text,
             "thread_id": self.thread_id,
             "now": now,
             "left_out_core": block.left_out_core,
+            "rearm_bytes": rearm if isinstance(rearm, int) else None,
         }
 
     async def _create_starter_files(self) -> None:
@@ -119,8 +129,25 @@ class MemoryRun:
     # -- what the run gets ------------------------------------------------------
 
     def prompt_text(self) -> str:
-        """The memory instructions, then the loaded block."""
-        return memory_instructions(self.memory, who=self.who) + "\n\n" + self.block
+        """The memory instructions, then the loaded block, then in a
+        consolidation run the consolidation instructions."""
+        text = memory_instructions(self.memory, who=self.who) + "\n\n" + self.block
+        if self.consolidation:
+            text += "\n\n" + consolidating.consolidation_instructions(self.memory)
+        return text
+
+    async def finish(self) -> None:
+        """At the run's final answer: a consolidation run leaves the total for
+        the re-arm check; any other run asks for consolidation when memory is
+        near its limit or the block left out a core file."""
+        if self.consolidation:
+            await consolidating.end_consolidation_run(self.ctx, self.rearm_bytes)
+            return
+        if self.memory.consolidation is None:
+            return
+        total = await consolidating.durable_total(self.ctx)
+        if consolidating.past_the_mark(total, self.rearm_bytes) or self.left_out_core:
+            await consolidating.ask_for_consolidation(self.ctx)
 
     def tools(self) -> List[Tool]:
         return build_tools(self.roots)

@@ -1272,7 +1272,11 @@ class ExecutorMixin:
             if isinstance(input_dict.get("inbox_items"), list):
                 from ..agent.instance_tools import enter_instance_turn
 
-                enter_instance_turn(ctx.run_id, str(input_dict.get("conversation_id") or ""))
+                enter_instance_turn(
+                    ctx.run_id,
+                    str(input_dict.get("conversation_id") or ""),
+                    items=input_dict["inbox_items"],
+                )
                 if not input_dict.get("message"):
                     # An event too large for the prompt reaches the model as a
                     # pointer; the run's recorded input keeps it whole.
