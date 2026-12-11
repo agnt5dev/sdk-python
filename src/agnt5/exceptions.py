@@ -1,5 +1,6 @@
 """AGNT5 SDK exceptions and error types."""
 
+from datetime import datetime, timedelta
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -386,6 +387,77 @@ class ChildAgentDepthError(AGNT5Error):
         self.limit = limit
 
 
+class RunCostCapError(AGNT5Error):
+    """A model call the run's cost cap refused before it was made.
+
+    The run's spend, open reservations included, plus what this call could
+    cost would pass the run's cost cap, so the call never reached the
+    provider. Catch it to carry on, such as by asking for a shorter answer
+    or ending the run. ``code`` is ``"run_cost_cap"``, and it is not
+    retryable: a retry of the step gets the same refusal.
+
+    Attributes:
+        code: ``"run_cost_cap"``.
+        retryable: Always ``False``.
+        cap_micros: The run's cost cap, in micro-dollars.
+        spent_micros: What the run had spent and reserved when the call was
+            refused, in micro-dollars.
+        reservation_micros: The most this call could have cost, in
+            micro-dollars.
+    """
+
+    code: str = "run_cost_cap"
+    retryable: bool = False
+
+    def __init__(self, *, cap_micros: int, spent_micros: int, reservation_micros: int) -> None:
+        super().__init__(
+            "The run's cost cap refused this model call before it was made: the run "
+            f"has spent {_dollars(spent_micros)} of its {_dollars(cap_micros)} cap, and "
+            f"the call could cost up to {_dollars(reservation_micros)}."
+        )
+        self.cap_micros = cap_micros
+        self.spent_micros = spent_micros
+        self.reservation_micros = reservation_micros
+
+
+class UnpricedModelError(AGNT5Error):
+    """A model call refused because the run has a cost cap and the runtime
+    has no price for the call's model.
+
+    A run with a cost cap reserves each model call's cost before it runs,
+    and it can't reserve a call to a model it can't price, so the call never
+    reached the provider. Use a model the runtime prices, or run without a
+    cost cap. ``code`` is ``"unpriced_model"``, and it is not retryable: a
+    retry of the step gets the same refusal.
+
+    Attributes:
+        code: ``"unpriced_model"``.
+        retryable: Always ``False``.
+        provider: The provider the call was for.
+        model: The model the call was for.
+    """
+
+    code: str = "unpriced_model"
+    retryable: bool = False
+
+    def __init__(self, *, provider: str, model: str) -> None:
+        super().__init__(
+            f"This run has a cost cap, so it can't call model {model!r} from provider "
+            f"{provider!r}: the runtime has no price for that model, and a run with "
+            "a cost cap can't call a model it can't price."
+        )
+        self.provider = provider
+        self.model = model
+
+
+def _dollars(micros: int) -> str:
+    """Micro-dollars as dollars, to the cent unless the amount is smaller."""
+    dollars = micros / 1_000_000
+    if micros and abs(dollars) < 0.01:
+        return f"${dollars:.6f}".rstrip("0")
+    return f"${dollars:,.2f}"
+
+
 class CheckpointError(AGNT5Error):
     """Raised when checkpoint operations fail."""
 
@@ -536,6 +608,40 @@ class InstanceNotFoundError(AgentInstanceError):
         )
 
 
+class InboxFullError(AgentInstanceError):
+    """The instance's inbox holds its waiting limit of events. Retryable once
+    the instance has worked through some.
+
+    ``waiting_limit`` is the limit.
+    """
+
+    code = "INBOX_FULL"
+    retryable = True
+
+    def __init__(self, waiting_limit: int) -> None:
+        self.waiting_limit = waiting_limit
+        super().__init__(
+            f"The instance already has {waiting_limit} events waiting. Try again once it has "
+            "worked through some."
+        )
+
+
+class DeadLetterNotFoundError(AgentInstanceError):
+    """The instance has no dead-lettered event with this id: it never had one,
+    or it was already retried, discarded, or past the 30 days a dead letter is
+    kept. Not retryable.
+    """
+
+    code = "DEAD_LETTER_NOT_FOUND"
+
+    def __init__(self, event_id: str) -> None:
+        self.event_id = event_id
+        super().__init__(
+            f"The instance has no dead-lettered event {event_id!r}: list its dead letters "
+            "with dead_letters.list() to see the ones it keeps."
+        )
+
+
 # The API's error code for each reason. No API call answers "not_an_instance"
 # (it is decided in the run), so it has a code of its own here.
 _INSTANCES_UNAVAILABLE_CODES = {
@@ -683,6 +789,48 @@ class InvalidTimerError(AgentEventError):
     def __init__(self, reason: str) -> None:
         self.reason = reason
         super().__init__(f"The runtime refused this timer: {reason}")
+
+
+class TimerTooFarError(AgentEventError):
+    """A timer would be due later than the longest delay a timer takes."""
+
+    code = "TIMER_TOO_FAR"
+
+    def __init__(self, due_at: datetime, longest_delay: timedelta) -> None:
+        self.due_at = due_at
+        self.longest_delay = longest_delay
+        super().__init__(
+            f"A timer can be due at most {longest_delay.days} days ahead; this one would be "
+            f"due at {due_at.isoformat()}. Set a nearer timer and set the next one when it "
+            "fires."
+        )
+
+
+class TimerLimitError(AgentEventError):
+    """The instance already has the most timers pending it can; ``limit`` is that number."""
+
+    code = "TIMER_LIMIT_REACHED"
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        super().__init__(
+            f"This instance already has {limit} timers pending, the limit. Cancel one, or "
+            "set an existing key to replace its timer."
+        )
+
+
+class TimerTooLargeError(AgentEventError):
+    """A timer's content is over the limit for timer and cron content."""
+
+    code = "TIMER_TOO_LARGE"
+
+    def __init__(self, size_bytes: int, limit_bytes: int) -> None:
+        self.size_bytes = size_bytes
+        self.limit_bytes = limit_bytes
+        super().__init__(
+            f"The timer's content is {size_bytes} bytes, over the limit of {limit_bytes}. "
+            "Keep the data in the instance's state and put a reference to it in the timer."
+        )
 
 
 class TimerNotFoundError(AgentEventError):

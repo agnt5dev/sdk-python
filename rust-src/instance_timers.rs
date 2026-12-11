@@ -2,12 +2,14 @@
 //!
 //! The Python `ctx.timers` API builds its public `Timer` from these plain
 //! values. A refusal arrives as `InstanceTimerError(code, message,
-//! retryable)`: `code` is sdk-core's `ErrorCode` in SCREAMING_SNAKE form and
-//! `retryable` is sdk-core's own verdict, so Python keeps no table of either.
+//! retryable, refusal)`: `code` is sdk-core's `ErrorCode` in SCREAMING_SNAKE
+//! form and `retryable` is sdk-core's own verdict, so Python keeps no table
+//! of either. `refusal` is a dict of the numbers a timer limit's error names,
+//! or `None` when the runtime refused for another reason.
 
 use agnt5_sdk_core::error::{ErrorCode, SdkError};
 use agnt5_sdk_core::instance_timers::{
-    InstanceTimerCancel, InstanceTimerCancelOutcome, InstanceTimerInfo,
+    InstanceTimerCancel, InstanceTimerCancelOutcome, InstanceTimerInfo, InstanceTimerRefusal,
 };
 use pyo3::create_exception;
 use pyo3::prelude::*;
@@ -16,7 +18,7 @@ create_exception!(
     _core,
     InstanceTimerError,
     pyo3::exceptions::PyException,
-    "An instance-timer request the runtime refused. args are (code, message)."
+    "An instance-timer request the runtime refused. args are (code, message, retryable, refusal)."
 );
 
 /// A timer on an agent instance, as the runtime answered it.
@@ -112,13 +114,22 @@ pub(crate) fn error_code(code: ErrorCode) -> String {
 pub fn instance_timer_error(error: SdkError) -> PyErr {
     let code = error_code(error.code());
     let retryable = error.is_retryable();
+    let refusal = InstanceTimerRefusal::of(&error).map(|refusal| {
+        std::collections::HashMap::from([
+            ("limit", refusal.limit),
+            ("size_bytes", refusal.size_bytes),
+            ("limit_bytes", refusal.limit_bytes),
+            ("due_at_ns", refusal.due_at_ns),
+            ("longest_delay_ms", refusal.longest_delay_ms),
+        ])
+    });
     let message = match &error {
         // The runtime's own words; the variant's prefix adds nothing for a
         // Python caller.
         SdkError::InstanceTimer { message, .. } => message.clone(),
         other => other.to_string(),
     };
-    InstanceTimerError::new_err((code, message, retryable))
+    InstanceTimerError::new_err((code, message, retryable, refusal))
 }
 
 #[cfg(test)]
@@ -138,5 +149,11 @@ mod tests {
             "SERVICE_UNAVAILABLE"
         );
         assert_eq!(error_code(ErrorCode::InternalError), "INTERNAL_ERROR");
+        assert_eq!(error_code(ErrorCode::TimerTooFar), "TIMER_TOO_FAR");
+        assert_eq!(
+            error_code(ErrorCode::TimerLimitReached),
+            "TIMER_LIMIT_REACHED"
+        );
+        assert_eq!(error_code(ErrorCode::TimerTooLarge), "TIMER_TOO_LARGE");
     }
 }

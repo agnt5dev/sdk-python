@@ -198,6 +198,19 @@ def _workflow_dispatch_metadata(request: Any) -> dict[str, str]:
     return metadata
 
 
+def _is_resumed_run(metadata: dict[str, str], completed_steps: dict) -> bool:
+    """Whether a dispatch continues a paused run, which announces no fresh start.
+
+    A pause by reference leaves out the steps the runtime recorded, so a resumed
+    dispatch can arrive with none; the resume's own keys say what it is then.
+    """
+    from ..workflow import is_resume_dispatch, resume_state_by_reference
+
+    if completed_steps:
+        return True
+    return resume_state_by_reference(metadata) and is_resume_dispatch(metadata)
+
+
 def _parse_workflow_state(raw: str) -> dict:
     """Decode the workflow state a resumed run was dispatched with.
 
@@ -287,7 +300,7 @@ def _pausable_tool_context(executor: Any, tool: Any, input_dict: dict, request: 
     )
     ctx._component_name = tool.name
     ctx._workflow_name = tool.name
-    ctx._is_replay = bool(completed_steps) or "user_response" in metadata
+    ctx._is_replay = _is_resumed_run(metadata, completed_steps) or "user_response" in metadata
     return ctx
 
 
@@ -1991,7 +2004,7 @@ class ExecutorMixin:
             ctx._parent_correlation_id = run_correlation_id
             ctx._component_name = config.name
             ctx._workflow_name = config.name
-            ctx._is_replay = bool(completed_steps)
+            ctx._is_replay = _is_resumed_run(dispatch_metadata, completed_steps)
 
             # Set up trace parent-child linking
             if request.runtime_context:

@@ -493,6 +493,7 @@ async def test_the_native_decision_carries_the_recorded_failure():
         input_data=b"",
         display_parent_correlation_id="",
         requires_confirmation=False,
+        model_bounds=None,
     )
 
     decision = await NativeActivationTransport(NativeClient()).begin(request)

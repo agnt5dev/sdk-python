@@ -21,14 +21,19 @@ from .exceptions import (
     ActivationErrorCode,
     ApprovalExpiredError,
     ApprovalRejectedError,
+    RunCostCapError,
     ToolCannotPauseError,
     ToolPolicyError,
+    UnpricedModelError,
     _ApprovalPending,
     _ModelInputError,
     _RecordedError,
 )
 
 DURABLE_ACTIVATION_V1 = "durable_activation_v1"
+# The runtime keeps a run's step results for resume, so a pause needn't save
+# them. Stamped "true" on a dispatch whose session negotiated it.
+RESUME_STATE_BY_REFERENCE_V1 = "resume_state_by_reference_v1"
 _IDENTITY_DOMAIN = b"agnt5.activation.identity.v1\0"
 _DEFINITION_DOMAIN = b"agnt5.activation.definition.v1\0"
 _CHILD_DEFINITION_DOMAIN = b"agnt5.activation.child-definition.v1\0"
@@ -206,6 +211,33 @@ class ChildActivationLinkage:
 
 
 @dataclass(frozen=True)
+class ModelCallBounds:
+    """The most one model call can cost, sent on its begin.
+
+    A run with a cost cap reserves this before the call runs, and refuses a
+    model call that doesn't send it, since it can't bound what the call
+    costs. A runtime without a cap ignores it.
+    """
+
+    provider: str
+    model: str
+    # The output-token limit the call will send; 0 leaves it to the provider.
+    max_output_tokens: int
+    # UTF-8 bytes of the messages, system prompt and tool schemas sent.
+    input_bytes: int
+
+
+@dataclass(frozen=True)
+class ActivationSpendReceipt:
+    """The reservation an EXECUTE decision holds for a model call on a
+    capped run. The call sends ``max_output_tokens`` to the provider, so it
+    can't spend more than was reserved."""
+
+    max_output_tokens: int
+    reservation_micros: int
+
+
+@dataclass(frozen=True)
 class BeginActivationRequest:
     project_id: str
     run_id: str
@@ -226,6 +258,8 @@ class BeginActivationRequest:
     # runtime then requires approval for it whatever the agent registered,
     # and refuses the begin on a run the policy doesn't decide.
     requires_confirmation: bool = False
+    # Set on MODEL begins, so a run with a cost cap can reserve the call.
+    model_bounds: ModelCallBounds | None = None
 
 
 @dataclass(frozen=True)
@@ -240,6 +274,12 @@ class ActivationDecision:
     request_id: str = ""
     policy_result: bytes | None = None
     policy_reason: str = ""
+    # On EXECUTE of a model call on a run with a cost cap.
+    spend: ActivationSpendReceipt | None = None
+    # On UNKNOWN_OUTCOME: the receipt's code and inline data, such as
+    # ``run_cost_cap`` and the cap, spend and reservation it names.
+    error_code: str = ""
+    error_data: bytes | None = None
     # On UNKNOWN_OUTCOME: the error code and data the earlier attempt recorded.
     failure_code: str = ""
     failure_data: bytes | None = None
@@ -417,6 +457,7 @@ class ActivationTransport(Protocol):
         external_outcome_certainty: str,
         evidence: tuple[ActivationEvidence, ...],
         latency_ms: int = 0,
+        usage: ActivationUsage | None = None,
     ) -> ActivationFailureReceipt: ...
 
 
@@ -450,6 +491,17 @@ class NativeActivationTransport:
         self._native_client = native_client
 
     async def begin(self, request: BeginActivationRequest) -> ActivationDecision:
+        # Bounds go by keyword and only on model calls, so every other begin
+        # calls the native client exactly as before.
+        extra: dict[str, Any] = {}
+        if request.model_bounds is not None:
+            bounds = request.model_bounds
+            extra["model_bounds"] = (
+                bounds.provider,
+                bounds.model,
+                int(bounds.max_output_tokens),
+                int(bounds.input_bytes),
+            )
         try:
             response = await self._native_client.begin_activation(
                 request.project_id,
@@ -478,9 +530,12 @@ class NativeActivationTransport:
                 list(request.input_data),
                 request.display_parent_correlation_id,
                 request.requires_confirmation,
+                **extra,
             )
         except Exception as error:
             raise _native_activation_error(error) from error
+        spend_max_output_tokens = getattr(response, "spend_max_output_tokens", None)
+        error_data = getattr(response, "error_data", None)
         return ActivationDecision(
             kind=ActivationDecisionKind(response.kind),
             activation_id=response.activation_id,
@@ -498,6 +553,18 @@ class NativeActivationTransport:
                 else None
             ),
             policy_reason=getattr(response, "policy_reason", "") or "",
+            spend=(
+                ActivationSpendReceipt(
+                    max_output_tokens=int(spend_max_output_tokens),
+                    reservation_micros=int(
+                        getattr(response, "spend_reservation_micros", 0) or 0
+                    ),
+                )
+                if spend_max_output_tokens is not None
+                else None
+            ),
+            error_code=getattr(response, "error_code", "") or "",
+            error_data=bytes(error_data) if error_data is not None else None,
             # The native decision names the recorded error code in its message.
             failure_code=response.message if response.kind == "UNKNOWN_OUTCOME" else "",
             failure_data=(
@@ -588,7 +655,21 @@ class NativeActivationTransport:
         external_outcome_certainty: str,
         evidence: tuple[ActivationEvidence, ...],
         latency_ms: int = 0,
+        usage: ActivationUsage | None = None,
     ) -> ActivationFailureReceipt:
+        # Usage goes by keyword and only when a failed model call has it, so
+        # every other failure calls the native client exactly as before.
+        extra: dict[str, Any] = {}
+        if usage is not None:
+            extra["usage"] = (
+                int(usage.tokens_in),
+                int(usage.tokens_out),
+                float(usage.cost_usd),
+                int(usage.latency_ms),
+                usage.provider,
+                usage.model,
+                int(usage.cached_tokens),
+            )
         try:
             response = await self._native_client.fail_activation(
                 project_id,
@@ -602,6 +683,7 @@ class NativeActivationTransport:
                 external_outcome_certainty,
                 [(item.evidence_type, list(item.payload), list(item.sha256)) for item in evidence],
                 latency_ms,
+                **extra,
             )
         except Exception as error:
             raise _native_activation_error(error) from error
@@ -886,8 +968,13 @@ class ActivationClient:
         external_outcome_certainty: str = "UNKNOWN",
         evidence: tuple[ActivationEvidence, ...] = (),
         latency_ms: int = 0,
+        usage: ActivationUsage | None = None,
     ) -> ActivationFailureReceipt:
-        """Commit one fenced failure and validate the returned authority."""
+        """Commit one fenced failure and validate the returned authority.
+
+        ``usage`` is what a failed model call billed, when the provider
+        reported it, so a run's cost cap counts it; None otherwise.
+        """
 
         receipt = await self._transport.fail(
             project_id=request.project_id,
@@ -901,6 +988,7 @@ class ActivationClient:
             external_outcome_certainty=external_outcome_certainty,
             evidence=evidence,
             latency_ms=latency_ms,
+            usage=usage,
         )
         if receipt.activation_id != decision.activation_id or receipt.attempt != decision.attempt:
             raise ActivationError(
@@ -934,6 +1022,7 @@ class ActivationClient:
         completion_usage: Callable[[T], ActivationUsage] | None = None,
         completion_evidence: Callable[[T], tuple[ActivationEvidence, ...]] | None = None,
         failure_evidence: Callable[[Exception], tuple[ActivationEvidence, ...]] | None = None,
+        failure_usage: Callable[[Exception], ActivationUsage | None] | None = None,
         failure_is_result: bool = False,
     ) -> tuple[T, ActivationDecision | ActivationCompletionReceipt]:
         """Execute or replay one activation, returning only after durable acceptance.
@@ -1002,7 +1091,15 @@ class ActivationClient:
                         # The caller acts on this failure, so it must not be
                         # replaced by a later attempt's outcome.
                         and not failure_is_result
-                        and not isinstance(user_error, (ToolCannotPauseError, _ModelInputError))
+                        and not isinstance(
+                            user_error,
+                            (
+                                ToolCannotPauseError,
+                                _ModelInputError,
+                                RunCostCapError,
+                                UnpricedModelError,
+                            ),
+                        )
                         and (max_attempts is None or decision.attempt < max_attempts)
                     )
                     error_data = json.dumps(
@@ -1017,6 +1114,10 @@ class ActivationClient:
                         isinstance(user_error, ToolCannotPauseError)
                         or bool(getattr(user_error, "_agnt5_checkpoint_failure", False))
                     )
+                    failed_latency_ms = latency_ms()
+                    usage = failure_usage(user_error) if failure_usage is not None else None
+                    if usage is not None:
+                        usage = replace(usage, latency_ms=failed_latency_ms)
                     receipt = await self.fail(
                         request,
                         decision,
@@ -1025,7 +1126,8 @@ class ActivationClient:
                         retryable=retryable,
                         external_outcome_certainty=failure_external_outcome_certainty,
                         evidence=failure_evidence(user_error) if failure_evidence is not None else (),
-                        latency_ms=latency_ms(),
+                        latency_ms=failed_latency_ms,
+                        usage=usage,
                     )
                     if on_failed is not None:
                         on_failed(decision, receipt, user_error)
@@ -1066,6 +1168,7 @@ def activation_request_from_context(
     display_name: str = "",
     input_data: Any = None,
     requires_confirmation: bool = False,
+    model_bounds: ModelCallBounds | None = None,
 ) -> BeginActivationRequest:
     """Build one journal-bound request from negotiated worker context authority."""
 
@@ -1127,6 +1230,7 @@ def activation_request_from_context(
         input_data=encode_activation_input(input_data),
         display_parent_correlation_id=current_display_parent_correlation_id(),
         requires_confirmation=requires_confirmation,
+        model_bounds=model_bounds,
     )
 
 
@@ -1428,6 +1532,50 @@ def policy_denial(request: BeginActivationRequest, decision: ActivationDecision)
     )
 
 
+RUN_COST_CAP = "run_cost_cap"
+UNPRICED_MODEL = "unpriced_model"
+
+
+def _cost_cap_refusal(decision: ActivationDecision) -> RunCostCapError | UnpricedModelError | None:
+    """The error for a model call a run with a cost cap refused, or None.
+
+    ``run_cost_cap`` is a call that would pass the cap; ``unpriced_model`` is
+    a call to a model the runtime can't price, so it can't reserve it. The
+    runtime records the refusal, so every retry of the step gets the same
+    answer with the same data, and the error is the same each time.
+    """
+
+    if decision.kind is not ActivationDecisionKind.UNKNOWN_OUTCOME or decision.error_code not in {
+        RUN_COST_CAP,
+        UNPRICED_MODEL,
+    }:
+        return None
+    try:
+        data = json.loads((decision.error_data or b"{}").decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+
+    if decision.error_code == UNPRICED_MODEL:
+        return UnpricedModelError(
+            provider=str(data.get("provider") or ""),
+            model=str(data.get("model") or ""),
+        )
+
+    def micros(name: str) -> int:
+        try:
+            return int(data.get(name) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    return RunCostCapError(
+        cap_micros=micros("cap_micros"),
+        spent_micros=micros("spent_micros"),
+        reservation_micros=micros("reservation_micros"),
+    )
+
+
 def _recorded_failure(decision: ActivationDecision, error_code: str) -> _RecordedError | None:
     """The error the work itself raised on an earlier attempt, if that is what
     this decision reports.
@@ -1462,7 +1610,12 @@ def _recorded_failure(decision: ActivationDecision, error_code: str) -> _Recorde
     return _RecordedError(data["message"], error_type=str(data.get("type") or ""))
 
 
-def _decision_error(decision: ActivationDecision) -> ActivationError:
+def _decision_error(
+    decision: ActivationDecision,
+) -> ActivationError | RunCostCapError | UnpricedModelError:
+    refused = _cost_cap_refusal(decision)
+    if refused is not None:
+        return refused
     codes = {
         ActivationDecisionKind.WAIT: ActivationErrorCode.CONTENDED,
         ActivationDecisionKind.CONFLICT: ActivationErrorCode.NON_DETERMINISTIC_REPLAY,

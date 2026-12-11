@@ -23,7 +23,10 @@ from ..exceptions import (
     AgentInstancesUnavailableError,
     InvalidTimerError,
     TimerAlreadyTakenError,
+    TimerLimitError,
     TimerNotFoundError,
+    TimerTooFarError,
+    TimerTooLargeError,
 )
 
 __all__ = ["Timer", "TimerState"]
@@ -138,9 +141,22 @@ _CANCEL_OUTCOMES = frozenset(
 
 def _raise_refusal(code: str, error: BaseException) -> None:
     """Raise the typed error for a refusal. ``code`` and whether it can be
-    retried are sdk-core's, as the native client passed them."""
+    retried are sdk-core's, as the native client passed them, and so are the
+    numbers a timer limit's refusal names."""
     message = str(error.args[1]) if len(error.args) > 1 else str(error)
     retryable = bool(error.args[2]) if len(error.args) > 2 else False
+    refusal = error.args[3] if len(error.args) > 3 and error.args[3] else {}
+    if code == "TIMER_TOO_FAR":
+        raise TimerTooFarError(
+            _from_ns(int(refusal.get("due_at_ns", 0))),
+            timedelta(milliseconds=int(refusal.get("longest_delay_ms", 0))),
+        ) from error
+    if code == "TIMER_LIMIT_REACHED":
+        raise TimerLimitError(int(refusal.get("limit", 0))) from error
+    if code == "TIMER_TOO_LARGE":
+        raise TimerTooLargeError(
+            int(refusal.get("size_bytes", 0)), int(refusal.get("limit_bytes", 0))
+        ) from error
     if code == "STALE_AUTHORITY":
         raise ActivationError(ActivationErrorCode.STALE_AUTHORITY, message) from error
     if code in _INVALID_CODES:
@@ -262,7 +278,9 @@ class _RunTimers(_InstanceSteps):
     ) -> Timer:
         """Set a timer on this run's instance, in this run's thread.
 
-        It is due ``delay`` after the runtime accepts it. When it is due, an
+        It is due ``delay`` after the runtime accepts it, and at least a
+        minute after: a shorter delay is moved up to a minute, and the
+        returned timer's ``due_at`` shows when it is due. When it is due, an
         event with ``content`` as its data starts a run of the instance:
         a string becomes ``{"message": content}``. ``key`` names the timer
         within the instance; without one, the step that sets it names it, so
@@ -274,6 +292,10 @@ class _RunTimers(_InstanceSteps):
         Raises:
             ValueError: ``delay`` is negative, or ``key`` is empty.
             InvalidTimerError: the runtime refused the key or thread.
+            TimerTooFarError: ``delay`` is past the longest delay, 400 days.
+            TimerLimitError: the instance already has its pending limit, 100
+                timers, pending, and ``key`` names none of them.
+            TimerTooLargeError: ``content`` is over the content limit, 16 KiB.
             AgentEventError: the runtime couldn't take the request now;
                 ``retryable`` says whether the same call can succeed later.
             AgentInstancesUnavailableError: this run isn't an agent instance's
