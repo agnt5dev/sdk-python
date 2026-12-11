@@ -22,6 +22,7 @@ Example:
     ctx.user.state.set("theme", "dark")
 """
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -498,6 +499,10 @@ class _InstanceSession:
     what this one did: the next change carries the pending reads, and
     otherwise they are kept in one call before the run's next activation or
     its end.
+
+    Reads taken off the queue stay owed until the keep or change carrying
+    them returns, so a gathered task reaching its own activation meanwhile
+    waits for that call, and keeps the reads itself if the call failed.
     """
 
     def __init__(self, worker: Any, run_id: str, metadata: Dict[str, str]) -> None:
@@ -508,6 +513,8 @@ class _InstanceSession:
         self.starting_version: Optional[int] = None
         self._pending: List[Tuple[str, bytes]] = []
         self._pending_bytes = 0
+        # Calls carrying reads that haven't returned yet.
+        self._in_flight: "set[asyncio.Future[None]]" = set()
 
     def note_offset(self, offset: Any) -> None:
         self.min_offset = max(self.min_offset, int(offset or 0))
@@ -527,6 +534,18 @@ class _InstanceSession:
             await self.flush()
         return self.take_reads()
 
+    def carrying(self) -> "asyncio.Future[None]":
+        """Mark a call carrying reads as in flight; pass the result to ``landed``."""
+        call: "asyncio.Future[None]" = asyncio.get_running_loop().create_future()
+        self._in_flight.add(call)
+        return call
+
+    def landed(self, call: "asyncio.Future[None]") -> None:
+        """The call returned: its reads are kept, or were put back."""
+        self._in_flight.discard(call)
+        if not call.done():
+            call.set_result(None)
+
     def put_back(self, reads: List[Tuple[str, bytes]]) -> None:
         # Not known to be kept: keeping a read twice is harmless, losing one
         # isn't.
@@ -542,17 +561,27 @@ class _InstanceSession:
         self._pending_bytes += size
 
     async def flush(self) -> None:
-        reads = self.take_reads()
-        if not reads:
-            return
-        try:
-            offset = await self.worker.keep_instance_state_reads_async(
-                self.run_id, self.metadata, reads
-            )
-        except Exception as error:
-            self.put_back(reads)
-            _raise_native(error)
-        self.note_offset(offset)
+        """Return once every read this attempt made is in the journal."""
+        while True:
+            reads = self.take_reads()
+            if reads:
+                call = self.carrying()
+                try:
+                    offset = await self.worker.keep_instance_state_reads_async(
+                        self.run_id, self.metadata, reads
+                    )
+                except Exception as error:
+                    self.put_back(reads)
+                    _raise_native(error)
+                finally:
+                    self.landed(call)
+                self.note_offset(offset)
+                continue
+            if not self._in_flight:
+                return
+            # Another task's keep or change holds reads; a failed one puts
+            # them back, and the next pass keeps them.
+            await asyncio.wait(list(self._in_flight))
 
 
 # The live session of each run's attempt on this worker, so the activation
@@ -651,25 +680,29 @@ class _InstanceState:
         model_proposed, tool_step = enclosing_model_tool_step()
         session = self._session
         reads = await session.reads_for_change(len(key.encode("utf-8")) + size)
+        call = session.carrying()
         try:
-            answer = await worker.change_instance_state_async(
-                session.run_id,
-                session.metadata,
-                op,
-                key,
-                step_key,
-                tool_step=tool_step,
-                model_proposed=model_proposed,
-                reads=reads,
-                **fields,
-            )
-        except Exception as error:
-            session.put_back(reads)
-            _raise_native(error)
-        offset = int(answer.offset or 0)
-        if not offset:
-            # Refused before it reached the journal, so its reads didn't either.
-            session.put_back(reads)
+            try:
+                answer = await worker.change_instance_state_async(
+                    session.run_id,
+                    session.metadata,
+                    op,
+                    key,
+                    step_key,
+                    tool_step=tool_step,
+                    model_proposed=model_proposed,
+                    reads=reads,
+                    **fields,
+                )
+            except Exception as error:
+                session.put_back(reads)
+                _raise_native(error)
+            offset = int(answer.offset or 0)
+            if not offset:
+                # Refused before it reached the journal, so its reads didn't either.
+                session.put_back(reads)
+        finally:
+            session.landed(call)
         session.note_offset(offset)
         outcome = answer.outcome
         if outcome in ("applied", "unchanged"):
@@ -779,7 +812,9 @@ class _InstanceState:
         answer = await self._change(
             "set",
             key,
-            (encoded.decode("utf-8"), bool(ephemeral), expect_version),
+            # The parsed value, not its encoding, so a retry that builds the
+            # same object with its keys in another order keeps its step key.
+            (json.loads(encoded), bool(ephemeral), expect_version),
             size=len(encoded),
             value=encoded,
             ephemeral=bool(ephemeral),

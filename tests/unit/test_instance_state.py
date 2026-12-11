@@ -702,6 +702,118 @@ async def test_a_timer_isnt_set_when_the_reads_before_it_cant_be_kept(
     assert state_engine.changes[-1]["reads"] == ["state:get:notes:0"]
 
 
+async def test_a_keep_waits_for_another_tasks_keep_still_in_flight(instance_context, state_engine):
+    # Two gathered tasks: one keeps the run's reads and is still waiting for
+    # the runtime when the other reaches its own activation. The second must
+    # not go on until the first keep is in the journal.
+    from agnt5.state import keep_pending_reads
+
+    ctx = instance_context()
+    original_keep = state_engine.keep_instance_state_reads_async
+    release = asyncio.Event()
+    entered = asyncio.Event()
+    order: list = []
+
+    async def keep(run_id, metadata, reads):
+        entered.set()
+        await release.wait()
+        order.append(("kept", [read_id for read_id, _ in reads]))
+        return await original_keep(run_id, metadata, reads)
+
+    ctx._worker.keep_instance_state_reads_async = keep
+    await ctx.state.get("notes")
+
+    first = asyncio.ensure_future(keep_pending_reads(RUN_ID))
+    await entered.wait()
+
+    async def second_activation() -> None:
+        await keep_pending_reads(RUN_ID)
+        order.append(("second activation", None))
+
+    second = asyncio.ensure_future(second_activation())
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert order == []
+    release.set()
+    await asyncio.gather(first, second)
+    assert order == [("kept", ["state:get:notes:0"]), ("second activation", None)]
+
+
+async def test_a_keep_waits_for_a_change_still_carrying_the_reads(instance_context, state_engine):
+    from agnt5.state import keep_pending_reads
+
+    ctx = instance_context()
+    original_change = state_engine.change_instance_state_async
+    release = asyncio.Event()
+    entered = asyncio.Event()
+    order: list = []
+
+    async def change(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        order.append(("change", kwargs.get("reads") and [i for i, _ in kwargs["reads"]]))
+        return await original_change(*args, **kwargs)
+
+    ctx._worker.change_instance_state_async = change
+    await ctx.state.get("notes")
+    setting = asyncio.ensure_future(ctx.state.set("notes", "one"))
+    await entered.wait()
+
+    async def activation() -> None:
+        await keep_pending_reads(RUN_ID)
+        order.append(("activation", None))
+
+    other = asyncio.ensure_future(activation())
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert order == []
+    release.set()
+    await asyncio.gather(setting, other)
+    assert order == [("change", ["state:get:notes:0"]), ("activation", None)]
+
+
+async def test_reads_a_failed_keep_puts_back_are_kept_by_the_task_waiting_on_it(
+    instance_context, state_engine
+):
+    from agnt5.state import keep_pending_reads
+
+    ctx = instance_context()
+    original_keep = state_engine.keep_instance_state_reads_async
+    release = asyncio.Event()
+    calls: list = []
+
+    async def keep(run_id, metadata, reads):
+        calls.append([read_id for read_id, _ in reads])
+        if len(calls) == 1:
+            await release.wait()
+            raise InstanceStateError("SERVICE_UNAVAILABLE", "the engine is unavailable", True)
+        return await original_keep(run_id, metadata, reads)
+
+    ctx._worker.keep_instance_state_reads_async = keep
+    await ctx.state.get("notes")
+    first = asyncio.ensure_future(keep_pending_reads(RUN_ID))
+    await asyncio.sleep(0)
+    second = asyncio.ensure_future(keep_pending_reads(RUN_ID))
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(AgentInstanceError):
+        await first
+    await second
+    assert calls == [["state:get:notes:0"], ["state:get:notes:0"]]
+
+
+async def test_a_retried_set_of_the_same_object_in_another_key_order_keeps_its_step(
+    instance_context, state_engine
+):
+    first = instance_context()
+    await first.state.set("prefs", {"tone": "short", "lang": "en"})
+    second = instance_context()
+    await second.state.set("prefs", {"lang": "en", "tone": "short"})
+
+    assert state_engine.changes[0]["step_key"] == state_engine.changes[1]["step_key"]
+    assert state_engine.state_version == 1
+
+
 # -- Native failures -----------------------------------------------------------
 
 
