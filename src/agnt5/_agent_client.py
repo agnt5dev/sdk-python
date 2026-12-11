@@ -4,6 +4,7 @@
 instances and ``.user(user_id)`` a ``user`` agent's instance for that user.
 Getting a handle sends nothing; ``send`` adds an event to the instance's
 inbox and returns once the gateway has accepted it, without waiting for a run.
+``.state`` reads and changes the instance's durable state.
 
 The sync and async handles share everything but the HTTP call: the request
 is built and the answer read in ``_InstanceHandle``, so the two can't drift.
@@ -11,9 +12,11 @@ is built and the answer read in ``_InstanceHandle``, so the two can't drift.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar
+from datetime import datetime
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Optional, Union
 from urllib.parse import quote, urljoin
 from uuid import uuid4
 
@@ -24,7 +27,10 @@ from .exceptions import (
     AgentInstanceError,
     AgentInstancesUnavailableError,
     KeyKindMismatchError,
+    StateConflictError,
+    StateRefusedError,
 )
+from .state import StateChange, StateEntry, StateKeyInfo, StateVersion, _encode
 
 if TYPE_CHECKING:
     from .client import AsyncClient, Client
@@ -37,6 +43,8 @@ __all__ = [
     "AsyncAgentInstanceProxy",
     "AsyncAgentProxy",
     "AsyncAgentUserProxy",
+    "AsyncInstanceStateStore",
+    "InstanceStateStore",
 ]
 
 
@@ -86,7 +94,9 @@ def _body(content: str | Mapping[str, Any]) -> Any:
     raise TypeError(f"content must be a string or a mapping, not {type(content).__name__}")
 
 
-def _refusal(response: httpx.Response, agent: str, key: str) -> AgentInstanceError:
+def _refusal(
+    response: httpx.Response, agent: str, key: str, what: str = "the event"
+) -> AgentInstanceError:
     status = response.status_code
     try:
         body = response.json()
@@ -108,7 +118,7 @@ def _refusal(response: httpx.Response, agent: str, key: str) -> AgentInstanceErr
         # why, such as COMPONENT_NOT_FOUND for an agent it doesn't know.
         return AgentInstancesUnavailableError("unsupported_runtime")
 
-    message = f"The gateway refused the event for agent {agent!r}, key {key!r}, with HTTP {status}"
+    message = f"The gateway refused {what} for agent {agent!r}, key {key!r}, with HTTP {status}"
     if error:
         message = f"{message}: {error}"
     return AgentInstanceError(message, code=code, retryable=status >= 500 or status == 429)
@@ -148,6 +158,347 @@ class _InstanceHandle:
         if response.is_success:
             return AcceptedEvent(event_id=response.json()["event_id"])
         raise _refusal(response, self._name, self._key)
+
+
+ExpectVersion = Union[int, Literal["new"]]
+
+
+def _expected(expect_version: Any, *, allow_new: bool) -> Any:
+    # Required on every change from outside a run, so None is no answer.
+    if allow_new and expect_version == "new":
+        return "new"
+    if isinstance(expect_version, bool) or not isinstance(expect_version, int):
+        allowed = 'an int or "new"' if allow_new else "an int"
+        raise TypeError(f"expect_version must be {allowed}, not {expect_version!r}")
+    if expect_version < 0:
+        raise ValueError(f"expect_version must not be negative, got {expect_version}")
+    return expect_version
+
+
+def _edit_id(edit_id: Any) -> str:
+    if not isinstance(edit_id, str):
+        raise TypeError(f"edit_id must be a string, not {type(edit_id).__name__}")
+    if not edit_id.strip():
+        raise ValueError("edit_id must not be empty")
+    return edit_id
+
+
+def _entry(body: Mapping[str, Any]) -> StateEntry:
+    # The store holds durable values only, so none is ephemeral.
+    return StateEntry(
+        key=body["key"],
+        value=body.get("value"),
+        version=body.get("version"),
+        label=body.get("label") or "unknown",
+        ephemeral=False,
+        named_key=body.get("named_key"),
+    )
+
+
+def _created_at(text: str) -> datetime:
+    # fromisoformat reads "Z" only from Python 3.11 on.
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    return datetime.fromisoformat(text)
+
+
+@dataclass(frozen=True)
+class _Request:
+    method: str
+    url: str
+    headers: dict[str, str]
+    params: Optional[dict[str, str]] = None
+    content: Optional[bytes] = None
+
+
+class _StateRoutes:
+    """Everything the state store does but the HTTP call, for both clients."""
+
+    def __init__(self, handle: _InstanceHandle) -> None:
+        self._handle = handle
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Optional[dict[str, str]] = None,
+        body: Optional[dict[str, Any]] = None,
+        value: Optional[bytes] = None,
+    ) -> _Request:
+        handle = self._handle
+        base = f"v1/agents/{handle._name}/{handle._route}/{_segment(handle._key)}/state"
+        headers = handle._client._build_headers(include_ambient_deployment_id=False)
+        content = None
+        if body is not None:
+            content = json.dumps(body, separators=(",", ":")).encode("utf-8")
+            if value is not None:
+                # The value is already JSON, encoded strictly by the caller.
+                content = content[:-1] + b',"value":' + value + b"}"
+            headers["Content-Type"] = "application/json"
+        return _Request(
+            method=method,
+            url=urljoin(handle._client.gateway_url + "/", base + path),
+            headers=headers,
+            params=params,
+            content=content,
+        )
+
+    def get_entry(self, key: str) -> _Request:
+        return self._request("GET", "/value", params={"key": key})
+
+    def get_all(self, prefix: str) -> _Request:
+        return self._request("GET", "", params={"prefix": prefix})
+
+    def set(self, key: str, value: Any, expect_version: Any, edit_id: Any, cause: Any) -> _Request:
+        body = {
+            "key": key,
+            "expect_version": _expected(expect_version, allow_new=True),
+            "edit_id": _edit_id(edit_id),
+            "cause": cause,
+        }
+        # Encoded as a run's set encodes it, so a value JSON can't carry, such
+        # as NaN, is refused here rather than sent.
+        return self._request("PUT", "/value", body=body, value=_encode(key, value))
+
+    def delete(self, key: str, expect_version: Any, edit_id: Any, cause: Any) -> _Request:
+        body = {
+            "key": key,
+            "expect_version": _expected(expect_version, allow_new=False),
+            "edit_id": _edit_id(edit_id),
+            "cause": cause,
+        }
+        return self._request("DELETE", "/value", body=body)
+
+    def history(
+        self, key: Optional[str], run: Optional[str], limit: int, before: Optional[int]
+    ) -> _Request:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError(f"limit must be a positive int, got {limit!r}")
+        params = {"limit": str(limit)}
+        if key is not None:
+            params["key"] = key
+        if run is not None:
+            params["run"] = run
+        if before is not None:
+            params["before"] = str(before)
+        return self._request("GET", "/history", params=params)
+
+    # -- answers ----------------------------------------------------------------
+
+    def _body(self, response: httpx.Response) -> dict[str, Any]:
+        if response.is_success:
+            return response.json()
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        body = body if isinstance(body, dict) else {}
+        code = body.get("error_code")
+        message = str(body.get("error") or f"HTTP {response.status_code}")
+        if response.status_code == 409 and code == "STATE_CONFLICT":
+            raise StateConflictError(
+                message,
+                reason=str(body.get("reason") or "stale_version"),
+                key=body.get("key"),
+                current_version=body.get("current_version"),
+            )
+        if response.status_code == 422 and code == "STATE_REFUSED":
+            raise StateRefusedError(
+                message,
+                reason=str(body.get("reason") or "refused"),
+                key=body.get("key"),
+                limit=body.get("limit"),
+            )
+        if code == "INSTANCE_STATE_NOT_ENABLED":
+            raise AgentInstancesUnavailableError(
+                "unsupported_runtime",
+                "The runtime doesn't serve durable state for this project: it is turned off "
+                "there, or the runtime is older than this SDK.",
+            )
+        raise _refusal(response, self._handle._name, self._handle._key, "the state request")
+
+    def entry(self, response: httpx.Response) -> Optional[StateEntry]:
+        entry = self._body(response).get("entry")
+        return None if entry is None else _entry(entry)
+
+    def all(self, response: httpx.Response) -> dict[str, StateEntry]:
+        return {
+            entry["key"]: _entry(entry) for entry in self._body(response).get("entries") or []
+        }
+
+    def infos(self, response: httpx.Response) -> list[StateKeyInfo]:
+        return [
+            StateKeyInfo(
+                key=entry["key"],
+                size=int(entry.get("size") or 0),
+                version=entry.get("version"),
+                label=entry.get("label") or "unknown",
+                ephemeral=False,
+            )
+            for entry in self._body(response).get("entries") or []
+        ]
+
+    def change(self, response: httpx.Response) -> StateChange:
+        body = self._body(response)
+        return StateChange(
+            state_version=int(body["state_version"]),
+            value_version=body.get("value_version"),
+            changed=body.get("outcome") == "applied",
+        )
+
+    def versions(self, response: httpx.Response) -> list[StateVersion]:
+        return [
+            StateVersion(
+                number=int(version["number"]),
+                keys=tuple(version.get("keys") or ()),
+                actor=str(version.get("actor") or ""),
+                cause=version.get("cause") or "",
+                created_at=_created_at(version["created_at"]),
+                edit_id=version.get("edit_id"),
+                model_proposed=bool(version.get("model_proposed")),
+            )
+            for version in self._body(response).get("versions") or []
+        ]
+
+
+class InstanceStateStore:
+    """An instance's durable state, from your backend through ``Client`` (preview).
+
+    Sees durable values only, never a run's ephemeral ones. Every change
+    names the value version it read as ``expect_version`` and carries an
+    ``edit_id``: a retry with the same id returns the first result, and a
+    stale version raises ``StateConflictError``.
+    """
+
+    def __init__(self, handle: AgentInstanceProxy) -> None:
+        self._routes = _StateRoutes(handle)
+        self._http = handle._client
+
+    def _send(self, request: _Request) -> httpx.Response:
+        return self._http._client.request(
+            request.method,
+            request.url,
+            params=request.params,
+            content=request.content,
+            headers=request.headers,
+        )
+
+    def get_entry(self, key: str) -> Optional[StateEntry]:
+        """The current value with its value version and label, or ``None``."""
+        return self._routes.entry(self._send(self._routes.get_entry(key)))
+
+    def get_all(self, *, prefix: str = "") -> dict[str, StateEntry]:
+        """Every durable value under ``prefix``, by key."""
+        return self._routes.all(self._send(self._routes.get_all(prefix)))
+
+    def entries(self, prefix: str = "") -> list[StateKeyInfo]:
+        """Every key under ``prefix`` with its size, value version and label."""
+        return self._routes.infos(self._send(self._routes.get_all(prefix)))
+
+    def set(
+        self,
+        key: str,
+        value: Any,
+        *,
+        expect_version: ExpectVersion,
+        edit_id: str,
+        cause: Optional[str] = None,
+    ) -> StateChange:
+        """Set ``key`` to ``value`` if its value version is still ``expect_version``.
+
+        ``expect_version="new"`` creates the key only if it has no value.
+
+        Raises:
+            StateConflictError: The value changed since that version.
+            StateRefusedError: A rule or limit refused it, or ``edit_id`` was
+                used for a different change.
+        """
+        return self._routes.change(
+            self._send(self._routes.set(key, value, expect_version, edit_id, cause))
+        )
+
+    def delete(
+        self, key: str, *, expect_version: int, edit_id: str, cause: Optional[str] = None
+    ) -> StateChange:
+        """Delete ``key`` if its value version is still ``expect_version``."""
+        return self._routes.change(
+            self._send(self._routes.delete(key, expect_version, edit_id, cause))
+        )
+
+    def history(
+        self,
+        key: Optional[str] = None,
+        *,
+        run: Optional[str] = None,
+        limit: int = 50,
+        before: Optional[int] = None,
+    ) -> list[StateVersion]:
+        """The change log, newest first: every change, or those to ``key``, or
+        those run ``run`` made, before state version ``before``."""
+        return self._routes.versions(self._send(self._routes.history(key, run, limit, before)))
+
+
+class AsyncInstanceStateStore:
+    """An instance's durable state, through ``AsyncClient``, as ``InstanceStateStore``."""
+
+    def __init__(self, handle: AsyncAgentInstanceProxy) -> None:
+        self._routes = _StateRoutes(handle)
+        self._http = handle._client
+
+    async def _send(self, request: _Request) -> httpx.Response:
+        http = await self._http._ensure_client()
+        return await http.request(
+            request.method,
+            request.url,
+            params=request.params,
+            content=request.content,
+            headers=request.headers,
+        )
+
+    async def get_entry(self, key: str) -> Optional[StateEntry]:
+        """As ``InstanceStateStore.get_entry``."""
+        return self._routes.entry(await self._send(self._routes.get_entry(key)))
+
+    async def get_all(self, *, prefix: str = "") -> dict[str, StateEntry]:
+        """As ``InstanceStateStore.get_all``."""
+        return self._routes.all(await self._send(self._routes.get_all(prefix)))
+
+    async def entries(self, prefix: str = "") -> list[StateKeyInfo]:
+        """As ``InstanceStateStore.entries``."""
+        return self._routes.infos(await self._send(self._routes.get_all(prefix)))
+
+    async def set(
+        self,
+        key: str,
+        value: Any,
+        *,
+        expect_version: ExpectVersion,
+        edit_id: str,
+        cause: Optional[str] = None,
+    ) -> StateChange:
+        """As ``InstanceStateStore.set``."""
+        request = self._routes.set(key, value, expect_version, edit_id, cause)
+        return self._routes.change(await self._send(request))
+
+    async def delete(
+        self, key: str, *, expect_version: int, edit_id: str, cause: Optional[str] = None
+    ) -> StateChange:
+        """As ``InstanceStateStore.delete``."""
+        request = self._routes.delete(key, expect_version, edit_id, cause)
+        return self._routes.change(await self._send(request))
+
+    async def history(
+        self,
+        key: Optional[str] = None,
+        *,
+        run: Optional[str] = None,
+        limit: int = 50,
+        before: Optional[int] = None,
+    ) -> list[StateVersion]:
+        """As ``InstanceStateStore.history``."""
+        request = self._routes.history(key, run, limit, before)
+        return self._routes.versions(await self._send(request))
 
 
 class AgentProxy:
@@ -218,6 +569,11 @@ class AgentInstanceProxy(_InstanceHandle):
         url, headers, body = self._request_parts(content, thread_id, idempotency_key)
         return self._accepted(self._client._client.post(url, json=body, headers=headers))
 
+    @property
+    def state(self) -> InstanceStateStore:
+        """The instance's durable state (preview). Getting it sends nothing."""
+        return InstanceStateStore(self)
+
 
 class AgentUserProxy(AgentInstanceProxy):
     """A ``user`` agent's instance for one user, through ``Client``."""
@@ -260,6 +616,11 @@ class AsyncAgentInstanceProxy(_InstanceHandle):
         url, headers, body = self._request_parts(content, thread_id, idempotency_key)
         http = await self._client._ensure_client()
         return self._accepted(await http.post(url, json=body, headers=headers))
+
+    @property
+    def state(self) -> AsyncInstanceStateStore:
+        """The instance's durable state (preview). Getting it sends nothing."""
+        return AsyncInstanceStateStore(self)
 
 
 class AsyncAgentUserProxy(AsyncAgentInstanceProxy):
