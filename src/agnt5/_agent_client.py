@@ -12,17 +12,16 @@ is built and the answer read in ``_InstanceHandle``, so the two can't drift.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, ClassVar, Optional, get_args
+from typing import TYPE_CHECKING, Any, ClassVar
 from urllib.parse import quote, urljoin
 from uuid import uuid4
 
 import httpx
 
-from .agent.crons import Cron, MissedFire
+from .agent.crons import Cron, MissedFire, _check_cron_arguments, _non_empty
 from .exceptions import (
     _INSTANCES_UNAVAILABLE_CODES,
     AgentInstanceError,
@@ -166,26 +165,11 @@ class _InstanceHandle:
         raise _refusal(response, self._name, self._key)
 
 
-_MISSED_FIRES = frozenset(get_args(MissedFire))
-
-# Python before 3.11 reads neither a trailing "Z" nor more than six digits of
-# a second's fraction, and the gateway may send either.
-_INSTANT = re.compile(r"^(?P<base>[^.]+?)(?:\.(?P<fraction>\d+))?(?P<zone>Z|[+-]\d{2}:\d{2})?$")
-
-
-def _instant(value: Any) -> Optional[datetime]:
+def _instant(value: Any) -> datetime | None:
     """An RFC 3339 instant from the gateway, in UTC; ``None`` stays ``None``."""
     if value is None:
         return None
-    match = _INSTANT.match(str(value))
-    if match is None:
-        raise ValueError(f"not an RFC 3339 instant: {value!r}")
-    text = match["base"]
-    if match["fraction"]:
-        text += "." + match["fraction"][:6].ljust(6, "0")
-    zone = match["zone"]
-    text += "+00:00" if zone in (None, "Z") else zone
-    return datetime.fromisoformat(text).astimezone(timezone.utc)
+    return datetime.fromisoformat(str(value)).astimezone(timezone.utc)
 
 
 def _cron_from_json(body: Mapping[str, Any]) -> Cron:
@@ -205,11 +189,7 @@ def _cron_from_json(body: Mapping[str, Any]) -> Cron:
 
 
 def _cron_key(key: Any) -> str:
-    if not isinstance(key, str):
-        raise TypeError(f"key must be a string, not {type(key).__name__}")
-    if not key:
-        raise ValueError("key must not be empty")
-    return key
+    return _non_empty(key, "key")
 
 
 class _CronsHandle:
@@ -218,7 +198,7 @@ class _CronsHandle:
     def __init__(self, instance: _InstanceHandle) -> None:
         self._instance = instance
 
-    def _url(self, cron_key: Optional[str] = None) -> str:
+    def _url(self, cron_key: str | None = None) -> str:
         instance = self._instance
         path = f"v1/agents/{instance._name}/{instance._route}/{_segment(instance._key)}/crons"
         if cron_key is not None:
@@ -241,14 +221,7 @@ class _CronsHandle:
         idempotency_key: str | None,
     ) -> tuple[str, dict[str, str], dict[str, Any]]:
         """The URL, headers and JSON body of one ``set``."""
-        _cron_key(key)
-        for name, value in (("cron", cron), ("timezone", timezone)):
-            if not isinstance(value, str):
-                raise TypeError(f"{name} must be a string, not {type(value).__name__}")
-        if thread_id is not None and (not isinstance(thread_id, str) or not thread_id):
-            raise ValueError("thread_id must be a non-empty string or None")
-        if missed not in _MISSED_FIRES:
-            raise ValueError(f'missed must be "fire_once" or "skip", not {missed!r}')
+        _check_cron_arguments(key, cron, timezone, thread_id, missed)
         body: dict[str, Any] = {
             "cron": cron,
             "timezone": timezone,
@@ -263,7 +236,7 @@ class _CronsHandle:
         headers["Idempotency-Key"] = idempotency_key if idempotency_key is not None else uuid4().hex
         return self._url(key), headers, body
 
-    def _refused(self, response: httpx.Response, cron_key: Optional[str]) -> AGNT5Error:
+    def _refused(self, response: httpx.Response, cron_key: str | None) -> AGNT5Error:
         body = _error_body(response)
         code = body.get("error_code")
         if code == "INVALID_CRON":
@@ -317,8 +290,8 @@ class Crons(_CronsHandle):
         Each occurrence of ``cron``, five fields read in the IANA time zone
         ``timezone``, adds an event with ``content`` as its data. A
         replacement applies from the first occurrence after it is set; setting
-        the definition a cron already has changes nothing. The instance is
-        created if it doesn't exist.
+        the definition a cron already has changes nothing. A key with no
+        instance yet gets one with the cron's first event.
 
         Args:
             key: The cron's key within the instance.

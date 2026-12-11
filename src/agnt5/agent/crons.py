@@ -152,6 +152,19 @@ def _non_empty(value: Any, argument: str) -> str:
     return value
 
 
+def _check_cron_arguments(key: Any, cron: Any, timezone: Any, thread_id: Any, missed: Any) -> None:
+    """The checks a set makes before asking the runtime, on a run and on the
+    instance handle alike."""
+    _non_empty(key, "key")
+    for argument, value in (("cron", cron), ("timezone", timezone)):
+        if not isinstance(value, str):
+            raise TypeError(f"{argument} must be a str, not {type(value).__name__}")
+    if thread_id is not None:
+        _non_empty(thread_id, "thread_id")
+    if missed not in _MISSED_FIRES:
+        raise ValueError(f'missed must be "fire_once" or "skip", not {missed!r}')
+
+
 class _RunCrons(_InstanceSteps):
     """The crons of the run's own agent instance, as ``ctx.crons``."""
 
@@ -206,15 +219,7 @@ class _RunCrons(_InstanceSteps):
                 run (``reason="not_an_instance"``), or the runtime doesn't
                 offer crons (``reason="unsupported_runtime"``).
         """
-        _non_empty(key, "key")
-        if not isinstance(cron, str):
-            raise TypeError(f"cron must be a str, not {type(cron).__name__}")
-        if not isinstance(timezone, str):
-            raise TypeError(f"timezone must be a str, not {type(timezone).__name__}")
-        if thread_id is not None:
-            _non_empty(thread_id, "thread_id")
-        if missed not in _MISSED_FIRES:
-            raise ValueError(f'missed must be "fire_once" or "skip", not {missed!r}')
+        _check_cron_arguments(key, cron, timezone, thread_id, missed)
         data = _content(content)
         encoded = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         turn = self._turn()
@@ -316,15 +321,24 @@ class _RunCrons(_InstanceSteps):
     async def list(self) -> list[Cron]:
         """The crons of this run's instance, by key.
 
-        Reads the runtime each time it is called: it isn't a recorded step.
+        A recorded step: a replay returns the crons the first call found, so
+        a run that branches on them takes the same path.
 
         Raises:
             AgentInstancesUnavailableError: as for ``set``.
         """
         turn = self._turn()
-        natives = await self._call(
-            self._ctx._worker.list_instance_crons_async(turn.run_id, self._metadata())
-        )
-        if natives is None:
+        worker = self._ctx._worker
+
+        async def call(step_key: str) -> dict:
+            natives = await self._call(
+                worker.list_instance_crons_async(turn.run_id, self._metadata())
+            )
+            if natives is None:
+                return {"refused": _NOT_ENABLED}
+            return {"crons": [_record_native(native) for native in natives]}
+
+        recorded = await self._recorded("cron_list", "list", {}, call)
+        if recorded.get("refused") == _NOT_ENABLED:
             raise _not_enabled()
-        return [_cron(_record_native(native)) for native in natives]
+        return [_cron(record) for record in recorded["crons"]]

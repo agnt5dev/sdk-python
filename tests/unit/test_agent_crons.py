@@ -521,15 +521,20 @@ async def test_list_returns_the_instances_crons(instance_turn):
     assert worker.lists[0]["metadata"]["lease_id"] == "lease-7"
 
 
-async def test_list_is_not_a_recorded_step(instance_turn):
+async def test_a_replayed_list_returns_the_recorded_crons(instance_turn):
     transport = ReplayTransport()
-    worker = FakeWorker([native_cron()])
+    first = await context(
+        FakeWorker([native_cron()]), durable=True, transport=transport
+    ).crons.list()
 
-    await context(worker, durable=True, transport=transport).crons.list()
-    await context(worker, durable=True, transport=transport).crons.list()
+    # A new attempt of the run replays the list, so a run that branches on
+    # it takes the same path, whatever the instance's crons are now.
+    later = FakeWorker([])
+    replayed = await context(later, durable=True, transport=transport).crons.list()
 
-    assert len(worker.lists) == 2
-    assert transport.outputs == {}
+    assert replayed == first
+    assert len(first) == 1
+    assert later.lists == []
 
 
 # Types and exports

@@ -9,14 +9,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
-- `ctx.crons` (preview) sets, cancels and lists recurring crons on the run's own agent instance. `await ctx.crons.set(key, *, cron, timezone, content, thread_id=None, missed="fire_once")` sets a five-field cron in an IANA time zone, or replaces the cron with that key from its next occurrence, and returns a `Cron` with its `next_occurrence_at` once it is committed. `content` as a string becomes `{"message": content}`; `thread_id` names one thread every occurrence joins, and `None` starts a new one each time; `missed`, a `MissedFire`, is `"fire_once"` or `"skip"`. `await ctx.crons.cancel(key)` returns the cron, cancelled, and `await ctx.crons.list()` returns the instance's crons by key. A set and a cancel are recorded steps, so a replay returns the first answer, refusals included, and asks nothing. In a run that isn't an instance's run they raise `AgentInstancesUnavailableError` with `reason="not_an_instance"`, and on a runtime without crons, `reason="unsupported_runtime"`.
+- `ctx.crons` (preview) sets, cancels and lists recurring crons on the run's own agent instance. `await ctx.crons.set(key, *, cron, timezone, content, thread_id=None, missed="fire_once")` sets a five-field cron in an IANA time zone, or replaces the cron with that key from its next occurrence, and returns a `Cron` with its `next_occurrence_at` once it is committed. `content` as a string becomes `{"message": content}`; `thread_id` names one thread every occurrence joins, and `None` starts a new one each time; `missed`, a `MissedFire`, is `"fire_once"` or `"skip"`. `await ctx.crons.cancel(key)` returns the cron, cancelled, and `await ctx.crons.list()` returns the instance's crons by key. A set, a cancel and a list are recorded steps, so a replay returns the first answer, refusals included, and asks nothing. In a run that isn't an instance's run they raise `AgentInstancesUnavailableError` with `reason="not_an_instance"`, and on a runtime without crons, `reason="unsupported_runtime"`.
 - `crons` on the instance handle (preview): `client.agent(name).instance(key).crons` and `.user(user_id).crons`, `Crons` on `Client` and `AsyncCrons` on `AsyncClient`, with `set(key, *, cron, timezone, content, thread_id=None, missed="fire_once", idempotency_key=None)`, `list()` and `cancel(key)`. `idempotency_key` makes a retried set take effect once; without one the SDK makes one for the call. The instance refusals map as `send`'s do.
 - Errors under `AgentEventError`, in `agnt5.exceptions` and exported from `agnt5`: `InvalidCronError` (`INVALID_CRON`, with `reason`) for an expression, time zone or key the runtime refuses; `CronLimitError` (`CRON_LIMIT_REACHED`, with `limit`); `CronTooLargeError` (`CRON_TOO_LARGE`, with `size_bytes` and `limit_bytes`); and `CronNotFoundError` (`CRON_NOT_FOUND`, with `key`) from `cancel`. None is retryable.
 - `Cron` and `MissedFire`, exported from `agnt5` and `agnt5.agent`. `Cron`'s times are in UTC.
 
 ### Changed
 
-- Requires `agnt5-sdk-core` 0.5.1, for the Engine's cron RPCs.
+- Requires `agnt5-sdk-core` 0.6.0, for the Engine's cron RPCs.
 
 ## [0.17.1] - 2026-12-10
 
