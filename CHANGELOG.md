@@ -7,8 +7,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Deprecated
+
+- `Agent.resume_from_hitl()`. A durable run resumes by replay, which the runtime does without it. It warns with a `DeprecationWarning` and will be removed in 0.20.0. Until then it continues the run in the same loop `run()` uses: the saved reply keeps its tool calls, and the user's answer goes back as the paused call's tool result. A run paused by an earlier SDK, whose snapshot has no call ids, still gets its results as one message.
+
 ### Fixed
 
+- A run resumed after a pause for user input behaves like any other run. It used a second copy of the agent loop that sent tool results as one user message, dropped the reply's tool calls, never streamed, and handled approvals and errors differently. The pause snapshot now keeps each message's tool calls and the paused call's id.
 - An agent's run recovers when its worker is lost, or the provider fails, during one of the agent's model calls. The agent's model calls used the model default, `unknown_outcome`, which records an interrupted call as final, so every retry of the run failed at that call with `UNKNOWN_OUTCOME`. They now use `idempotent_retry`: the interrupted call runs again when the run is retried. A before-model callback that sets `request.config.recovery_policy` still decides, and `lm.generate` called outside an agent keeps the `unknown_outcome` default.
 - A run in which a tool raised can be replayed. The agent gives a tool's error to the model and goes on, but a replay gave the model a different error for the same call (`durable activation UNKNOWN_OUTCOME ...`), so the next model call failed with `NON_DETERMINISTIC_REPLAY`. A replay now raises the error the tool raised the first time, with the same message, and does not run the tool again. That includes a tool with `recovery_policy="idempotent_retry"` or `"durable_steps"`: once the model has been told the call failed, the failure is final. A call whose worker was lost before it finished is unchanged: it is retried, or stays an unknown outcome, as its policy says.
 - The same holds for an agent used as a tool or a handoff target that fails. Its failure was recorded as retryable, so a replay ran it again, and a required child left that way kept the run from completing with `REQUIRED_CHILD_UNRESOLVED`.

@@ -15,7 +15,7 @@ from agnt5 import Agent, Context, ToolCannotPauseError, tool
 from agnt5._serialization import serialize
 from agnt5.agent import AgentRegistry
 from agnt5.exceptions import ConfigurationError, WaitingForUserInputException
-from agnt5.lm import GenerateRequest, GenerateResponse, LanguageModel, Message, TokenUsage
+from agnt5.lm import GenerateRequest, GenerateResponse, LanguageModel, TokenUsage
 from agnt5.tool import AskUserTool, RequestApprovalTool, ToolRegistry
 from agnt5.worker._executors import ExecutorMixin
 from agnt5.workflow import WorkflowContext, WorkflowEntity
@@ -248,22 +248,32 @@ async def test_agent_fails_when_a_tool_finds_it_cannot_pause_only_once_called(st
 
 @pytest.mark.asyncio
 async def test_agent_continued_after_a_pause_fails_when_its_tool_cannot_pause():
-    """The loop a resumed agent continues in refuses the same way."""
+    """A resumed agent runs the same loop, so it refuses the same way."""
     probe, published = _record_publication()
     model = ToolCallingModel("record_publication", '{"title": "Q3 report"}')
     agent = _publisher(model, [probe])
     ctx = _workflow_ctx()
 
     async def publish():
-        return await agent._continue_execution_from_iteration(
-            context=ctx, messages=[Message.user("Publish it")], iteration=0, all_tool_calls=[]
-        )
+        with pytest.warns(DeprecationWarning, match="resume_from_hitl"):
+            return await agent.resume_from_hitl(
+                context=ctx,
+                agent_context={
+                    "messages": [{"role": "user", "content": "Publish it"}],
+                    "iteration": 0,
+                    "all_tool_calls": [],
+                    "tool_results": [],
+                    "pending_tool_call": {"name": "ask", "arguments": "{}", "tool_call_index": 0},
+                },
+                user_response="yes",
+            )
 
     with pytest.raises(ToolCannotPauseError, match="record_publication"):
         await ctx.step("publish", publish)
 
+    # The loop checks before its first model call, so nothing is spent.
     assert published == []
-    assert len(model.requests) == 1
+    assert model.requests == []
 
 
 # Ordinary tool errors still go back to the model
