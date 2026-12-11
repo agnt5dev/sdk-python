@@ -725,6 +725,23 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_outcome_without_inline_failure_data_reaches_python_without_it() {
+        let decision = ActivationDecision::UnknownOutcome {
+            activation_id: "activation-1".to_string(),
+            receipt: agnt5_sdk_core::pb::ActivationUnknownOutcomeReceipt {
+                error_code: "WORKER_LOST".to_string(),
+                error_data: None,
+                accepted_journal_offset: 9,
+            },
+        };
+
+        let converted = decision_to_python(decision).expect("UNKNOWN_OUTCOME decision");
+
+        assert_eq!(converted.message, "WORKER_LOST");
+        assert_eq!(converted.failure_data, None);
+    }
+
+    #[test]
     fn the_policys_outcomes_reach_python_with_their_receipts() {
         let approval = decision_to_python(ActivationDecision::ApprovalRequired {
             activation_id: "activation-1".to_string(),

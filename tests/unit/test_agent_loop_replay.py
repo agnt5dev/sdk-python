@@ -246,7 +246,6 @@ def hosted(monkeypatch, fake_rust_lm):
             model=MODEL,
             tools=tools or [act],
             instructions="Use the tool",
-            # A model callback keeps the loop on the non-streaming model path.
             before_model_callback=before_model or (lambda ctx, request: None),
             **callbacks,
         )
@@ -620,8 +619,18 @@ async def test_a_call_a_before_tool_callback_answered_replays_that_answer(hosted
     assert tool_messages(hosted.model_inputs[-1]) == ['"answered by the callback"']
 
 
+def take_generate_path(monkeypatch):
+    """A provider without streamed tool calls is called through generate()."""
+    monkeypatch.setattr(
+        LMClient, "supports_streaming_tools_for_provider", classmethod(lambda cls, p: False)
+    )
+
+
 @pytest.mark.asyncio
-async def test_a_replayed_model_call_gives_the_reply_its_after_model_callback_gave(hosted):
+@pytest.mark.parametrize("streams", [True, False], ids=["stream", "generate"])
+async def test_a_replayed_model_call_gives_the_reply_its_after_model_callback_gave(
+    hosted, monkeypatch, streams
+):
     """after_model decides the reply the agent goes on with. A replay must
     return that reply without running the callback again."""
     rewrites = []
@@ -634,6 +643,8 @@ async def test_a_replayed_model_call_gives_the_reply_its_after_model_callback_ga
             return GenerateResponse(text="", tool_calls=[call])
         return None
 
+    if not streams:
+        take_generate_path(monkeypatch)
     hosted.plan.reply = lambda n: calls_tool(n, "act") if n == 1 else GenerateResponse(text="done")
     hosted.plan.tool = lambda n: "ok"
     hosted.plan.crash_in_model_call = 2
@@ -651,7 +662,12 @@ async def test_a_replayed_model_call_gives_the_reply_its_after_model_callback_ga
 
 
 @pytest.mark.asyncio
-async def test_a_model_call_a_before_model_callback_answered_replays_that_answer(hosted):
+@pytest.mark.parametrize("streams", [True, False], ids=["stream", "generate"])
+async def test_a_model_call_a_before_model_callback_answered_replays_that_answer(
+    hosted, monkeypatch, streams
+):
+    if not streams:
+        take_generate_path(monkeypatch)
     decisions = iter([True, False])
 
     def before_model(ctx, request):
@@ -683,10 +699,7 @@ async def test_a_model_call_made_in_after_model_keeps_the_runs_later_keys_on_rep
     """after_model runs inside the call's record, so a durable call it makes
     is keyed under that call. A replay runs no callback, and the run's later
     model calls must keep the keys the first attempt gave them."""
-    # A provider without streamed tool calls takes the generate path.
-    monkeypatch.setattr(
-        LMClient, "supports_streaming_tools_for_provider", classmethod(lambda cls, p: False)
-    )
+    take_generate_path(monkeypatch)
     replies = {1: calls_tool(1, "act"), 2: GenerateResponse(text="looks fine")}
     hosted.plan.reply = lambda n: replies.get(n, GenerateResponse(text="done"))
     hosted.plan.tool = lambda n: "ok"
@@ -718,9 +731,7 @@ async def test_a_model_call_after_model_failed_is_recorded_as_failed(hosted, mon
     """A callback that raises fails the call's record, so the run's next
     attempt runs the call again instead of waiting on it."""
     if not streams:
-        monkeypatch.setattr(
-            LMClient, "supports_streaming_tools_for_provider", classmethod(lambda cls, p: False)
-        )
+        take_generate_path(monkeypatch)
     hosted.plan.reply = lambda n: GenerateResponse(text="done")
     blocked = []
 
@@ -788,3 +799,79 @@ async def test_a_model_client_that_skips_the_record_fails_instead_of_skipping_ca
 
     assert not result.success
     assert "could not apply its model callbacks" in result.error_message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish_reason", ["length", "max_output_tokens"])
+@pytest.mark.parametrize("streams", [True, False], ids=["stream", "generate"])
+async def test_the_built_in_client_runs_no_call_from_a_reply_cut_off_at_the_token_limit(
+    hosted, monkeypatch, streams, finish_reason
+):
+    if not streams:
+        take_generate_path(monkeypatch)
+
+    def reply(n):
+        if n == 1:
+            cut_off = calls_tool(1, "act")
+            cut_off.finish_reason = finish_reason
+            return cut_off
+        return GenerateResponse(text="done")
+
+    hosted.plan.reply = reply
+    hosted.plan.tool = lambda n: "ran"
+    agent = hosted.build()
+
+    result = await hosted.attempt(agent, 0)
+
+    assert result.success, result.error_message
+    assert hosted.counts["tool"] == 0
+    assert any("token limit" in m for m in tool_messages(hosted.model_inputs[1]))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("which", ["before", "after"])
+async def test_a_tool_callback_that_raised_replays_its_error_without_running_again(
+    hosted, which
+):
+    """A tool callback runs inside the call's record, so its error is the
+    call's result: the model reads it, and a replay gives the same error
+    without running the callback or the tool again."""
+    raised = []
+
+    def guard(*args):
+        raised.append(which)
+        raise RuntimeError("guard broke")
+
+    hosted.plan.reply = lambda n: calls_tool(n, "act") if n == 1 else GenerateResponse(text="done")
+    hosted.plan.tool = lambda n: "ok"
+    hosted.plan.crash_in_model_call = 2
+    agent = hosted.build(**{f"{which}_tool_callback": guard})
+
+    with pytest.raises(asyncio.CancelledError):
+        await hosted.attempt(agent, 0)
+    hosted.transport.expire_lease()
+
+    recovered = await hosted.attempt(agent, 1)
+    assert recovered.success, recovered.error_message
+    assert raised == [which]
+    assert hosted.counts["tool"] == (1 if which == "after" else 0)
+    assert any("guard broke" in m for m in tool_messages(hosted.model_inputs[-1]))
+
+
+@pytest.mark.asyncio
+async def test_a_durable_run_that_uses_all_its_iterations_fails_the_same_way_on_replay(hosted):
+    hosted.plan.reply = lambda n: calls_tool(n, "act")
+    hosted.plan.tool = lambda n: "ok"
+    agent = hosted.build()
+    agent.max_iterations = 2
+
+    first = await hosted.attempt(agent, 0)
+    counts_after_first = dict(hosted.counts)
+    second = await hosted.attempt(agent, 1)
+
+    assert not first.success
+    assert "MaxIterationsExceededError" in first.error_message or "iterations" in first.error_message
+    assert not second.success
+    assert second.error_message == first.error_message
+    # The replay ran no model call or tool again.
+    assert hosted.counts == counts_after_first
