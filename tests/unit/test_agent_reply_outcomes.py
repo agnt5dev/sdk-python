@@ -165,3 +165,30 @@ async def test_a_streamed_run_that_uses_all_its_iterations_fails_without_an_answ
     assert charged == [1, 1]
     # The run did not answer with the last tool result.
     assert not [e for e in events if e.event_type == "agent.completed"]
+
+
+async def test_agent_failed_reports_the_iterations_the_run_started():
+    from unittest.mock import AsyncMock
+
+    from agnt5.agent import AgentContext
+    from agnt5.agent.events import AgentFailed
+    from agnt5.exceptions import MaxIterationsExceededError
+
+    call = {"id": "call-1", "name": "charge", "arguments": '{"amount": 1}'}
+    model = Scripted(
+        [GenerateResponse(text="", tool_calls=[dict(call, id=f"call-{n}")], usage=USAGE) for n in range(3)]
+    )
+    agent = Agent(
+        name="biller", model=model, instructions="Bill.", tools=[charge_tool([])], max_iterations=3
+    )
+    ctx = AgentContext(run_id="run-iterations", agent_name="biller")
+    ctx.emit = lambda event: None
+    ctx._emit_checkpoint_async = AsyncMock()
+
+    with pytest.raises(MaxIterationsExceededError):
+        await agent.run("Charge until told to stop", context=ctx)
+
+    failed = [
+        c.args[0] for c in ctx._emit_checkpoint_async.await_args_list if isinstance(c.args[0], AgentFailed)
+    ]
+    assert [event.iterations for event in failed] == [3]

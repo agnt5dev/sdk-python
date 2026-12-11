@@ -875,3 +875,27 @@ async def test_a_durable_run_that_uses_all_its_iterations_fails_the_same_way_on_
     assert second.error_message == first.error_message
     # The replay ran no model call or tool again.
     assert hosted.counts == counts_after_first
+
+
+@pytest.mark.asyncio
+async def test_a_recorded_tool_error_that_cannot_be_read_back_is_logged(hosted, caplog):
+    def run_tool(n):
+        raise ValueError("boom")
+
+    hosted.plan.reply = lambda n: calls_tool(n, "act") if n == 1 else GenerateResponse(text="done")
+    hosted.plan.tool = run_tool
+    hosted.plan.crash_in_model_call = 2
+    agent = hosted.build()
+
+    with pytest.raises(asyncio.CancelledError):
+        await hosted.attempt(agent, 0)
+    hosted.transport.expire_lease()
+    for state in hosted.transport.activations.values():
+        if state["key"].startswith("tool:"):
+            state["error_data"] = b"not json"
+
+    with caplog.at_level("WARNING", logger="agnt5.activation"):
+        recovered = await hosted.attempt(agent, 1)
+
+    assert not recovered.success
+    assert "could not be read back" in caplog.text

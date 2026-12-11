@@ -1618,6 +1618,8 @@ class Agent:
 
         original_agent_parent = context.parent_correlation_id
         token = None
+        # How many iterations the run started, for agent.failed.
+        iterations_started = 0
         try:
             # Before the first model call, so a tool that can never pause here
             # fails every run the same way, with nothing spent and nothing
@@ -1725,6 +1727,7 @@ class Agent:
                 # Reasoning loop
                 first_iteration = _resume.iteration if _resume is not None else 0
                 for iteration in range(first_iteration, self.max_iterations):
+                    iterations_started = iteration + 1
                     iteration_start_time = _time.time()
                     # Generate correlation_id for pairing agent.iteration.started ↔ agent.iteration.completed
                     iteration_correlation_id = generate_cid()
@@ -1880,7 +1883,11 @@ class Agent:
                         # truncated number. None of its calls run: the model
                         # reads why, paired with each call, and tries again.
                         self.logger.warning(
-                            "Model reply reached its output token limit; not running its %d tool call(s)",
+                            "Reply from %s ended at its output token limit (finish_reason=%s); "
+                            "not running its %d tool call(s). If every reply ends here, raise "
+                            "the model's max_tokens, not max_iterations.",
+                            self.model,
+                            response_finish_reason,
                             len(response_tool_calls),
                         )
                         for tool_call in response_tool_calls:
@@ -2268,7 +2275,7 @@ class Agent:
                     parent_correlation_id=context._parent_correlation_id,
                     error_code=type(e).__name__,
                     error_message=str(e),
-                    iterations=0,  # Failed before completing any iterations
+                    iterations=iterations_started,
                     metadata={"name": self.name},
                 ))
             raise
@@ -2554,8 +2561,9 @@ class Agent:
                 # The deltas so far may be any part of the reply, so the
                 # agent must not answer with them or run calls from them.
                 raise ExecutionError(
-                    f"The model stream for agent '{self.name}' ended without a completion "
-                    "event, so its reply may be incomplete. The agent did not use it."
+                    f"The model stream from {request.model} for agent '{self.name}' ended "
+                    "without a completion event, so its reply may be incomplete. The agent "
+                    "did not use it."
                 )
             if apply_callbacks and callback_context is not None:
                 # The deltas showed the model's reply; the agent goes on with

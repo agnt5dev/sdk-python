@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import math
 import struct
 from contextlib import contextmanager
@@ -1439,14 +1440,24 @@ def _recorded_failure(decision: ActivationDecision, error_code: str) -> _Recorde
     if (
         decision.kind is not ActivationDecisionKind.UNKNOWN_OUTCOME
         or decision.failure_code != error_code
-        or decision.failure_data is None
     ):
         return None
-    try:
-        data = json.loads(decision.failure_data)
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return None
+    data = None
+    if decision.failure_data is not None:
+        try:
+            data = json.loads(decision.failure_data)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            data = None
     if not isinstance(data, dict) or not isinstance(data.get("message"), str):
+        # The call failed with its own error, but the record doesn't give it
+        # back, so the run fails with an unknown outcome instead of replaying
+        # it. Say so, or this looks like a worker lost mid-call.
+        logging.getLogger(__name__).warning(
+            "activation %s recorded a %s failure, but its error could not be read "
+            "back for replay; the run fails with an unknown outcome",
+            decision.activation_id,
+            error_code,
+        )
         return None
     return _RecordedError(data["message"], error_type=str(data.get("type") or ""))
 
