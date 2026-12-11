@@ -2349,13 +2349,13 @@ class Agent:
         # record, so a replay returns it without running them again.
         override: Optional[GenerateResponse] = None
         hook: Optional[_ModelCallHook] = None
+        # Only the built-in client records model calls; a custom model's
+        # calls have no record to apply the callbacks in.
+        builtin_client = self._language_model is None or isinstance(
+            self._language_model, _LanguageModel
+        )
         if callback_context is not None:
             override = await self._before_model(callback_context, request)
-            # Only the built-in client records model calls; a custom model's
-            # calls have no record to apply the callbacks in.
-            builtin_client = self._language_model is None or isinstance(
-                self._language_model, _LanguageModel
-            )
             if builtin_client and _model_calls_are_durable():
                 cb_ctx = callback_context
 
@@ -2380,7 +2380,10 @@ class Agent:
                 override if apply_callbacks_here else None,
                 apply_callbacks_here,
                 use_generate=requires_non_streaming_tools
-                or (apply_callbacks_here and override is not None),
+                or (apply_callbacks_here and override is not None)
+                # A custom model with model callbacks keeps the generate()
+                # call it always had: one may implement only that.
+                or (callback_context is not None and not builtin_client),
             ):
                 yield item
         finally:

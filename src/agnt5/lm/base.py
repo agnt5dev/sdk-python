@@ -26,5 +26,12 @@ class LanguageModel(ABC):
 
     @abstractmethod
     async def stream(self, request: GenerateRequest) -> AsyncGenerator[Event, None]:
-        """Stream completion from LLM as Event objects."""
+        """Stream completion from LLM as Event objects.
+
+        The stream ends with an ``LMCompleted`` event carrying the whole
+        reply: its ``output_data`` holds the text and any tool calls, and
+        its ``finish_reason`` says why the reply ended. An agent fails the
+        run when a stream ends without one, since the deltas before it may
+        be any part of the reply.
+        """
         yield  # type: ignore

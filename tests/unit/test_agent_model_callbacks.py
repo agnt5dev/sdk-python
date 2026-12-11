@@ -1,44 +1,69 @@
 """An agent's model callbacks, and how they change what the model is asked
 and what the agent goes on with."""
 
+from types import SimpleNamespace
+
 from agnt5.agent import Agent
-from agnt5.lm import GenerateRequest, GenerateResponse, LanguageModel
-from agnt5.lm.events import LMCompleted, LMContentBlockDelta
+from agnt5.lm import GenerateRequest, GenerateResponse, LanguageModel, LMClient
+from agnt5.lm.events import LMContentBlockDelta
 
 
-class Streams(LanguageModel):
-    """Answers only through stream(), as a streaming provider does."""
-
-    supports_streaming_tools = True
+class GenerateOnly(LanguageModel):
+    """A custom model that implements only generate(), as some do."""
 
     def __init__(self, *texts):
         self.texts = list(texts)
         self.requests = []
 
-    async def generate(self, request):  # pragma: no cover - must not be called
-        raise AssertionError("the agent should have streamed this call")
-
-    async def stream(self, request: GenerateRequest):
+    async def generate(self, request: GenerateRequest) -> GenerateResponse:
         self.requests.append(request)
-        text = self.texts.pop(0)
-        ids = {"name": "mock", "correlation_id": "c", "parent_correlation_id": "p"}
-        for word in text.split(" "):
-            yield LMContentBlockDelta(**ids, content=word, block_type="text", index=0)
-        yield LMCompleted(
-            **ids,
-            model="mock",
-            provider="mock",
-            output_data={"text": text, "tool_calls": None},
+        return GenerateResponse(text=self.texts.pop(0))
+
+    async def stream(self, request):  # pragma: no cover - must not be called
+        raise NotImplementedError
+        yield
+
+
+def streaming_provider(monkeypatch, *words):
+    """Make the built-in client's provider stream ``words`` one chunk each."""
+
+    def chunk(chunk_type, text=None):
+        return SimpleNamespace(
+            chunk_type=chunk_type,
+            block_type="text",
+            index=0,
+            text=text,
+            model="gpt-4o-mini",
+            usage=None,
             finish_reason="stop",
+            tool_calls=None,
+            citations=[],
         )
 
+    async def stream_iter(**kwargs):
+        yield chunk("content_block_start")
+        for word in words:
+            yield chunk("delta", word)
+        yield chunk("content_block_stop")
+        yield chunk("completed", " ".join(words))
 
-async def test_an_agent_with_model_callbacks_still_streams_the_reply():
+    async def generate(**kwargs):  # pragma: no cover - must not be called
+        raise AssertionError("the agent should have streamed this call")
+
+    def init(self, *args, **kwargs):
+        self._provider = "openai"
+        self._default_model = None
+        self._rust_lm = SimpleNamespace(generate=generate, stream_iter=stream_iter)
+
+    monkeypatch.setattr(LMClient, "__init__", init)
+
+
+async def test_an_agent_with_model_callbacks_still_streams_the_reply(monkeypatch):
+    streaming_provider(monkeypatch, "one", "two", "three")
     seen = []
-    model = Streams("one two three")
     agent = Agent(
         name="writer",
-        model=model,
+        model="openai/gpt-4o-mini",
         instructions="Write.",
         before_model_callback=lambda ctx, request: None,
         after_model_callback=lambda ctx, request, response: seen.append(response.text),
@@ -51,11 +76,24 @@ async def test_an_agent_with_model_callbacks_still_streams_the_reply():
     assert seen == ["one two three"]
 
 
-async def test_the_reply_after_model_returns_is_the_one_the_agent_uses():
-    model = Streams("draft answer")
+async def test_a_custom_model_with_model_callbacks_is_still_called_through_generate():
+    model = GenerateOnly("hello")
     agent = Agent(
         name="writer",
         model=model,
+        instructions="Write.",
+        after_model_callback=lambda ctx, request, response: None,
+    )
+
+    assert (await agent.run("Hi")).output == "hello"
+    assert len(model.requests) == 1
+
+
+async def test_the_reply_after_model_returns_is_the_one_the_agent_uses(monkeypatch):
+    streaming_provider(monkeypatch, "draft", "answer")
+    agent = Agent(
+        name="writer",
+        model="openai/gpt-4o-mini",
         instructions="Write.",
         after_model_callback=lambda ctx, request, response: GenerateResponse(
             text=response.text.replace("draft", "final")
@@ -66,7 +104,7 @@ async def test_the_reply_after_model_returns_is_the_one_the_agent_uses():
 
 
 async def test_a_before_model_answer_is_used_without_asking_the_model():
-    model = Streams()
+    model = GenerateOnly()
     agent = Agent(
         name="writer",
         model=model,
@@ -79,7 +117,7 @@ async def test_a_before_model_answer_is_used_without_asking_the_model():
 
 
 async def test_a_request_before_model_changed_is_the_one_the_model_gets():
-    model = Streams("ok")
+    model = GenerateOnly("ok")
 
     def lower_temperature(ctx, request):
         request.config.temperature = 0.0
