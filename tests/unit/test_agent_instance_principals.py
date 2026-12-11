@@ -125,7 +125,7 @@ def test_create_without_principals_sends_an_empty_list(mode: str) -> None:
 
 
 @pytest.mark.parametrize("mode", MODES)
-def test_a_user_handle_creates_through_the_instances_route(mode: str) -> None:
+def test_a_user_handle_creates_through_the_users_route(mode: str) -> None:
     seen: list[httpx.Request] = []
     response = httpx.Response(
         201,
@@ -137,8 +137,37 @@ def test_a_user_handle_creates_through_the_instances_route(mode: str) -> None:
         },
     )
     instance = _call(mode, _recording(seen, response), _user, "create")
-    assert seen[0].url.raw_path == b"/v1/agents/support/instances/u_1"
+    assert seen[0].url.raw_path == b"/v1/agents/support/users/u_1"
     assert instance.principals == (Principal(user_id="u_1", role="user"),)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_a_user_handle_replaces_through_the_users_route(mode: str) -> None:
+    seen: list[httpx.Request] = []
+    refused = _refusal(
+        400,
+        error="its one principal is its user",
+        error_code="INVALID_INSTANCE_REQUEST",
+        reason="user_instance_principals",
+    )
+    with pytest.raises(InvalidInstanceRequestError):
+        _call(mode, _recording(seen, refused), _user, "set_principals", [DANA])
+    assert seen[0].url.raw_path == b"/v1/agents/support/users/u_1/principals"
+
+
+# INST-58: a user handle on an agent keyed by anything else is refused, and
+# creates nothing, rather than reaching the instance its user id would key.
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("method", ["create", "set_principals"])
+def test_a_user_handle_on_a_resource_agent_raises_key_kind_mismatch(mode: str, method: str) -> None:
+    response = _refusal(
+        400, error="keyed per resource", error_code="KEY_KIND_MISMATCH", key_kind="resource"
+    )
+    args = ([DANA],) if method == "set_principals" else ()
+    pick = lambda client: client.agent("triager").user("u_1")  # noqa: E731
+    with pytest.raises(KeyKindMismatchError) as raised:
+        _call(mode, _answering(response), pick, method, *args)
+    assert raised.value.key_kind == "resource"
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -156,7 +185,8 @@ def test_a_principal_that_isnt_a_principal_is_a_type_error(mode: str) -> None:
         _call(mode, _answering(_created()), _repo, "create", principals=[{"user_id": "u"}])
 
 
-# INST-60
+# INST-60: a second create for a live instance is refused with its
+# generation, and is not retryable.
 @pytest.mark.parametrize("mode", MODES)
 def test_a_live_instance_raises_instance_exists_error(mode: str) -> None:
     response = _refusal(409, error="exists", error_code="INSTANCE_EXISTS", generation=1)
@@ -168,7 +198,8 @@ def test_a_live_instance_raises_instance_exists_error(mode: str) -> None:
     assert "acme/billing" in str(raised.value)
 
 
-# INST-61, INST-62
+# INST-61, INST-62: a list the runtime refuses, or principals on a user
+# instance, raise with the runtime's reason.
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("method", ["create", "set_principals"])
 def test_a_refused_list_raises_invalid_instance_request_error(mode: str, method: str) -> None:
@@ -227,7 +258,7 @@ def test_an_older_runtime_is_an_unsupported_runtime(
 # --- set_principals ---------------------------------------------------------
 
 
-# INST-65
+# INST-65: a replace sends the whole new list.
 @pytest.mark.parametrize("mode", MODES)
 def test_set_principals_puts_the_whole_list(mode: str) -> None:
     seen: list[httpx.Request] = []

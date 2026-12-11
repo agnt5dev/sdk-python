@@ -396,7 +396,8 @@ billing.set_principals([Principal(user_id="u_kim", role="owner")])
 - `create(*, principals=())` returns an `Instance` with its `key`, `key_kind`, `generation` and `principals`. An instance its first event creates starts with no principals.
 - `set_principals(principals)` returns once the new list is committed. It applies from the next run that starts: a run already active keeps the list it started with.
 - A `user` instance's one principal is its user, so its list can't be set: principals on its `create`, and any `set_principals`, raise `InvalidInstanceRequestError`.
-- A user id follows the key rules, a role is 1 to 64 bytes, and an instance has at most 1,000 principals, each named once.
+- A user id follows the key rules, a role is 1 to 64 bytes, and an instance has at most 1,000 principals, each named once. A user id is compared after surrounding whitespace is trimmed, as a key is, and kept trimmed.
+- On an agent keyed by anything but user, `.user(user_id).create()` and `.user(user_id).set_principals(...)` raise `KeyKindMismatchError` and create nothing.
 
 Besides the errors `send` raises, they raise:
 

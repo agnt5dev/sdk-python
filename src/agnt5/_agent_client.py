@@ -222,28 +222,26 @@ class _InstanceHandle:
             return AcceptedEvent(event_id=response.json()["event_id"])
         raise _refusal(response, self._name, self._key)
 
-    def _instance_url(self, suffix: str = "") -> str:
-        # Created and changed through the instances route whatever the key
-        # kind: the users route takes only events.
-        path = f"v1/agents/{self._name}/instances/{_segment(self._key)}{suffix}"
-        return urljoin(self._client.gateway_url + "/", path)
+    def _principals_parts(
+        self, principals: Sequence[Principal], suffix: str = ""
+    ) -> tuple[str, dict[str, str], Any]:
+        """The URL, headers and JSON body of a ``create`` or, with the
+        ``/principals`` suffix, a ``set_principals``.
+
+        A user handle goes through the users route, so an agent keyed by
+        anything but user refuses it rather than taking the user id as its key.
+        """
+        path = f"v1/agents/{self._name}/{self._route}/{_segment(self._key)}{suffix}"
+        headers = self._client._build_headers(include_ambient_deployment_id=False)
+        body = {"principals": _principals(principals)}
+        return urljoin(self._client.gateway_url + "/", path), headers, body
 
     def _create_parts(self, principals: Sequence[Principal]) -> tuple[str, dict[str, str], Any]:
-        """The URL, headers and JSON body of one ``create``."""
-        body = {"principals": _principals(principals)}
-        headers = self._client._build_headers(include_ambient_deployment_id=False)
+        url, headers, body = self._principals_parts(principals)
         # The same request sent again, such as by a retrying proxy, answers
         # as the first did rather than as a second create.
         headers["Idempotency-Key"] = uuid4().hex
-        return self._instance_url(), headers, body
-
-    def _set_principals_parts(
-        self, principals: Sequence[Principal]
-    ) -> tuple[str, dict[str, str], Any]:
-        """The URL, headers and JSON body of one ``set_principals``."""
-        body = {"principals": _principals(principals)}
-        headers = self._client._build_headers(include_ambient_deployment_id=False)
-        return self._instance_url("/principals"), headers, body
+        return url, headers, body
 
     def _changed(self, response: httpx.Response, what: str) -> httpx.Response:
         if response.is_success:
@@ -374,7 +372,7 @@ class AgentInstanceProxy(_InstanceHandle):
             AgentInstanceError: Any other refusal, with the API's ``code``.
             TypeError: A principal isn't a ``Principal``.
         """
-        url, headers, body = self._set_principals_parts(principals)
+        url, headers, body = self._principals_parts(principals, "/principals")
         self._changed(
             self._client._client.put(url, json=body, headers=headers), "the principals change"
         )
@@ -430,7 +428,7 @@ class AsyncAgentInstanceProxy(_InstanceHandle):
 
     async def set_principals(self, principals: Sequence[Principal]) -> None:
         """Replace the principals (preview), as ``AgentInstanceProxy.set_principals``."""
-        url, headers, body = self._set_principals_parts(principals)
+        url, headers, body = self._principals_parts(principals, "/principals")
         http = await self._client._ensure_client()
         self._changed(await http.put(url, json=body, headers=headers), "the principals change")
 
