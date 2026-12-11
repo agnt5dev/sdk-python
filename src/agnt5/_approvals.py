@@ -20,7 +20,12 @@ from uuid import uuid4
 
 import httpx
 
-from .exceptions import ApprovalConflictError, ApprovalNotFoundError, ApproverNotAllowedError
+from .exceptions import (
+    ApprovalConflictError,
+    ApprovalNotFoundError,
+    ApproverNotAllowedError,
+    ToolPolicyError,
+)
 
 if TYPE_CHECKING:
     from .client import AsyncClient, Client
@@ -171,6 +176,16 @@ def _check(response: httpx.Response, approval_id: Optional[str]) -> dict[str, An
             "This client can't answer approval requests. Use an API key that holds the "
             f"approvals scope.{said}"
         )
+    # A wrong token is the likeliest mistake (another request's, or a stale
+    # one), so it gets the approvals errors' base with its own code rather
+    # than an untyped HTTP error.
+    if status == 403 and code == "invalid_token":
+        raise ToolPolicyError(
+            "The token doesn't match this approval request. Answer with the token "
+            f"from approvals.get() or approvals.pending() for the same request.{said}",
+            code="invalid_token",
+            retryable=False,
+        )
     response.raise_for_status()
     return body
 
@@ -258,9 +273,10 @@ class InstanceApprovals(_Approvals):
                 first; ``winner`` says how.
             ApproverNotAllowedError: This client can't answer, such as an API
                 key without the ``approvals`` scope.
-            httpx.HTTPStatusError: Any other refusal, such as a token for
-                another request, or a 409 with no winner because the run no
-                longer waits on the request.
+            ToolPolicyError: ``token`` isn't this request's; its ``code`` is
+                ``invalid_token``.
+            httpx.HTTPStatusError: Any other refusal, such as a 409 with no
+                winner because the run no longer waits on the request.
         """
         url = f"{self._base_url}/{_approval_id(approval_id)}/answer"
         response = self._client._client.post(

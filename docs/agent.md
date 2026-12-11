@@ -401,8 +401,9 @@ They raise, from `agnt5`:
 | `ApprovalNotFoundError` | The instance has no request with that id. Its `approval_id` is the id. |
 | `ApprovalConflictError` | Another answer, or the request's expiry, decided it first. Its `winner` is that `ApprovalOutcome`. |
 | `ApproverNotAllowedError` | This client can't answer, such as an API key without the `approvals` scope. |
+| `ToolPolicyError` with `code` `invalid_token` | The token isn't this request's. Answer with the token from `get()` or `pending()` for the same request. |
 
-All three are `ToolPolicyError`s. Any other refusal raises `httpx.HTTPStatusError`.
+All of them are `ToolPolicyError`s. Any other refusal raises `httpx.HTTPStatusError`.
 
 Every request expires. `Agent(approval_expiry=timedelta(hours=24))` sets how long the agent's requests are good for: 72 hours by default, and at least one minute, or the constructor raises `ConfigurationError`. A request nobody answers in time ends `expired`, and the model gets `{"error": "expired"}` as the call's result. An approval that comes too late for its call to run gives `{"error": "expired", "reason": "approval_expired"}`. A call your own code makes raises `ApprovalExpiredError`, a `ToolPolicyError`, in both cases.
 

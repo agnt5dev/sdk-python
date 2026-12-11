@@ -450,15 +450,27 @@ def test_a_caller_who_cant_answer_raises_approver_not_allowed_error(
 
 
 @pytest.mark.parametrize("mode", MODES)
+def test_a_wrong_token_raises_a_tool_policy_error_with_its_code(mode: str) -> None:
+    response = _refusal(403, "invalid_token")
+    with pytest.raises(ToolPolicyError) as raised:
+        _call(mode, _answering(response), _user, "answer", "apr-1", approve=True, token="nope")
+    error = raised.value
+    assert type(error) is ToolPolicyError
+    assert error.code == "invalid_token"
+    assert error.retryable is False
+    assert "token" in str(error)
+    assert "nope" not in str(error)
+
+
+@pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize(
     "make",
     [
-        lambda: _refusal(403, "invalid_token"),
         lambda: _refusal(409, "idempotency_conflict"),
         lambda: _refusal(500, "internal"),
         lambda: httpx.Response(502, text="Bad Gateway"),
     ],
-    ids=["invalid-token", "other-409", "500", "502-text"],
+    ids=["other-409", "500", "502-text"],
 )
 def test_any_other_refusal_is_the_clients_http_error(
     mode: str, make: Callable[[], httpx.Response]
