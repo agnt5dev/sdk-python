@@ -97,7 +97,7 @@ impl From<InstanceTimerCancel> for PyInstanceTimerCancel {
 /// sdk-core's code as the string Python sees, `InstanceTimersNotEnabled`
 /// becoming `INSTANCE_TIMERS_NOT_ENABLED`. Derived from the variant's name,
 /// so the codes stay defined once, in sdk-core.
-fn error_code(code: ErrorCode) -> String {
+pub(crate) fn error_code(code: ErrorCode) -> String {
     let name = format!("{code:?}");
     let mut screaming = String::with_capacity(name.len() + 8);
     for (index, character) in name.chars().enumerate() {

@@ -383,6 +383,60 @@ class TimerAlreadyTakenError(AgentEventError):
         )
 
 
+class InvalidCronError(AgentEventError):
+    """The runtime refused a cron's expression, time zone or key; ``reason`` says which."""
+
+    code = "INVALID_CRON"
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(
+            f"The runtime refused this cron: {reason}. A cron takes five fields (minute, "
+            "hour, day of month, month, day of week) and an IANA time zone such as "
+            "'Europe/Berlin'."
+        )
+
+
+class CronLimitError(AgentEventError):
+    """The instance already has the most crons it can; ``limit`` is that number."""
+
+    code = "CRON_LIMIT_REACHED"
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        super().__init__(
+            f"This instance already has {limit} crons, the limit. Cancel one, or set an "
+            "existing key to replace its cron."
+        )
+
+
+class CronTooLargeError(AgentEventError):
+    """A cron's content is over the limit for timer and cron content."""
+
+    code = "CRON_TOO_LARGE"
+
+    def __init__(self, size_bytes: int, limit_bytes: int) -> None:
+        self.size_bytes = size_bytes
+        self.limit_bytes = limit_bytes
+        super().__init__(
+            f"The cron's content is {size_bytes} bytes, over the limit of {limit_bytes}. "
+            "Send less, or keep the data elsewhere and send a reference to it."
+        )
+
+
+class CronNotFoundError(AgentEventError):
+    """No cron on the instance has this key."""
+
+    code = "CRON_NOT_FOUND"
+
+    def __init__(self, key: str) -> None:
+        self.key = key
+        super().__init__(
+            f"No cron on this instance has the key {key!r}. "
+            "Check the key: it may be mistyped, or the cron was set on another instance."
+        )
+
+
 class DurableSleepSuspension(BaseException):
     """Internal nonterminal signal converted into a typed worker response."""
 

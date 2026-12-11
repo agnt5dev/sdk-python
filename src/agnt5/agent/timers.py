@@ -164,8 +164,9 @@ def _content(content: Union[str, Mapping[str, Any]]) -> Mapping[str, Any]:
     raise TypeError(f"content must be a str or a mapping, not {type(content).__name__}")
 
 
-class _RunTimers:
-    """The timers of the run's own agent instance, as ``ctx.timers``."""
+class _InstanceSteps:
+    """What ``ctx.timers`` and ``ctx.crons`` share: the run's instance turn,
+    its lease authority, and running a call once as a recorded step."""
 
     def __init__(self, ctx: Any) -> None:
         self._ctx = ctx
@@ -193,14 +194,14 @@ class _RunTimers:
 
         ``call`` gets the step's stable key within the run, which the runtime
         uses to name what it sets, so a retried step lands on the same timer
-        even when the run's steps aren't recorded.
+        or cron even when the run's steps aren't recorded.
         """
         step_key = self._ctx.allocate_activation_key(kind, name)
         trace = getattr(self._ctx, "_trace_metadata", None) or {}
         # The step key's ordinal counts within its parent activation only, so
         # two tool calls in one run can each get "timer_set:auto:0". The
-        # runtime names the timer from the key it is sent, so that key names
-        # the parent too, which is stable across retries and replays.
+        # runtime names what it sets from the key it is sent, so that key
+        # names the parent too, which is stable across retries and replays.
         active = getattr(self._ctx, "activation", None)
         parent_id = (
             active.activation_id if active is not None else trace.get("parent_activation_id", "")
@@ -239,6 +240,10 @@ class _RunTimers:
             failure_external_outcome_certainty="UNKNOWN",
         )
         return recorded
+
+
+class _RunTimers(_InstanceSteps):
+    """The timers of the run's own agent instance, as ``ctx.timers``."""
 
     async def set(
         self,

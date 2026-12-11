@@ -10,6 +10,7 @@ from ..context import Context
 from ..lm import Message
 
 if TYPE_CHECKING:
+    from .crons import _RunCrons
     from .timers import _RunTimers
 
 logger = logging.getLogger(__name__)
@@ -186,6 +187,26 @@ class AgentContext(Context):
         if timers is None:
             timers = self.__dict__["_timers"] = _RunTimers(self)
         return timers
+
+    @property
+    def crons(self) -> "_RunCrons":
+        """Recurring crons on this run's own agent instance (preview).
+
+        Available in any run of an agent declared with ``per=...``::
+
+            await ctx.crons.set(
+                "weekly-summary",
+                cron="0 9 * * 1",
+                timezone="Europe/Berlin",
+                content="Summarize last week's reviews.",
+            )
+        """
+        from .crons import _RunCrons
+
+        crons = self.__dict__.get("_crons")
+        if crons is None:
+            crons = self.__dict__["_crons"] = _RunCrons(self)
+        return crons
 
     @property
     def state(self):

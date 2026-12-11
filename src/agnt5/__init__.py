@@ -16,7 +16,7 @@ if not _agnt5_logger.handlers:
     _agnt5_logger.setLevel(_logging.DEBUG if _debug else _logging.INFO)
 
 from . import chat, eval, events, improvement, lm, serverless
-from ._agent_client import AcceptedEvent
+from ._agent_client import AcceptedEvent, AsyncCrons, Crons
 from ._telemetry import get_logger, set_log_level
 from .activation import (
     ActivationEvidence,
@@ -36,7 +36,9 @@ from .agent import (
     AgentRegistry,
     AgentResult,
     AgentStarted,
+    Cron,
     Handoff,
+    MissedFire,
     Skill,
     SkillLoaded,
     Timer,
@@ -122,8 +124,12 @@ from .exceptions import (
     AGNT5Error,
     ApprovalRejectedError,
     ConfigurationError,
+    CronLimitError,
+    CronNotFoundError,
+    CronTooLargeError,
     ExecutionError,
     FileTooLargeError,
+    InvalidCronError,
     InvalidDataContentError,
     InvalidMappingError,
     InvalidTimerError,
@@ -380,7 +386,9 @@ __all__ = [
     "AgentContext",
     "AgentRegistry",
     "AgentResult",
+    "Cron",
     "Handoff",
+    "MissedFire",
     "Skill",
     "SkillLoaded",
     "Timer",
@@ -462,8 +470,10 @@ __all__ = [
     # Client
     "AcceptedEvent",
     "AsyncClient",
+    "AsyncCrons",
     "AsyncMappings",
     "Client",
+    "Crons",
     "Mapping",
     "Mappings",
     "ReceivedEvent",
@@ -511,6 +521,10 @@ __all__ = [
     "InvalidTimerError",
     "TimerAlreadyTakenError",
     "TimerNotFoundError",
+    "InvalidCronError",
+    "CronLimitError",
+    "CronTooLargeError",
+    "CronNotFoundError",
     "ActivationEvidence",
     "ActivationExecution",
     "ActivationRecoveryPolicy",

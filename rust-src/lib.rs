@@ -20,6 +20,7 @@ mod chat;
 mod checkpoint_client;
 mod entity_state;
 mod eval;
+mod instance_crons;
 mod instance_timers;
 mod language_model;
 mod mcp;
@@ -912,6 +913,13 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add(
         "InstanceTimerError",
         m.py().get_type::<instance_timers::InstanceTimerError>(),
+    )?;
+    m.add_class::<instance_crons::PyInstanceCron>()?;
+    m.add_class::<instance_crons::PyInstanceCronSet>()?;
+    m.add_class::<instance_crons::PyInstanceCronCancel>()?;
+    m.add(
+        "InstanceCronError",
+        m.py().get_type::<instance_crons::InstanceCronError>(),
     )?;
     m.add_class::<PyExecuteComponentRequest>()?;
     m.add_class::<PyExecuteComponentResponse>()?;
