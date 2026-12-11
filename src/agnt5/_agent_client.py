@@ -46,6 +46,7 @@ from .exceptions import (
 from .state import StateChange, StateEntry, StateKeyInfo, StateVersion, _check_key, _encode
 
 if TYPE_CHECKING:
+    from ._dead_letters import AsyncDeadLetterQueue, DeadLetterQueue
     from ._outbox import AsyncOutbox, Outbox
     from .client import AsyncClient, Client
 
@@ -1014,6 +1015,14 @@ class AgentInstanceProxy(_InstanceHandle):
 
         return Outbox(*self._outbox_parts())
 
+    @property
+    def dead_letters(self) -> DeadLetterQueue:
+        """The events this instance couldn't handle (preview): ``list``,
+        ``retry`` and ``discard``. Getting it sends nothing."""
+        from ._dead_letters import DeadLetterQueue
+
+        return DeadLetterQueue(*self._outbox_parts())
+
 
 class AgentUserProxy(AgentInstanceProxy):
     """A ``user`` agent's instance for one user, through ``Client``."""
@@ -1091,6 +1100,14 @@ class AsyncAgentInstanceProxy(_InstanceHandle):
         from ._outbox import AsyncOutbox
 
         return AsyncOutbox(*self._outbox_parts())
+
+    @property
+    def dead_letters(self) -> AsyncDeadLetterQueue:
+        """The events this instance couldn't handle (preview), as
+        ``AgentInstanceProxy.dead_letters``; its calls are awaited."""
+        from ._dead_letters import AsyncDeadLetterQueue
+
+        return AsyncDeadLetterQueue(*self._outbox_parts())
 
 
 class AsyncAgentUserProxy(AsyncAgentInstanceProxy):
