@@ -171,6 +171,16 @@ def test_other_refusals_map_as_the_instance_routes_do(mode):
     assert raised.value.code == "DEAD_LETTERS_NOT_ENABLED"
 
 
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize(("event_id", "segment"), [(".", "%2E"), ("..", "%2E%2E")])
+def test_a_dot_only_event_id_stays_one_segment(mode, event_id, segment):
+    seen: list[httpx.Request] = []
+    _call(mode, _answering(204, None, seen), _user, "discard", event_id)
+    assert seen[0].url.raw_path.decode() == (
+        f"/v1/agents/support/users/u_123/dead-letters/{segment}/discard"
+    )
+
+
 @pytest.mark.parametrize("bad", ["", None])
 def test_an_empty_event_id_is_refused_before_sending(bad):
     with pytest.raises(ValueError):

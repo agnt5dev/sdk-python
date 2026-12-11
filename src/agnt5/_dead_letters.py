@@ -14,7 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Mapping, Optional, Union
-from urllib.parse import quote, urljoin
+from urllib.parse import urljoin
 from uuid import uuid4
 
 import httpx
@@ -100,7 +100,9 @@ class _DeadLetterRequests:
         # One key for the whole call, made before the request, so a call
         # sent again, such as by a retrying proxy, is decided once.
         headers["Idempotency-Key"] = uuid4().hex
-        return self._url(quote(event_id, safe=""), action), headers
+        from ._agent_client import _segment
+
+        return self._url(_segment(event_id), action), headers
 
     def _raise_for(self, response: httpx.Response, event_id: Optional[str]) -> None:
         if response.is_success:
