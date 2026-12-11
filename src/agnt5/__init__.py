@@ -16,7 +16,7 @@ if not _agnt5_logger.handlers:
     _agnt5_logger.setLevel(_logging.DEBUG if _debug else _logging.INFO)
 
 from . import chat, eval, events, improvement, lm, serverless
-from ._agent_client import AcceptedEvent
+from ._agent_client import AcceptedEvent, Instance, Principal
 from ._telemetry import get_logger, set_log_level
 from .activation import (
     ActivationEvidence,
@@ -124,7 +124,10 @@ from .exceptions import (
     ConfigurationError,
     ExecutionError,
     FileTooLargeError,
+    InstanceExistsError,
+    InstanceNotFoundError,
     InvalidDataContentError,
+    InvalidInstanceRequestError,
     InvalidMappingError,
     InvalidTimerError,
     KeyKindMismatchError,
@@ -461,6 +464,8 @@ __all__ = [
     "Timeout",
     # Client
     "AcceptedEvent",
+    "Instance",
+    "Principal",
     "AsyncClient",
     "AsyncMappings",
     "Client",
@@ -506,6 +511,9 @@ __all__ = [
     "AgentEventError",
     "AgentInstanceError",
     "AgentInstancesUnavailableError",
+    "InstanceExistsError",
+    "InstanceNotFoundError",
+    "InvalidInstanceRequestError",
     "KeyKindMismatchError",
     "InvalidMappingError",
     "InvalidTimerError",
