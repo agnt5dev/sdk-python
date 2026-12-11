@@ -14,6 +14,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `Agent(approval_expiry=)` (preview), a `timedelta`, says how long each of the agent's approval requests is good for: 72 hours by default. Under one minute raises `ConfigurationError`, and a value that isn't a `timedelta` raises `TypeError`. The worker registers it in the agent's config as `approval_expiry_s`, in whole seconds; a serverless agent's requests keep the default. A request nobody answers in time expires, and a call the model proposed gets `{"error": "expired"}` as its result; an approval that comes too late for its call to run gives `{"error": "expired", "reason": "approval_expired"}`. Needs a runtime that expires requests; an older one ignores the setting.
 - `ApprovalExpiredError` in `agnt5.exceptions`, a `ToolPolicyError` with `code` `"expired"`, raised when a call your own code makes had its approval request, or its approval, expire. Its `result` is the platform's result, and making the call again asks again.
 
+### Fixed
+
+- A workflow that pauses more than once no longer fails at a later pause because of its earlier steps. A resumed run replays the steps its last pause saved, and each replay added another copy of the step to the next pause, so a run with two `wait_for_user` calls could pass the runtime's record size limit at the second pause even though the first one fit. A replayed step, or an answer delivered twice, now replaces its saved entry.
+
 ## [0.17.1] - 2026-12-10
 
 ### Added
