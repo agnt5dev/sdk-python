@@ -194,7 +194,15 @@ class _RunTimers:
         ``call`` gets the step's stable key within the run, which the runtime
         uses to name what it sets, so a retried step lands on the same timer
         even when the run's steps aren't recorded.
+
+        The run's reads of durable state that no change carried are kept
+        first, as before an activation begins: a timer is durable, so a later
+        attempt must read what this one read before setting it. When they
+        can't be kept, the call fails and nothing is set.
         """
+        from ..state import keep_pending_reads
+
+        await keep_pending_reads(self._ctx.run_id)
         step_key = self._ctx.allocate_activation_key(kind, name)
         trace = getattr(self._ctx, "_trace_metadata", None) or {}
         # The step key's ordinal counts within its parent activation only, so
@@ -266,6 +274,9 @@ class _RunTimers:
             AgentInstancesUnavailableError: this run isn't an agent instance's
                 run (``reason="not_an_instance"``), or the runtime doesn't
                 offer timers by key (``reason="unsupported_runtime"``).
+            AgentInstanceError: the run's earlier reads of ``ctx.state``
+                couldn't be kept first; nothing was set, and ``retryable``
+                says whether the same call can succeed later.
         """
         if not isinstance(delay, timedelta):
             raise TypeError(f"delay must be a timedelta, not {type(delay).__name__}")
@@ -322,6 +333,7 @@ class _RunTimers:
             TimerNotFoundError: no timer on the instance has had this key.
             TimerAlreadyTakenError: a run already took the timer's event.
             AgentInstancesUnavailableError: as for ``set``.
+            AgentInstanceError: as for ``set``; nothing was cancelled.
         """
         if not isinstance(key, str) or not key:
             raise ValueError("key must be a non-empty string")

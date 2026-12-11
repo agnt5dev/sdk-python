@@ -178,13 +178,31 @@ class AgentStateError(StateError):
     """A change or read of ``ctx.state`` that the runtime refused.
 
     ``reason`` says why, such as ``"stale_version"`` or ``"value_limit"``.
-    The family of the state errors below, so code that catches
-    ``StateError`` around ``ctx.state`` catches each of them.
+    ``code`` is the stable error code to branch on, and ``retryable`` says
+    whether the same request can succeed later as it stands: a refusal or a
+    conflict can't, so it is ``False``. The family of the state errors below,
+    so code that catches ``StateError`` around ``ctx.state`` catches each of
+    them. A runtime that can't be reached raises ``AgentInstanceError``
+    instead, which is not in this family.
     """
 
-    def __init__(self, message: str, *, reason: str = "") -> None:
+    code: str = "AGENT_STATE_ERROR"
+    retryable: bool = False
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "",
+        code: Optional[str] = None,
+        retryable: Optional[bool] = None,
+    ) -> None:
         super().__init__(message)
         self.reason = reason
+        if code is not None:
+            self.code = code
+        if retryable is not None:
+            self.retryable = retryable
 
 
 class StateConflictError(AgentStateError, RuntimeError):
@@ -196,8 +214,10 @@ class StateConflictError(AgentStateError, RuntimeError):
     no value); ``reason`` is ``"stale_version"``, or ``"exists"`` when
     ``expect_version="new"`` named a key that has a value. It subclasses
     ``RuntimeError`` because earlier releases raised ``RuntimeError`` for a
-    version conflict.
+    version conflict. ``code`` is ``"STATE_CONFLICT"``; not retryable.
     """
+
+    code = "STATE_CONFLICT"
 
     def __init__(
         self,
@@ -228,8 +248,10 @@ class StateRefusedError(AgentStateError):
     ``reason`` says which, such as ``"key_rule"``, ``"not_json"``,
     ``"kind_durable"``, ``"text_not_found"`` or ``"value_limit"``. ``key``
     is the key the change named, and ``limit`` the limit's name when a limit
-    refused it.
+    refused it. ``code`` is ``"STATE_REFUSED"``; not retryable.
     """
+
+    code = "STATE_REFUSED"
 
     def __init__(
         self,
@@ -245,7 +267,12 @@ class StateRefusedError(AgentStateError):
 
 
 class StateExpiredError(AgentStateError):
-    """The state version asked for has expired and can't be read."""
+    """The state version asked for has expired and can't be read.
+
+    ``code`` is ``"STATE_EXPIRED"``; not retryable.
+    """
+
+    code = "STATE_EXPIRED"
 
     def __init__(self, message: str, *, version: int, reason: str = "expired") -> None:
         super().__init__(message, reason=reason)
@@ -257,16 +284,20 @@ class ChildAgentDepthError(AGNT5Error):
 
     Handoffs and agents used as tools nest at most ``limit`` deep in one
     run, which also stops a cycle such as A running B running A. The child
-    was refused before it ran. ``reason`` is ``"child_agent_depth"``.
+    was refused before it ran. ``reason`` is ``"child_agent_depth"``,
+    ``code`` is ``"CHILD_AGENT_DEPTH_EXCEEDED"``, and it is not retryable:
+    the same nesting is refused again.
     """
 
-    reason = "child_agent_depth"
+    code: str = "CHILD_AGENT_DEPTH_EXCEEDED"
+    retryable: bool = False
 
     def __init__(self, limit: int) -> None:
         super().__init__(
             f"A child agent would run deeper than the child agent depth of {limit}: "
             "a handoff or an agent used as a tool nests at most that deep in one run."
         )
+        self.reason = "child_agent_depth"
         self.limit = limit
 
 

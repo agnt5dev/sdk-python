@@ -5,14 +5,15 @@ which decides each change as the runtime's fold does. A new context with
 the same run id is a later attempt of the run.
 """
 
-
 import asyncio
 import base64
 import inspect
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
+from agnt5._core import InstanceStateError
 
 from agnt5 import Agent, Context, tool
 from agnt5.activation import (
@@ -26,13 +27,19 @@ from agnt5.activation import (
     activation_request_from_context,
 )
 from agnt5.agent import AgentRegistry
+from agnt5.agent.instance_tools import current_instance_turn, enter_instance_turn
 from agnt5.events import Completed, ComponentType
 from agnt5.exceptions import (
+    ActivationError,
+    ActivationErrorCode,
+    AgentInstanceError,
     AgentInstancesUnavailableError,
     AgentStateError,
     StateConflictError,
     StateError,
+    StateExpiredError,
     StateRefusedError,
+    TimerNotFoundError,
 )
 from agnt5.lm import GenerateRequest, GenerateResponse, LanguageModel, TokenUsage
 from agnt5.state import StateEntry, StateKeyInfo, StateManager, StateVersion, StateWrite
@@ -212,7 +219,12 @@ async def test_get_entry_returns_value_version_and_label(instance_context, state
         named_key=None,
     )
     notes = await ctx.state.get_entry("notes")
-    assert (notes.value, notes.version, notes.label, notes.ephemeral) == (["a"], 2, "unknown", False)
+    assert (notes.value, notes.version, notes.label, notes.ephemeral) == (
+        ["a"],
+        2,
+        "unknown",
+        False,
+    )
     scratch = await ctx.state.get_entry("scratch")
     assert (scratch.version, scratch.ephemeral) == (None, True)
     assert await ctx.state.entries() == [
@@ -369,9 +381,7 @@ async def test_keys_under_a_prefix_once(instance_context):
 # -- Changes the model proposed ------------------------------------------------
 
 
-async def test_a_change_inside_a_model_tool_call_is_model_proposed(
-    instance_context, state_engine
-):
+async def test_a_change_inside_a_model_tool_call_is_model_proposed(instance_context, state_engine):
     @tool
     async def helper(ctx: Context) -> str:
         """Called by the note tool's own code."""
@@ -612,3 +622,195 @@ async def test_starting_version_is_the_same_on_every_attempt(instance_context, s
     await retry.state.keys()
     assert retry.state.starting_version == 2
     assert state_engine.state_version == 4
+
+
+async def test_a_timer_call_keeps_the_runs_reads_before_it(instance_context, state_engine):
+    order: list = []
+    ctx = instance_context()
+    original_keep = state_engine.keep_instance_state_reads_async
+
+    async def keep(run_id, metadata, reads):
+        order.append(("keep", [read_id for read_id, _ in reads]))
+        return await original_keep(run_id, metadata, reads)
+
+    async def set_timer(run_id, metadata, key, delay_ms, content, step_key, thread_id):
+        order.append(("set_timer", key))
+        return SimpleNamespace(
+            timer_id="timer-1",
+            key=key,
+            state="pending",
+            due_at_ns=0,
+            thread_id=thread_id,
+            content=content,
+            set_at_ns=0,
+            set_by_run_id=run_id,
+            event_id=None,
+            taken_by_run_id=None,
+        )
+
+    async def cancel_timer(run_id, metadata, key, step_key):
+        order.append(("cancel_timer", key))
+        return SimpleNamespace(outcome="not_found", timer=None)
+
+    ctx._worker.keep_instance_state_reads_async = keep
+    ctx._worker.set_instance_timer_async = set_timer
+    ctx._worker.cancel_instance_timer_async = cancel_timer
+    token = enter_instance_turn(RUN_ID, "thread-1")
+    try:
+        await ctx.state.get("notes")
+        await ctx.timers.set(timedelta(minutes=5), "check in", key="check-in")
+        await ctx.state.keys()
+        with pytest.raises(TimerNotFoundError):
+            await ctx.timers.cancel("check-in")
+    finally:
+        current_instance_turn.reset(token)
+
+    assert order == [
+        ("keep", ["state:get:notes:0"]),
+        ("set_timer", "check-in"),
+        ("keep", ["state:keys::0"]),
+        ("cancel_timer", "check-in"),
+    ]
+
+
+async def test_a_timer_isnt_set_when_the_reads_before_it_cant_be_kept(
+    instance_context, state_engine
+):
+    ctx = instance_context()
+    set_calls: list = []
+
+    async def keep(run_id, metadata, reads):
+        raise InstanceStateError("SERVICE_UNAVAILABLE", "the engine is unavailable", True)
+
+    async def set_timer(*args):  # pragma: no cover - must not be reached
+        set_calls.append(args)
+
+    ctx._worker.keep_instance_state_reads_async = keep
+    ctx._worker.set_instance_timer_async = set_timer
+    token = enter_instance_turn(RUN_ID, "thread-1")
+    try:
+        await ctx.state.get("notes")
+        with pytest.raises(AgentInstanceError) as raised:
+            await ctx.timers.set(timedelta(minutes=5), "check in", key="check-in")
+    finally:
+        current_instance_turn.reset(token)
+
+    assert raised.value.retryable is True
+    assert set_calls == []
+    # The read is still pending, so the next change carries it.
+    await ctx.state.set("seen", True)
+    assert state_engine.changes[-1]["reads"] == ["state:get:notes:0"]
+
+
+# -- Native failures -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("code", "retryable"),
+    [
+        ("SERVICE_UNAVAILABLE", True),
+        ("CONNECTION_FAILED", True),
+        ("EXECUTION_TIMEOUT", True),
+        ("INTERNAL_ERROR", False),
+        ("RESOURCE_EXHAUSTED", False),
+    ],
+)
+async def test_an_outage_raises_agent_instance_error_with_its_retryable_flag(
+    instance_context, code, retryable
+):
+    ctx = instance_context()
+
+    async def failing(*_args, **_kwargs):
+        raise InstanceStateError(code, "the runtime didn't answer", retryable)
+
+    ctx._worker.read_instance_state_async = failing
+    ctx._worker.change_instance_state_async = failing
+    for attempt in (ctx.state.get("notes"), ctx.state.set("notes", "x")):
+        with pytest.raises(AgentInstanceError) as raised:
+            await attempt
+        assert not isinstance(raised.value, StateError)
+        assert (raised.value.code, raised.value.retryable) == (code, retryable)
+        assert isinstance(raised.value.__cause__, InstanceStateError)
+
+
+async def test_a_malformed_request_is_a_refusal_in_the_state_family(instance_context):
+    ctx = instance_context()
+
+    async def refused(*_args, **_kwargs):
+        raise InstanceStateError("INVALID_INPUT", "kept reads are past the limit", False)
+
+    ctx._worker.change_instance_state_async = refused
+    with pytest.raises(AgentStateError) as raised:
+        await ctx.state.set("notes", "x")
+    assert (raised.value.reason, raised.value.code, raised.value.retryable) == (
+        "invalid_input",
+        "INVALID_INPUT",
+        False,
+    )
+
+
+async def test_stale_authority_and_a_runtime_without_state_keep_their_errors(instance_context):
+    ctx = instance_context()
+
+    async def stale(*_args, **_kwargs):
+        raise InstanceStateError("STALE_AUTHORITY", "the lease moved on", False)
+
+    async def off(*_args, **_kwargs):
+        raise InstanceStateError("INSTANCE_STATE_NOT_ENABLED", "off", False)
+
+    ctx._worker.read_instance_state_async = stale
+    with pytest.raises(ActivationError) as raised:
+        await ctx.state.get("notes")
+    assert raised.value.code is ActivationErrorCode.STALE_AUTHORITY
+
+    ctx._worker.read_instance_state_async = off
+    with pytest.raises(AgentInstancesUnavailableError) as unavailable:
+        await ctx.state.get("notes")
+    assert unavailable.value.reason == "unsupported_runtime"
+
+
+def test_state_errors_carry_a_stable_code_and_are_not_retryable():
+    errors = {
+        AgentStateError("refused", reason="starting_version_unread"): "AGENT_STATE_ERROR",
+        StateConflictError("stale", key="notes", current_version=2): "STATE_CONFLICT",
+        StateRefusedError("refused", reason="key_rule", key="a b"): "STATE_REFUSED",
+        StateExpiredError("expired", version=3): "STATE_EXPIRED",
+    }
+    for error, code in errors.items():
+        assert (error.code, error.retryable) == (code, False)
+    # The run-state path's old keyword arguments still build a conflict.
+    legacy = StateConflictError("stale", entity_type="state", scope="run", expected_version=4)
+    assert (legacy.code, legacy.expected_version, legacy.scope) == ("STATE_CONFLICT", 4, "run")
+
+
+# -- The kept-reads batch limit ------------------------------------------------
+
+
+async def test_kept_reads_are_counted_as_the_record_holds_them(instance_context, state_engine):
+    # 12 reads of a 60 KiB value: about 720 KiB as sent, about 960 KiB in
+    # base64, so a 13th would take the record past 1 MiB.
+    state_engine.api_set("big", "x" * (60 * 1024))
+    ctx = instance_context()
+
+    for _ in range(13):
+        await ctx.state.get("big")
+
+    assert [len(batch) for batch in state_engine.keeps] == [12]
+
+
+async def test_a_change_with_a_large_value_doesnt_carry_reads_past_the_limit(
+    instance_context, state_engine
+):
+    # 12 reads take about 964 KiB in the record, so they fit on their own,
+    # but not beside a 63 KiB value.
+    state_engine.api_set("big", "x" * (60 * 1024))
+    ctx = instance_context()
+    for _ in range(12):
+        await ctx.state.get("big")
+    assert state_engine.keeps == []
+
+    await ctx.state.set("other", "y" * (63 * 1024))
+
+    # The reads were kept on their own, and the change carried none.
+    assert [len(batch) for batch in state_engine.keeps] == [12]
+    assert state_engine.changes[-1]["reads"] == []

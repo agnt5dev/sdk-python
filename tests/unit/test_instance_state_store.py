@@ -439,3 +439,73 @@ def test_history_of_every_key_sends_only_the_limit(mode):
     _call(mode, _answer(200, {"state_version": 0, "versions": []}, seen), _user, "history")
 
     assert dict(seen[0].url.params) == {"limit": "50"}
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("reason", ["key_rule", "not_json", "no_value", "expect_version_required"])
+def test_a_bad_request_for_a_rule_of_state_raises_state_refused_error(mode, reason):
+    with pytest.raises(StateRefusedError) as raised:
+        _call(
+            mode,
+            _answer(400, {"error": "refused", "error_code": "INVALID_REQUEST", "reason": reason}),
+            _user,
+            "set",
+            "notes",
+            "v",
+            expect_version=1,
+            edit_id="e-1",
+        )
+
+    assert (raised.value.reason, raised.value.key) == (reason, "notes")
+    assert (raised.value.code, raised.value.retryable) == ("STATE_REFUSED", False)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_a_bad_request_that_isnt_a_rule_of_state_stays_an_agent_instance_error(mode):
+    with pytest.raises(AgentInstanceError) as raised:
+        _call(
+            mode,
+            _answer(
+                400,
+                {
+                    "error": "edit_id is required",
+                    "error_code": "INVALID_REQUEST",
+                    "reason": "edit_id_required",
+                },
+            ),
+            _user,
+            "delete",
+            "notes",
+            expect_version=1,
+            edit_id="e-1",
+        )
+
+    assert not isinstance(raised.value, AgentStateError)
+    assert (raised.value.code, raised.value.retryable) == ("INVALID_REQUEST", False)
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("method", ["set", "delete"])
+def test_a_key_the_runtime_would_refuse_is_refused_before_it_is_sent(mode, method):
+    seen: list[httpx.Request] = []
+    args = ("../notes", "v") if method == "set" else ("../notes",)
+    with pytest.raises(StateRefusedError) as raised:
+        _call(mode, _answer(200, {}, seen), _user, method, *args, expect_version=1, edit_id="e-1")
+
+    assert (raised.value.reason, raised.value.key) == ("key_rule", "../notes")
+    assert seen == []
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_an_outage_is_a_retryable_agent_instance_error_not_a_refusal(mode):
+    with pytest.raises(AgentInstanceError) as raised:
+        _call(
+            mode,
+            _answer(503, {"error": "the engine is unavailable", "error_code": "UNAVAILABLE"}),
+            _user,
+            "get_entry",
+            "notes",
+        )
+
+    assert not isinstance(raised.value, AgentStateError)
+    assert (raised.value.code, raised.value.retryable) == ("UNAVAILABLE", True)

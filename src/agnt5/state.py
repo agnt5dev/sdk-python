@@ -29,10 +29,11 @@ import re
 import weakref
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Literal, Optional, Tuple, Union
+from typing import Any, Dict, List, Literal, NoReturn, Optional, Tuple, Union
 
 from ._state_adapter import StateAdapter as EntityStateAdapter
 from .exceptions import (
+    AgentInstanceError,
     AgentInstancesUnavailableError,
     AgentStateError,
     StateConflictError,
@@ -43,15 +44,19 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "Label",
+    "SessionContext",
     "StateChange",
     "StateEntry",
     "StateKeyInfo",
     "StateManager",
     "StateVersion",
     "StateWrite",
+    "UserContext",
 ]
 
-#: A value's taint label: who could have written its content.
+#: A value's taint label: who could have written its content. Public because
+#: ``StateEntry.label`` and ``StateKeyInfo.label`` are typed with it; ``agnt5``
+#: exports it too, so its import path stays when other features label content.
 Label = Literal["trusted", "untrusted", "unknown"]
 
 
@@ -128,8 +133,16 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 # refused with a clear error before anything is sent.
 _MAX_KEY_BYTES = 200
 _MAX_VALUE_BYTES = 64 * 1024
-#: A batch of kept reads is sent before it passes this.
+# The batch limit for kept reads: the value of sdk-core's
+# instance_state::MAX_KEPT_READS_BYTES, which the native module doesn't
+# expose, mirrored here. The runtime counts read ids and answers as sent, but
+# the journal record holds each answer in base64, and a change carries its
+# own value beside its reads, so the SDK counts what the record will hold
+# (see _kept_size) and stays under the limit either way.
 _MAX_KEPT_READS_BYTES = 1024 * 1024
+# The JSON around one kept read in the record: its field names, quotes and
+# separators. Counted so many small reads can't add up past the limit.
+_KEPT_READ_OVERHEAD = 32
 _KEY_CHARACTERS = re.compile(r"^[A-Za-z0-9_./-]+$")
 
 # The dispatch fields that carry the run's lease to the runtime, which checks
@@ -431,14 +444,35 @@ def _native_error_class() -> Optional[type]:
     return InstanceStateError
 
 
-def _raise_native(error: BaseException) -> None:
-    """Raise the typed error for a request the runtime refused, or ``error``
-    as it is when it isn't one."""
+# sdk-core's codes for a request the runtime refused as malformed. Sending it
+# again can't help, so these stay in the state errors' family. Every other
+# code is a runtime that couldn't answer (unavailable, timed out, or failed
+# inside), which says nothing about the state itself.
+_REFUSAL_CODES = frozenset({"INVALID_INPUT", "INVALID_MESSAGE", "INVALID_STATE"})
+
+
+def _kept_size(read_id: str, result: bytes) -> int:
+    """The bytes one kept read takes in the journal record: its id, its
+    answer in base64, and the JSON around them."""
+    return len(read_id.encode("utf-8")) + 4 * ((len(result) + 2) // 3) + _KEPT_READ_OVERHEAD
+
+
+def _raise_native(error: BaseException) -> NoReturn:
+    """Raise the typed error for a request the native client failed, or
+    ``error`` as it is when it isn't one.
+
+    The native error carries sdk-core's ``(code, message, retryable)``. A
+    refusal raises ``AgentStateError``, as the runtime's other refusals do;
+    an outage raises ``AgentInstanceError`` with the code and ``retryable``,
+    as the instance timers and the backend store do, so a caller retrying on
+    ``retryable`` doesn't mistake it for a refusal of the change.
+    """
     native = _native_error_class()
     if native is None or not isinstance(error, native) or not error.args:
         raise error
     code = str(error.args[0])
     message = str(error.args[1]) if len(error.args) > 1 else str(error)
+    retryable = bool(error.args[2]) if len(error.args) > 2 else False
     if code == "INSTANCE_STATE_NOT_ENABLED":
         raise AgentInstancesUnavailableError(
             "unsupported_runtime",
@@ -449,7 +483,9 @@ def _raise_native(error: BaseException) -> None:
         from .exceptions import ActivationError, ActivationErrorCode
 
         raise ActivationError(ActivationErrorCode.STALE_AUTHORITY, message) from error
-    raise AgentStateError(message, reason=code.lower()) from error
+    if code in _REFUSAL_CODES:
+        raise AgentStateError(message, reason=code.lower(), code=code) from error
+    raise AgentInstanceError(message, code=code, retryable=retryable) from error
 
 
 class _InstanceSession:
@@ -480,14 +516,26 @@ class _InstanceSession:
         reads, self._pending, self._pending_bytes = self._pending, [], 0
         return reads
 
+    async def reads_for_change(self, change_bytes: int) -> List[Tuple[str, bytes]]:
+        """The pending reads a change of ``change_bytes`` can carry.
+
+        The change's record holds its value and its reads together, so when
+        both would pass the limit the reads are kept on their own first, and
+        the change carries none.
+        """
+        if self._pending and self._pending_bytes + change_bytes > _MAX_KEPT_READS_BYTES:
+            await self.flush()
+        return self.take_reads()
+
     def put_back(self, reads: List[Tuple[str, bytes]]) -> None:
         # Not known to be kept: keeping a read twice is harmless, losing one
         # isn't.
         self._pending = list(reads) + self._pending
-        self._pending_bytes = sum(len(i) + len(r) for i, r in self._pending)
+        self._pending_bytes = sum(_kept_size(i, r) for i, r in self._pending)
 
     async def pend(self, read_id: str, result: bytes) -> None:
-        size = len(read_id) + len(result)
+        # A read past the limit on its own can't be split, so it goes alone.
+        size = _kept_size(read_id, result)
         if self._pending and self._pending_bytes + size > _MAX_KEPT_READS_BYTES:
             await self.flush()
         self._pending.append((read_id, result))
@@ -591,27 +639,18 @@ class _InstanceState:
             )
         return worker
 
-    @staticmethod
-    def _origin() -> Tuple[bool, Optional[str]]:
-        """Whether the calling code runs inside a tool call the model proposed,
-        and that call's step."""
-        from .activation import ActivationOrigin, _enclosing_activations
+    async def _change(
+        self, op: str, key: str, hash_args: tuple, *, size: int = 0, **fields: Any
+    ) -> Any:
+        """Send one change. ``size`` is the bytes of its own value or text,
+        counted with the reads it carries against the batch limit."""
+        from .activation import enclosing_model_tool_step
 
-        proposed = [
-            frame
-            for frame in _enclosing_activations.get()
-            if getattr(frame, "origin", None) is ActivationOrigin.MODEL
-        ]
-        if not proposed:
-            return False, None
-        return True, proposed[-1].step or None
-
-    async def _change(self, op: str, key: str, hash_args: tuple, **fields: Any) -> Any:
         worker = self._worker()
         step_key = self._named(f"state:{op}", f"{key}:{_args_hash(*hash_args)}")
-        model_proposed, tool_step = self._origin()
+        model_proposed, tool_step = enclosing_model_tool_step()
         session = self._session
-        reads = session.take_reads()
+        reads = await session.reads_for_change(len(key.encode("utf-8")) + size)
         try:
             answer = await worker.change_instance_state_async(
                 session.run_id,
@@ -662,7 +701,11 @@ class _InstanceState:
         )
 
     async def _read(
-        self, kind: str, *, key: Optional[str] = None, prefix: Optional[str] = None,
+        self,
+        kind: str,
+        *,
+        key: Optional[str] = None,
+        prefix: Optional[str] = None,
         with_values: bool,
     ) -> Any:
         worker = self._worker()
@@ -737,6 +780,7 @@ class _InstanceState:
             "set",
             key,
             (encoded.decode("utf-8"), bool(ephemeral), expect_version),
+            size=len(encoded),
             value=encoded,
             ephemeral=bool(ephemeral),
             **expect,
@@ -757,6 +801,7 @@ class _InstanceState:
             "edit",
             key,
             (old_text, new_text, expect_version),
+            size=len(old_text.encode("utf-8")) + len(new_text.encode("utf-8")),
             old_text=old_text,
             new_text=new_text,
             **expect,
@@ -765,7 +810,9 @@ class _InstanceState:
 
     async def append(self, key: str, text: str) -> StateWrite:
         _check_key(key)
-        answer = await self._change("append", key, (text,), text=text)
+        answer = await self._change(
+            "append", key, (text,), size=len(text.encode("utf-8")), text=text
+        )
         return StateWrite(key=answer.key or key, version=answer.value_version)
 
     async def clear(self) -> None:

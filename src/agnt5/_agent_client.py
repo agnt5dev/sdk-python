@@ -16,7 +16,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, Optional, Union
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from urllib.parse import quote, urljoin
 from uuid import uuid4
 
@@ -30,7 +30,7 @@ from .exceptions import (
     StateConflictError,
     StateRefusedError,
 )
-from .state import StateChange, StateEntry, StateKeyInfo, StateVersion, _encode
+from .state import StateChange, StateEntry, StateKeyInfo, StateVersion, _check_key, _encode
 
 if TYPE_CHECKING:
     from .client import AsyncClient, Client
@@ -160,7 +160,16 @@ class _InstanceHandle:
         raise _refusal(response, self._name, self._key)
 
 
-ExpectVersion = Union[int, Literal["new"]]
+ExpectVersion = int | Literal["new"]
+
+
+# The reasons the gateway gives a 400 that are rules of state, each also a
+# reason the runtime refuses a change with. ``edit_id_required`` isn't one:
+# it is a rule of the API request, not of the change, so it stays a plain
+# refusal of the request.
+_REFUSED_REQUEST_REASONS = frozenset(
+    {"key_rule", "not_json", "no_value", "expect_version_required"}
+)
 
 
 def _expected(expect_version: Any, *, allow_new: bool) -> Any:
@@ -207,8 +216,8 @@ class _Request:
     method: str
     url: str
     headers: dict[str, str]
-    params: Optional[dict[str, str]] = None
-    content: Optional[bytes] = None
+    params: dict[str, str] | None = None
+    content: bytes | None = None
 
 
 class _StateRoutes:
@@ -222,9 +231,9 @@ class _StateRoutes:
         method: str,
         path: str,
         *,
-        params: Optional[dict[str, str]] = None,
-        body: Optional[dict[str, Any]] = None,
-        value: Optional[bytes] = None,
+        params: dict[str, str] | None = None,
+        body: dict[str, Any] | None = None,
+        value: bytes | None = None,
     ) -> _Request:
         handle = self._handle
         base = f"v1/agents/{handle._name}/{handle._route}/{_segment(handle._key)}/state"
@@ -251,6 +260,9 @@ class _StateRoutes:
         return self._request("GET", "", params={"prefix": prefix})
 
     def set(self, key: str, value: Any, expect_version: Any, edit_id: Any, cause: Any) -> _Request:
+        # Checked as a run's change is, so a key the runtime would refuse is
+        # refused here, with the same error, before anything is sent.
+        _check_key(key)
         body = {
             "key": key,
             "expect_version": _expected(expect_version, allow_new=True),
@@ -262,6 +274,7 @@ class _StateRoutes:
         return self._request("PUT", "/value", body=body, value=_encode(key, value))
 
     def delete(self, key: str, expect_version: Any, edit_id: Any, cause: Any) -> _Request:
+        _check_key(key)
         body = {
             "key": key,
             "expect_version": _expected(expect_version, allow_new=False),
@@ -270,9 +283,7 @@ class _StateRoutes:
         }
         return self._request("DELETE", "/value", body=body)
 
-    def history(
-        self, key: Optional[str], run: Optional[str], limit: int, before: Optional[int]
-    ) -> _Request:
+    def history(self, key: str | None, run: str | None, limit: int, before: int | None) -> _Request:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise ValueError(f"limit must be a positive int, got {limit!r}")
         params = {"limit": str(limit)}
@@ -286,7 +297,7 @@ class _StateRoutes:
 
     # -- answers ----------------------------------------------------------------
 
-    def _body(self, response: httpx.Response) -> dict[str, Any]:
+    def _body(self, response: httpx.Response, key: str | None = None) -> dict[str, Any]:
         if response.is_success:
             return response.json()
         try:
@@ -310,6 +321,13 @@ class _StateRoutes:
                 key=body.get("key"),
                 limit=body.get("limit"),
             )
+        reason = body.get("reason")
+        if response.status_code == 400 and reason in _REFUSED_REQUEST_REASONS:
+            # The gateway checks the request before the runtime sees it, and
+            # refuses a missing key, value or body as a bad request. Each is a
+            # rule of state as the runtime's refusals are, so it raises the
+            # same error a run's change would.
+            raise StateRefusedError(message, reason=reason, key=body.get("key") or key)
         if code == "INSTANCE_STATE_NOT_ENABLED":
             raise AgentInstancesUnavailableError(
                 "unsupported_runtime",
@@ -318,14 +336,12 @@ class _StateRoutes:
             )
         raise _refusal(response, self._handle._name, self._handle._key, "the state request")
 
-    def entry(self, response: httpx.Response) -> Optional[StateEntry]:
-        entry = self._body(response).get("entry")
+    def entry(self, response: httpx.Response, key: str) -> StateEntry | None:
+        entry = self._body(response, key).get("entry")
         return None if entry is None else _entry(entry)
 
     def all(self, response: httpx.Response) -> dict[str, StateEntry]:
-        return {
-            entry["key"]: _entry(entry) for entry in self._body(response).get("entries") or []
-        }
+        return {entry["key"]: _entry(entry) for entry in self._body(response).get("entries") or []}
 
     def infos(self, response: httpx.Response) -> list[StateKeyInfo]:
         return [
@@ -339,8 +355,8 @@ class _StateRoutes:
             for entry in self._body(response).get("entries") or []
         ]
 
-    def change(self, response: httpx.Response) -> StateChange:
-        body = self._body(response)
+    def change(self, response: httpx.Response, key: str) -> StateChange:
+        body = self._body(response, key)
         return StateChange(
             state_version=int(body["state_version"]),
             value_version=body.get("value_version"),
@@ -384,9 +400,9 @@ class InstanceStateStore:
             headers=request.headers,
         )
 
-    def get_entry(self, key: str) -> Optional[StateEntry]:
+    def get_entry(self, key: str) -> StateEntry | None:
         """The current value with its value version and label, or ``None``."""
-        return self._routes.entry(self._send(self._routes.get_entry(key)))
+        return self._routes.entry(self._send(self._routes.get_entry(key)), key)
 
     def get_all(self, *, prefix: str = "") -> dict[str, StateEntry]:
         """Every durable value under ``prefix``, by key."""
@@ -403,7 +419,7 @@ class InstanceStateStore:
         *,
         expect_version: ExpectVersion,
         edit_id: str,
-        cause: Optional[str] = None,
+        cause: str | None = None,
     ) -> StateChange:
         """Set ``key`` to ``value`` if its value version is still ``expect_version``.
 
@@ -411,28 +427,34 @@ class InstanceStateStore:
 
         Raises:
             StateConflictError: The value changed since that version.
-            StateRefusedError: A rule or limit refused it, or ``edit_id`` was
-                used for a different change.
+            StateRefusedError: A rule or limit refused it, such as a key the
+                SDK refuses before sending (``reason="key_rule"``), or
+                ``edit_id`` was used for a different change.
+            AgentInstanceError: Any other refusal, with the API's ``code``;
+                ``retryable`` for a 429 or a 5xx.
         """
         return self._routes.change(
-            self._send(self._routes.set(key, value, expect_version, edit_id, cause))
+            self._send(self._routes.set(key, value, expect_version, edit_id, cause)), key
         )
 
     def delete(
-        self, key: str, *, expect_version: int, edit_id: str, cause: Optional[str] = None
+        self, key: str, *, expect_version: int, edit_id: str, cause: str | None = None
     ) -> StateChange:
-        """Delete ``key`` if its value version is still ``expect_version``."""
+        """Delete ``key`` if its value version is still ``expect_version``.
+
+        Raises the errors ``set`` raises.
+        """
         return self._routes.change(
-            self._send(self._routes.delete(key, expect_version, edit_id, cause))
+            self._send(self._routes.delete(key, expect_version, edit_id, cause)), key
         )
 
     def history(
         self,
-        key: Optional[str] = None,
+        key: str | None = None,
         *,
-        run: Optional[str] = None,
+        run: str | None = None,
         limit: int = 50,
-        before: Optional[int] = None,
+        before: int | None = None,
     ) -> list[StateVersion]:
         """The change log, newest first: every change, or those to ``key``, or
         those run ``run`` made, before state version ``before``."""
@@ -456,9 +478,9 @@ class AsyncInstanceStateStore:
             headers=request.headers,
         )
 
-    async def get_entry(self, key: str) -> Optional[StateEntry]:
+    async def get_entry(self, key: str) -> StateEntry | None:
         """As ``InstanceStateStore.get_entry``."""
-        return self._routes.entry(await self._send(self._routes.get_entry(key)))
+        return self._routes.entry(await self._send(self._routes.get_entry(key)), key)
 
     async def get_all(self, *, prefix: str = "") -> dict[str, StateEntry]:
         """As ``InstanceStateStore.get_all``."""
@@ -475,26 +497,26 @@ class AsyncInstanceStateStore:
         *,
         expect_version: ExpectVersion,
         edit_id: str,
-        cause: Optional[str] = None,
+        cause: str | None = None,
     ) -> StateChange:
         """As ``InstanceStateStore.set``."""
         request = self._routes.set(key, value, expect_version, edit_id, cause)
-        return self._routes.change(await self._send(request))
+        return self._routes.change(await self._send(request), key)
 
     async def delete(
-        self, key: str, *, expect_version: int, edit_id: str, cause: Optional[str] = None
+        self, key: str, *, expect_version: int, edit_id: str, cause: str | None = None
     ) -> StateChange:
         """As ``InstanceStateStore.delete``."""
         request = self._routes.delete(key, expect_version, edit_id, cause)
-        return self._routes.change(await self._send(request))
+        return self._routes.change(await self._send(request), key)
 
     async def history(
         self,
-        key: Optional[str] = None,
+        key: str | None = None,
         *,
-        run: Optional[str] = None,
+        run: str | None = None,
         limit: int = 50,
-        before: Optional[int] = None,
+        before: int | None = None,
     ) -> list[StateVersion]:
         """As ``InstanceStateStore.history``."""
         request = self._routes.history(key, run, limit, before)

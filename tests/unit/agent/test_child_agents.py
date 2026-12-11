@@ -356,7 +356,9 @@ async def test_the_ninth_nested_child_is_refused_naming_the_limit(instance_conte
     with pytest.raises(ChildAgentDepthError) as raised:
         await nested(8)
     assert raised.value.reason == "child_agent_depth"
+    assert "reason" in vars(raised.value)
     assert raised.value.limit == 8
+    assert (raised.value.code, raised.value.retryable) == ("CHILD_AGENT_DEPTH_EXCEEDED", False)
     assert "8" in str(raised.value)
     assert isinstance(raised.value, AGNT5Error)
     assert len(model.requests) == 1

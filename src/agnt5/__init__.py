@@ -286,6 +286,7 @@ from .scorer import (
     scorer,
 )
 from .state import (
+    Label,
     SessionContext,
     StateChange,
     StateEntry,
@@ -379,6 +380,7 @@ __all__ = [
     "StateWrite",
     "StateVersion",
     "StateChange",
+    "Label",
     "SessionContext",
     "UserContext",
     # Memory components

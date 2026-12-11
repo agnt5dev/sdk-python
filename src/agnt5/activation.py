@@ -122,6 +122,18 @@ def enclosing_child_depth() -> int:
     return sum(1 for frame in _enclosing_activations.get() if frame.kind is ActivationKind.CHILD)
 
 
+def enclosing_model_tool_step() -> tuple[bool, str | None]:
+    """Whether the calling code runs inside a tool call the model proposed,
+    and the step of the innermost such call (``None`` when it has none)."""
+
+    proposed = [
+        frame for frame in _enclosing_activations.get() if frame.origin is ActivationOrigin.MODEL
+    ]
+    if not proposed:
+        return False, None
+    return True, proposed[-1].step or None
+
+
 class UInt64(int):
     """An explicitly unsigned integer for cross-language canonical values."""
 
