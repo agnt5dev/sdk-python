@@ -223,6 +223,71 @@ def _message_from_dict(data: Dict[str, Any]) -> Message:
     )
 
 
+def _history_tool_call(call: Dict[str, Any]) -> Dict[str, Any]:
+    """A tool call in the shape the agent's own replies use. History in the
+    OpenAI shape nests the name and arguments under ``function``."""
+    function = call.get("function")
+    if isinstance(function, dict):
+        return {
+            "id": call.get("id"),
+            "name": function.get("name"),
+            "arguments": function.get("arguments", "{}"),
+        }
+    return dict(call)
+
+
+def _history_text(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    return json.dumps(content, default=str)
+
+
+def _messages_from_history(history: List[Any]) -> List[Message]:
+    """Messages for a run's explicit ``history``, which may be dicts.
+
+    An assistant message keeps its tool calls, and a tool result its call
+    id, when the history holds both a call and its result: a provider pairs
+    them and refuses either one alone. Saved history often keeps an
+    assistant message's calls without their results, so those calls are
+    dropped and the message keeps only its text, and a result whose call
+    isn't in the history is kept as plain text.
+    """
+    results = {
+        entry.get("tool_call_id")
+        for entry in history
+        if isinstance(entry, dict) and entry.get("tool_call_id")
+    }
+    paired: set = set()
+    for entry in history:
+        if isinstance(entry, dict) and entry.get("role") == "assistant":
+            calls = [_history_tool_call(c) for c in entry.get("tool_calls") or []]
+            if calls and all(c.get("id") in results for c in calls):
+                paired.update(c["id"] for c in calls)
+
+    messages: List[Message] = []
+    for entry in history:
+        if not isinstance(entry, dict):
+            # A Message, or something that stands for one.
+            messages.append(entry)
+            continue
+        role = entry.get("role", "user")
+        content = _history_text(entry.get("content"))
+        call_id = entry.get("tool_call_id")
+        if call_id and call_id in paired:
+            messages.append(Message.tool_result(call_id, content))
+        elif role == "assistant":
+            calls = [_history_tool_call(c) for c in entry.get("tool_calls") or []]
+            kept = calls if calls and all(c.get("id") in paired for c in calls) else None
+            messages.append(Message.assistant(content, tool_calls=kept))
+        elif role == "system":
+            messages.append(Message.system(content))
+        else:
+            messages.append(Message.user(content))
+    return messages
+
+
 #: How deep child agents (handoffs and agents used as tools) nest in one run,
 #: below the run's own agent.
 CHILD_AGENT_DEPTH = 8
@@ -1598,24 +1663,7 @@ class Agent:
             if _resume is not None:
                 messages = list(_resume.messages)
             elif history:
-                # Convert dicts to Message objects if needed (for JSON history from platform)
-                for msg in history:
-                    if isinstance(msg, Message):
-                        messages.append(msg)
-                    elif isinstance(msg, dict):
-                        role_str = msg.get("role", "user")
-                        content = msg.get("content", "")
-                        if role_str == "user":
-                            messages.append(Message.user(content))
-                        elif role_str == "assistant":
-                            messages.append(Message.assistant(content))
-                        elif role_str == "system":
-                            messages.append(Message.system(content))
-                        else:
-                            messages.append(Message.user(content))
-                    else:
-                        # Try to use it as a Message anyway
-                        messages.append(msg)
+                messages.extend(_messages_from_history(history))
                 self.logger.debug(f"Prepended {len(history)} messages from explicit history")
 
             if _resume is None:
