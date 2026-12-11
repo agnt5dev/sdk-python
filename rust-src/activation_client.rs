@@ -5,7 +5,7 @@ use agnt5_sdk_core::error::{ErrorCode, SdkError};
 use agnt5_sdk_core::pb::{
     activation_payload, ActivationEvidence, ActivationExternalOutcomeCertainty, ActivationPayload,
     ActivationStatus, ActivationUsage, BeginActivationRequest, ChildActivationLinkage,
-    CommitApprovalWaitRequest, CompleteActivationRequest, FailActivationRequest,
+    CommitApprovalWaitRequest, CompleteActivationRequest, FailActivationRequest, ModelCallBounds,
 };
 use agnt5_sdk_core::runtime_adapter::{ActivationAdapter, ActivationDecision};
 use agnt5_sdk_core::worker::Worker as CoreWorker;
@@ -116,6 +116,43 @@ pub struct PyActivationDecision {
     /// Why the call was refused, on `DENIED`.
     #[pyo3(get)]
     pub policy_reason: String,
+    /// The output-token limit the runtime reserved for a model call on a
+    /// run with a cost cap, on `EXECUTE`. The worker sends it to the
+    /// provider so the call can't spend more than was reserved.
+    #[pyo3(get)]
+    pub spend_max_output_tokens: Option<u32>,
+    /// What the runtime reserved for that call, in micro-dollars.
+    #[pyo3(get)]
+    pub spend_reservation_micros: Option<i64>,
+    /// The receipt's error code, on `UNKNOWN_OUTCOME`, such as
+    /// `run_cost_cap` for a call the run's cost cap refused.
+    #[pyo3(get)]
+    pub error_code: String,
+    /// The receipt's inline error data, on `UNKNOWN_OUTCOME`.
+    #[pyo3(get)]
+    pub error_data: Option<Vec<u8>>,
+}
+
+impl PyActivationDecision {
+    /// A decision with no receipt fields set; each outcome fills its own.
+    fn empty(kind: &str, activation_id: String) -> Self {
+        Self {
+            kind: kind.to_string(),
+            activation_id,
+            attempt: 0,
+            accepted_journal_offset: 0,
+            fence_token: Vec::new(),
+            replay_output: None,
+            message: String::new(),
+            request_id: String::new(),
+            policy_result: None,
+            policy_reason: String::new(),
+            spend_max_output_tokens: None,
+            spend_reservation_micros: None,
+            error_code: String::new(),
+            error_data: None,
+        }
+    }
 }
 
 #[pyclass]
@@ -224,16 +261,12 @@ async fn reconnect_after_panic<A, T>(
 fn decision_to_python(decision: ActivationDecision) -> PyResult<PyActivationDecision> {
     match decision {
         ActivationDecision::Execute(receipt) => Ok(PyActivationDecision {
-            kind: "EXECUTE".to_string(),
-            activation_id: receipt.activation_id,
             attempt: receipt.attempt,
             accepted_journal_offset: receipt.accepted_journal_offset,
             fence_token: receipt.fence_token,
-            replay_output: None,
-            message: String::new(),
-            request_id: String::new(),
-            policy_result: None,
-            policy_reason: String::new(),
+            spend_max_output_tokens: receipt.spend.map(|spend| spend.max_output_tokens),
+            spend_reservation_micros: receipt.spend.map(|spend| spend.reservation_micros),
+            ..PyActivationDecision::empty("EXECUTE", receipt.activation_id)
         }),
         ActivationDecision::Replay(receipt) => {
             let replay_output = match receipt.result.value {
@@ -256,109 +289,74 @@ fn decision_to_python(decision: ActivationDecision) -> PyResult<PyActivationDeci
                 }
             };
             Ok(PyActivationDecision {
-                kind: "REPLAY".to_string(),
-                activation_id: receipt.activation_id,
                 attempt: receipt.attempt,
                 accepted_journal_offset: receipt.accepted_journal_offset,
-                fence_token: Vec::new(),
                 replay_output: Some(replay_output),
-                message: String::new(),
-                request_id: String::new(),
-                policy_result: None,
-                policy_reason: String::new(),
+                ..PyActivationDecision::empty("REPLAY", receipt.activation_id)
             })
         }
         ActivationDecision::Wait {
             activation_id,
             receipt,
         } => Ok(PyActivationDecision {
-            kind: "WAIT".to_string(),
-            activation_id,
             attempt: receipt.attempt,
             accepted_journal_offset: receipt.accepted_journal_offset,
-            fence_token: Vec::new(),
-            replay_output: None,
             message: "activation attempt is owned by another worker session".to_string(),
-            request_id: String::new(),
-            policy_result: None,
-            policy_reason: String::new(),
+            ..PyActivationDecision::empty("WAIT", activation_id)
         }),
         ActivationDecision::Conflict {
             activation_id,
             receipt,
         } => Ok(PyActivationDecision {
-            kind: "CONFLICT".to_string(),
-            activation_id,
-            attempt: 0,
-            accepted_journal_offset: 0,
-            fence_token: Vec::new(),
-            replay_output: None,
             message: receipt.message,
-            request_id: String::new(),
-            policy_result: None,
-            policy_reason: String::new(),
+            ..PyActivationDecision::empty("CONFLICT", activation_id)
         }),
         ActivationDecision::Cancelled {
             activation_id,
             attempt,
             accepted_journal_offset,
         } => Ok(PyActivationDecision {
-            kind: "CANCELLED".to_string(),
-            activation_id,
             attempt,
             accepted_journal_offset,
-            fence_token: Vec::new(),
-            replay_output: None,
             message: "activation is cancelled".to_string(),
-            request_id: String::new(),
-            policy_result: None,
-            policy_reason: String::new(),
+            ..PyActivationDecision::empty("CANCELLED", activation_id)
         }),
         ActivationDecision::UnknownOutcome {
             activation_id,
             receipt,
-        } => Ok(PyActivationDecision {
-            kind: "UNKNOWN_OUTCOME".to_string(),
-            activation_id,
-            attempt: 0,
-            accepted_journal_offset: receipt.accepted_journal_offset,
-            fence_token: Vec::new(),
-            replay_output: None,
-            message: receipt.error_code,
-            request_id: String::new(),
-            policy_result: None,
-            policy_reason: String::new(),
-        }),
+        } => {
+            // A refusal such as `run_cost_cap` carries its numbers here, so
+            // Python can raise an error that names them. Only inline data
+            // is read: a refusal's payload is a few bytes of JSON.
+            let error_data = match receipt.error_data.and_then(|payload| payload.value) {
+                Some(activation_payload::Value::InlineData(value)) => Some(value),
+                _ => None,
+            };
+            Ok(PyActivationDecision {
+                accepted_journal_offset: receipt.accepted_journal_offset,
+                message: receipt.error_code.clone(),
+                error_code: receipt.error_code,
+                error_data,
+                ..PyActivationDecision::empty("UNKNOWN_OUTCOME", activation_id)
+            })
+        }
         ActivationDecision::ApprovalRequired {
             activation_id,
             request_id,
         } => Ok(PyActivationDecision {
-            kind: "APPROVAL_REQUIRED".to_string(),
-            activation_id,
-            attempt: 0,
-            accepted_journal_offset: 0,
-            fence_token: Vec::new(),
-            replay_output: None,
             message: "the call waits for a person's approval".to_string(),
             request_id,
-            policy_result: None,
-            policy_reason: String::new(),
+            ..PyActivationDecision::empty("APPROVAL_REQUIRED", activation_id)
         }),
         ActivationDecision::Denied {
             activation_id,
             result,
             reason,
         } => Ok(PyActivationDecision {
-            kind: "DENIED".to_string(),
-            activation_id,
-            attempt: 0,
-            accepted_journal_offset: 0,
-            fence_token: Vec::new(),
-            replay_output: None,
             message: format!("the call was refused: {reason}"),
-            request_id: String::new(),
             policy_result: Some(result),
             policy_reason: reason,
+            ..PyActivationDecision::empty("DENIED", activation_id)
         }),
     }
 }
@@ -393,6 +391,25 @@ impl PyActivationClient {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        project_id,
+        run_id,
+        parent_activation_id,
+        kind,
+        stable_key,
+        input_digest,
+        definition_digest,
+        recovery_policy,
+        worker_session_id,
+        run_authority,
+        lease_authority,
+        child,
+        display_name,
+        input_data,
+        display_parent_correlation_id,
+        requires_confirmation,
+        model_bounds = None,
+    ))]
     fn begin_activation<'py>(
         &self,
         py: Python<'py>,
@@ -412,6 +429,9 @@ impl PyActivationClient {
         input_data: Vec<u8>,
         display_parent_correlation_id: String,
         requires_confirmation: bool,
+        // (provider, model, max_output_tokens, input_bytes) on a model call,
+        // so a run with a cost cap can reserve the call before it runs.
+        model_bounds: Option<(String, String, u32, u64)>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let adapter = self.adapter.clone();
         let endpoint = self.endpoint.clone();
@@ -453,6 +473,14 @@ impl PyActivationClient {
                         input_data,
                         display_parent_correlation_id,
                         requires_confirmation,
+                        model_bounds: model_bounds.map(
+                            |(provider, model, max_output_tokens, input_bytes)| ModelCallBounds {
+                                provider,
+                                model,
+                                max_output_tokens,
+                                input_bytes,
+                            },
+                        ),
                         ..Default::default()
                     })
                     .await
@@ -574,6 +602,8 @@ impl PyActivationClient {
                             as i32,
                         evidence: inline_evidence(evidence),
                         latency_ms,
+                        // What a failed model call billed isn't reported yet.
+                        usage: None,
                     })
                     .await
                     .map_err(activation_error)?;
@@ -711,6 +741,60 @@ mod tests {
         );
         assert_eq!(denied.policy_reason, "rejected");
         assert!(denied.fence_token.is_empty());
+    }
+
+    #[test]
+    fn an_execute_decision_carries_its_spend_receipt() {
+        let decision = decision_to_python(ActivationDecision::Execute(
+            agnt5_sdk_core::runtime_adapter::ActivationExecutionReceipt {
+                activation_id: "activation-1".to_string(),
+                attempt: 1,
+                fence_token: b"fence".to_vec(),
+                accepted_journal_offset: 4,
+                spend: Some(agnt5_sdk_core::pb::ActivationSpendReceipt {
+                    max_output_tokens: 4096,
+                    reservation_micros: 61_440,
+                }),
+            },
+        ))
+        .expect("EXECUTE decision");
+        assert_eq!(decision.kind, "EXECUTE");
+        assert_eq!(decision.spend_max_output_tokens, Some(4096));
+        assert_eq!(decision.spend_reservation_micros, Some(61_440));
+
+        let uncapped = decision_to_python(ActivationDecision::Execute(
+            agnt5_sdk_core::runtime_adapter::ActivationExecutionReceipt {
+                activation_id: "activation-2".to_string(),
+                attempt: 1,
+                fence_token: b"fence".to_vec(),
+                accepted_journal_offset: 5,
+                spend: None,
+            },
+        ))
+        .expect("EXECUTE decision");
+        assert_eq!(uncapped.spend_max_output_tokens, None);
+        assert_eq!(uncapped.spend_reservation_micros, None);
+    }
+
+    #[test]
+    fn a_refused_call_reaches_python_with_its_code_and_data() {
+        let data = br#"{"cap_micros":1000000,"spent_micros":50000,"reservation_micros":960000}"#;
+        let decision = decision_to_python(ActivationDecision::UnknownOutcome {
+            activation_id: "activation-1".to_string(),
+            receipt: agnt5_sdk_core::pb::ActivationUnknownOutcomeReceipt {
+                error_code: "run_cost_cap".to_string(),
+                error_data: Some(ActivationPayload {
+                    value: Some(activation_payload::Value::InlineData(data.to_vec())),
+                }),
+                accepted_journal_offset: 9,
+            },
+        })
+        .expect("UNKNOWN_OUTCOME decision");
+        assert_eq!(decision.kind, "UNKNOWN_OUTCOME");
+        assert_eq!(decision.error_code, "run_cost_cap");
+        assert_eq!(decision.message, "run_cost_cap");
+        assert_eq!(decision.error_data.as_deref(), Some(data.as_slice()));
+        assert_eq!(decision.accepted_journal_offset, 9);
     }
 
     #[test]

@@ -49,6 +49,7 @@ async def call_workflow_function(
                 "SuspensionRequestedException",
                 # Fails the same way on every attempt.
                 "ToolCannotPauseError",
+                "RunCostCapError",
             }:
                 raise
             await asyncio.sleep(

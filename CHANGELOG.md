@@ -7,6 +7,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- `RunCostCapError`, exported from `agnt5`, is raised by a model call that a run's cost cap refused before the call was made. Its `cap_micros`, `spent_micros` and `reservation_micros` give the run's cap, what the run had spent and reserved, and what the call could have cost, in micro-dollars, and its message names them in dollars. `code` is `"run_cost_cap"` and it isn't retryable: a retry of the step gets the same refusal. Catch it to carry on, such as by asking for a shorter answer or ending the run.
+
+### Changed
+
+- A durable model call now tells the runtime the most it can cost: its provider and model, the output-token limit it sends (your `max_tokens`, else the limit the SDK sends that model by default, else none), and the UTF-8 size of the messages, system prompt and tool schemas it sends. On a run with a cost cap, the runtime reserves that before the call runs, and the call then sends the provider the output limit the runtime reserved. A run without a cap, or a runtime without cost caps, runs the call as before.
+- An agent's registration includes the largest output one of its calls can ask for, its `max_tokens` or else the SDK's default for its model, so the runtime can set the agent's default run cost cap. It isn't an argument, and nothing changes for an agent's code.
+
 ## [0.18.1] - 2026-12-11
 
 ### Added

@@ -8,6 +8,7 @@ import logging
 import os
 import time
 from contextvars import ContextVar
+from dataclasses import replace
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
 import httpx
@@ -31,6 +32,7 @@ from ..context import get_current_context
 from ..events import Event
 from ..exceptions import _ModelInputError
 from ..prompt_manifest import resolve_prompt_from_manifest
+from ._bounds import model_call_bounds
 from ._content import canonical_content, content_to_wire, display_content
 from .base import LanguageModel
 from .events import (
@@ -183,6 +185,22 @@ def _model_started_input(request: GenerateRequest) -> Dict[str, Any]:
     }
 
 
+def _within_reservation(request: GenerateRequest, decision: ActivationDecision) -> GenerateRequest:
+    """The request as the provider gets it under an EXECUTE decision.
+
+    On a run with a cost cap the runtime reserved the call for the output
+    limit in its spend receipt, so that limit is what the provider is sent,
+    and the call can't spend more than was reserved. Without a receipt the
+    request goes as it is.
+    """
+    spend = decision.spend
+    if spend is None or spend.max_output_tokens <= 0:
+        return request
+    if request.config.max_tokens == spend.max_output_tokens:
+        return request
+    return replace(request, config=replace(request.config, max_tokens=spend.max_output_tokens))
+
+
 def _model_terminal_evidence(response: GenerateResponse) -> tuple[ActivationEvidence, ...]:
     payload = json.dumps(
         {
@@ -231,6 +249,10 @@ class LMClient(LanguageModel):
     @property
     def supports_streaming_tools(self) -> bool:
         return self.supports_streaming_tools_for_provider(self._provider)
+
+    def _call_provider(self, model: str) -> str:
+        """The provider a call goes to, as its usage is reported."""
+        return model.split("/", 1)[0] if "/" in model else (self._provider or "")
 
     def _prepare_model_name(self, model: str) -> str:
         """Add provider prefix if needed."""
@@ -369,6 +391,7 @@ class LMClient(LanguageModel):
             recovery_policy=policy,
             display_name=request.model,
             input_data=self._model_activation_display_input(request),
+            model_bounds=model_call_bounds(request, self._call_provider(request.model)),
         )
         admitted: ActivationDecision | None = None
         started = time.monotonic()
@@ -388,7 +411,7 @@ class LMClient(LanguageModel):
             activation_token = _set_current_activation(admitted)
             execute_token = _model_activation_execute.set(True)
             try:
-                return await self.generate(request)
+                return await self.generate(_within_reservation(request, admitted))
             finally:
                 _model_activation_execute.reset(execute_token)
                 _reset_current_activation(activation_token)
@@ -413,11 +436,7 @@ class LMClient(LanguageModel):
                 cached_tokens=(
                     (getattr(response.usage, "cached_tokens", 0) or 0) if response.usage else 0
                 ),
-                provider=(
-                    request.model.split("/", 1)[0]
-                    if "/" in request.model
-                    else (self._provider or "")
-                ),
+                provider=self._call_provider(request.model),
                 model=request.model,
             ),
             completion_evidence=_model_terminal_evidence,
@@ -627,6 +646,7 @@ class LMClient(LanguageModel):
             recovery_policy=policy,
             display_name=request.model,
             input_data=self._model_activation_display_input(request),
+            model_bounds=model_call_bounds(request, self._call_provider(model)),
         )
         # The stream counts as in flight only until its outcome is recorded: its
         # last event waits on the consumer, which may pause while handling it.
@@ -716,7 +736,7 @@ class LMClient(LanguageModel):
         provider_error: Exception | None = None
         try:
             try:
-                async for event in self.stream(request):
+                async for event in self.stream(_within_reservation(request, decision)):
                     if isinstance(event, LMContentBlockDelta) and event.content:
                         encoded = str(event.content).encode("utf-8")
                         partial_hash.update(encoded)

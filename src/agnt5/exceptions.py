@@ -370,6 +370,47 @@ class ChildAgentDepthError(AGNT5Error):
         self.limit = limit
 
 
+class RunCostCapError(AGNT5Error):
+    """A model call the run's cost cap refused before it was made.
+
+    The run's spend, open reservations included, plus what this call could
+    cost would pass the run's cost cap, so the call never reached the
+    provider. Catch it to carry on, such as by asking for a shorter answer
+    or ending the run. ``code`` is ``"run_cost_cap"``, and it is not
+    retryable: a retry of the step gets the same refusal.
+
+    Attributes:
+        code: ``"run_cost_cap"``.
+        retryable: Always ``False``.
+        cap_micros: The run's cost cap, in micro-dollars.
+        spent_micros: What the run had spent and reserved when the call was
+            refused, in micro-dollars.
+        reservation_micros: The most this call could have cost, in
+            micro-dollars.
+    """
+
+    code: str = "run_cost_cap"
+    retryable: bool = False
+
+    def __init__(self, *, cap_micros: int, spent_micros: int, reservation_micros: int) -> None:
+        super().__init__(
+            "The run's cost cap refused this model call before it was made: the run "
+            f"has spent {_dollars(spent_micros)} of its {_dollars(cap_micros)} cap, and "
+            f"the call could cost up to {_dollars(reservation_micros)}."
+        )
+        self.cap_micros = cap_micros
+        self.spent_micros = spent_micros
+        self.reservation_micros = reservation_micros
+
+
+def _dollars(micros: int) -> str:
+    """Micro-dollars as dollars, to the cent unless the amount is smaller."""
+    dollars = micros / 1_000_000
+    if micros and abs(dollars) < 0.01:
+        return f"${dollars:.6f}".rstrip("0")
+    return f"${dollars:,.2f}"
+
+
 class CheckpointError(AGNT5Error):
     """Raised when checkpoint operations fail."""
 
