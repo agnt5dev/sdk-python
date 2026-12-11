@@ -24,6 +24,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - In a keyed agent's instance run, `ctx.state` is now the instance's durable state: values kept across its runs, each change a new version. Pass `ephemeral=True` to `set` for a value that lasts only for the current run. `ctx.state` in workflows, functions and agents without a key is unchanged.
 - A keyed agent (`per=...`) used as a handoff or a tool now runs only as a child of its own instance run; anywhere else it raises `AgentInstanceError` with code `PER_USER_AGENT_CHILD_UNSUPPORTED` before it runs. Child agents nest at most 8 deep in one run; the ninth raises `ChildAgentDepthError`, which also stops a handoff cycle.
 - `ctx.timers.set` and `cancel` keep the run's earlier reads of `ctx.state` before they ask the runtime, so a later attempt reads what this one read; when the reads can't be kept, nothing is set or cancelled.
+- Needs sdk-core 0.6.0, for instance state.
 
 ## [0.17.2] - 2026-12-11
 
