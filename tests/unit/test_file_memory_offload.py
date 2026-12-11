@@ -58,15 +58,13 @@ def tool_message(request, call_id: str) -> str:
 async def run_path(path: str, agent: Agent, ctx) -> None:
     if path == "run_core":
         await agent.run("hello", context=ctx)
-    elif path == "run_impl":
-        await agent._run_impl("hello", context=ctx)
     else:
         await agent._continue_execution_from_iteration(
             context=ctx, messages=[Message.user("hello")], iteration=0, all_tool_calls=[]
         )
 
 
-@pytest.mark.parametrize("path", ["run_core", "run_impl", "continue"])
+@pytest.mark.parametrize("path", ["run_core", "continue"])
 async def test_a_large_tool_result_reaches_the_model_as_a_pointer(
     path, scripted_model, instance_turn, state_engine
 ):

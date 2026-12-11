@@ -36,12 +36,6 @@ CASES = [
     ("agent_tool", "tool_call.started"),
     ("agent_tool", "tool_call.completed"),
     ("agent_tool", "tool_call.failed"),
-    ("agent_legacy", "agent.started"),
-    ("agent_legacy", "agent.completed"),
-    ("agent_legacy", "agent.failed"),
-    ("agent_legacy_tool", "tool_call.started"),
-    ("agent_legacy_tool", "tool_call.completed"),
-    ("agent_legacy_tool", "tool_call.failed"),
     ("agent_sandbox", "sandbox.execute.started"),
     ("agent_sandbox", "sandbox.execute.completed"),
     ("agent_sandbox", "sandbox.execute.failed"),
@@ -139,10 +133,10 @@ def operation_for(path, worker, metadata, *, sandbox=None):
             async def generate(self, request):
                 state["executed"] = True
                 self.calls += 1
-                if path in ("agent", "agent_legacy") and fail:
+                if path == "agent" and fail:
                     raise RuntimeError("backend failed")
                 calls = ([{"id": "call-1", "name": "dependency", "arguments": "{}"}]
-                         if path in ("agent_tool", "agent_legacy_tool", "agent_sandbox") and self.calls == 1 else None)
+                         if path in ("agent_tool", "agent_sandbox") and self.calls == 1 else None)
                 return GenerateResponse(text="answer", tool_calls=calls)
 
             async def stream(self, request):
@@ -168,7 +162,7 @@ def operation_for(path, worker, metadata, *, sandbox=None):
             return {"ok": True}
 
         tools = ([Tool(name="dependency", description="test", handler=handler)]
-                 if path in ("agent_tool", "agent_legacy_tool", "agent_sandbox") else [])
+                 if path in ("agent_tool", "agent_sandbox") else [])
         agent = Agent(name="probe", model=Model(), instructions="Answer briefly", tools=tools,
                       sandbox=sandbox)
         context = AgentContext(run_id=options["run_id"], agent_name=agent.name,
@@ -176,8 +170,6 @@ def operation_for(path, worker, metadata, *, sandbox=None):
         context._get_initial_conversation_history = AsyncMock(return_value=[])
         context.save_conversation_history = AsyncMock()
         def invoke():
-            if path in ("agent_legacy", "agent_legacy_tool"):
-                return agent._run_impl("hello", context=context)
             return agent.run("hello", context=context)
     elif path.startswith("model"):
         client = object.__new__(LMClient)
@@ -248,7 +240,7 @@ def operation_for(path, worker, metadata, *, sandbox=None):
 
     state["expected_context"] = context if path != "function" else outer
     original_parent = context.parent_correlation_id
-    state["raises"] = fail and path not in ("agent_tool", "agent_legacy_tool", "agent_sandbox")
+    state["raises"] = fail and path not in ("agent_tool", "agent_sandbox")
     state["context"] = context
     state["original_parent"] = original_parent
     return run(), state
@@ -293,7 +285,7 @@ async def test_async_paths_yield_while_preserving_required_ack(checkpoint_metada
         assert all(event["event_type"] != boundary or event["run_id"] != "blocked-run"
                    for event in worker.acks)
         if boundary.endswith(".started"):
-            if path in ("agent_tool", "agent_legacy_tool"):
+            if path == "agent_tool":
                 assert not state["tool_executed"]
             elif path == "agent_sandbox":
                 assert not state["sandbox_executed"]
@@ -353,7 +345,7 @@ async def test_async_checkpoint_cancellation_does_not_report_success(path, bound
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["agent", "agent_legacy"])
+@pytest.mark.parametrize("path", ["agent"])
 @pytest.mark.parametrize("outcome", ["cancel", "reject", "success"])
 async def test_agent_start_checkpoint_always_closes_sandbox(checkpoint_metadata, path, outcome):
     worker = PendingCheckpointWorker("agent.started")

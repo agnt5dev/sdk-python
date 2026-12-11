@@ -60,18 +60,13 @@ def plain_agent(model, **options) -> Agent:
     )
 
 
-async def _three_paths(scripted_model, enter, **options) -> dict:
-    """The first request each of the agent loop's three paths sends."""
+async def _each_path(scripted_model, enter, **options) -> dict:
+    """The first request each of the agent loop's paths sends."""
     shapes = {}
     with enter() as ctx:
         model = scripted_model()
         await plain_agent(model, **options).run("hello", context=ctx)
         shapes["run_core"] = request_shape(model.requests[0])
-    AgentRegistry.clear()
-    with enter() as ctx:
-        model = scripted_model()
-        await plain_agent(model, **options)._run_impl("hello", context=ctx)
-        shapes["run_impl"] = request_shape(model.requests[0])
     AgentRegistry.clear()
     with enter() as ctx:
         model = scripted_model()
@@ -84,8 +79,8 @@ async def _three_paths(scripted_model, enter, **options) -> dict:
 
 async def _golden_shapes(scripted_model, instance_turn) -> dict:
     return {
-        "instance_run": await _three_paths(scripted_model, instance_turn),
-        "plain_run": await _three_paths(scripted_model, lambda: instance_turn(stamped=False)),
+        "instance_run": await _each_path(scripted_model, instance_turn),
+        "plain_run": await _each_path(scripted_model, lambda: instance_turn(stamped=False)),
     }
 
 
@@ -97,7 +92,7 @@ async def test_an_agent_without_memory_sends_the_same_request(scripted_model, in
 
 
 async def test_memory_none_is_the_agent_without_memory(scripted_model, instance_turn):
-    shapes = await _three_paths(scripted_model, instance_turn, memory=None)
+    shapes = await _each_path(scripted_model, instance_turn, memory=None)
     assert shapes == json.loads(GOLDEN.read_text())["instance_run"]
 
 
@@ -218,16 +213,14 @@ async def test_a_plain_run_an_eval_and_an_unstamped_instance_run_get_no_tools_or
     assert state_engine.changes == []
 
 
-async def test_memory_acts_in_each_of_the_three_paths(scripted_model, instance_turn):
-    for path in ("run_core", "run_impl", "continue"):
+async def test_memory_acts_in_each_of_the_each_path(scripted_model, instance_turn):
+    for path in ("run_core", "continue"):
         AgentRegistry.clear()
         model = scripted_model()
         with instance_turn() as ctx:
             agent = memory_agent(model)
             if path == "run_core":
                 await agent.run("hello", context=ctx)
-            elif path == "run_impl":
-                await agent._run_impl("hello", context=ctx)
             else:
                 await agent._continue_execution_from_iteration(
                     context=ctx, messages=[Message.user("hello")], iteration=0, all_tool_calls=[]
@@ -270,7 +263,6 @@ async def test_the_start_step_is_replayed_on_retry_and_resume(
 ):
     run_ids = {
         "run_core": "61676e35-0100-8000-8000-0000000000c1",
-        "run_impl": "61676e35-0100-8000-8000-0000000000c2",
         "continue": "61676e35-0100-8000-8000-0000000000c3",
     }
 
@@ -281,8 +273,6 @@ async def test_the_start_step_is_replayed_on_retry_and_resume(
             agent = memory_agent(model)
             if path == "run_core":
                 await agent.run("hello", context=ctx)
-            elif path == "run_impl":
-                await agent._run_impl("hello", context=ctx)
             else:
                 await agent._continue_execution_from_iteration(
                     context=ctx, messages=[Message.user("hello")], iteration=0, all_tool_calls=[]
