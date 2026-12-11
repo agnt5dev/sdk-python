@@ -4,6 +4,7 @@ import pytest
 
 from agnt5 import Context
 from agnt5.agent import Agent
+from agnt5.exceptions import ExecutionError
 from agnt5.lm import GenerateRequest, GenerateResponse, LanguageModel, TokenUsage
 from agnt5.lm.events import LMCompleted, LMContentBlockDelta
 from agnt5.tool import tool
@@ -113,3 +114,28 @@ async def test_a_streamed_reply_cut_off_at_the_token_limit_runs_none_of_its_call
 
     assert (await agent.run("Charge 10")).output == "Stopped."
     assert charged == []
+
+
+class EndsEarly(LanguageModel):
+    """Streams part of an answer, then closes without a completion event."""
+
+    async def generate(self, request):  # pragma: no cover - stream is used
+        raise NotImplementedError
+
+    async def stream(self, request: GenerateRequest):
+        ids = {"name": "mock", "correlation_id": "c", "parent_correlation_id": "p"}
+        yield LMContentBlockDelta(**ids, content="The answer is", block_type="text", index=0)
+
+
+async def test_a_stream_that_ends_without_completing_fails_the_run():
+    agent = Agent(name="answerer", model=EndsEarly(), instructions="Answer.")
+
+    with pytest.raises(ExecutionError, match="ended without a completion"):
+        await agent.run("What is the answer?")
+
+
+async def test_a_streamed_run_that_ends_early_fails_too():
+    agent = Agent(name="answerer", model=EndsEarly(), instructions="Answer.")
+
+    with pytest.raises(ExecutionError, match="ended without a completion"):
+        [event async for event in agent.stream("What is the answer?")]

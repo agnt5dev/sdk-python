@@ -49,6 +49,7 @@ from ..exceptions import (
     AgentInstanceError,
     ChildAgentDepthError,
     ConfigurationError,
+    ExecutionError,
     ToolCannotPauseError,
     WaitingForUserInputException,
     _ApprovalPending,
@@ -2282,6 +2283,8 @@ class Agent:
         tool_calls = []
         citations: List[Citation] = []
         finish_reason: Optional[str] = None
+        # Whether a streamed reply ended with its completion event.
+        completed = False
 
         # Tool streaming is opt-in because older/custom LanguageModel
         # implementations may not include complete tool calls in LMCompleted.
@@ -2368,6 +2371,7 @@ class Agent:
                     self._language_model.stream(request), parent_correlation_id
                 ):
                     if isinstance(event, LMCompleted):
+                        completed = True
                         # Extract final text and usage from completion event
                         output_data = event.output_data or {}
                         collected_text = output_data.get("text", "") if isinstance(output_data, dict) else ""
@@ -2403,6 +2407,7 @@ class Agent:
                     internal_lm.stream(request), parent_correlation_id
                 ):
                     if isinstance(event, LMCompleted):
+                        completed = True
                         # Extract final text and usage from completion event
                         output_data = event.output_data or {}
                         collected_text = output_data.get("text", "") if isinstance(output_data, dict) else ""
@@ -2430,6 +2435,14 @@ class Agent:
                         if isinstance(event, LMContentBlockDelta):
                             if event.content and event.block_type == "text":
                                 collected_text += str(event.content)
+
+            if not completed:
+                # The deltas so far may be any part of the reply, so the
+                # agent must not answer with them or run calls from them.
+                raise ExecutionError(
+                    f"The model stream for agent '{self.name}' ended without a completion "
+                    "event, so its reply may be incomplete. The agent did not use it."
+                )
 
         # Yield the final response
         yield (_StreamedLMResponse(
