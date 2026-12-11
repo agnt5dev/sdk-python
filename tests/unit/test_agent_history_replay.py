@@ -159,7 +159,7 @@ def metadata(attempt=0):
 
 
 @pytest.fixture
-def hosted(monkeypatch):
+def hosted(monkeypatch, fake_rust_lm):
     transport = ReplayTransport()
     state = HistoryState()
     counts = {"model": 0, "tool": 0}
@@ -184,7 +184,7 @@ def hosted(monkeypatch):
     def init(self, *args, **kwargs):
         self._provider = "openai"
         self._default_model = None
-        self._rust_lm = SimpleNamespace(generate=generate)
+        self._rust_lm = fake_rust_lm(generate)
 
     monkeypatch.setattr(LMClient, "__init__", init)
     monkeypatch.setattr(LMClient, "_convert_response", lambda self, response: response)

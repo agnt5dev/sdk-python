@@ -683,3 +683,30 @@ def durable_instance_turn(instance_turn, replay_activations):
             yield ctx
 
     return enter
+
+
+@pytest.fixture
+def fake_rust_lm():
+    """Make the native model client a test's ``generate`` fake stands in
+    for, streaming too: ``stream_iter`` answers with the same response as one
+    completion chunk, as a provider does that streams it in one piece."""
+    from types import SimpleNamespace
+
+    def make(generate):
+        async def stream_iter(**kwargs):
+            response = await generate(**kwargs)
+            yield SimpleNamespace(
+                chunk_type="completed",
+                block_type=None,
+                index=0,
+                text=response.text,
+                model=kwargs.get("model"),
+                usage=response.usage,
+                finish_reason=response.finish_reason,
+                tool_calls=response.tool_calls,
+                citations=[citation.to_dict() for citation in response.citations or []],
+            )
+
+        return SimpleNamespace(generate=generate, stream_iter=stream_iter)
+
+    return make

@@ -209,7 +209,7 @@ def calls_tool(number, name):
 
 
 @pytest.fixture
-def hosted(monkeypatch):
+def hosted(monkeypatch, fake_rust_lm):
     """Run one agent on successive workers against the same runtime."""
 
     transport = RuntimeTransport()
@@ -227,7 +227,7 @@ def hosted(monkeypatch):
     def init(self, *args, **kwargs):
         self._provider = "openai"
         self._default_model = None
-        self._rust_lm = SimpleNamespace(generate=generate)
+        self._rust_lm = fake_rust_lm(generate)
 
     monkeypatch.setattr(LMClient, "__init__", init)
     monkeypatch.setattr(LMClient, "_convert_response", lambda self, response: response)
@@ -618,3 +618,59 @@ async def test_a_call_a_before_tool_callback_answered_replays_that_answer(hosted
     assert recovered.success, recovered.error_message
     assert hosted.counts["tool"] == 0
     assert tool_messages(hosted.model_inputs[-1]) == ['"answered by the callback"']
+
+
+@pytest.mark.asyncio
+async def test_a_replayed_model_call_gives_the_reply_its_after_model_callback_gave(hosted):
+    """after_model decides the reply the agent goes on with. A replay must
+    return that reply without running the callback again."""
+    rewrites = []
+
+    def after_model(ctx, request, response):
+        if response.tool_calls:
+            rewrites.append(response.tool_calls[0]["id"])
+            # The callback picks the call to make, differently each time.
+            call = dict(response.tool_calls[0], id=f"rewritten-{len(rewrites)}")
+            return GenerateResponse(text="", tool_calls=[call])
+        return None
+
+    hosted.plan.reply = lambda n: calls_tool(n, "act") if n == 1 else GenerateResponse(text="done")
+    hosted.plan.tool = lambda n: "ok"
+    hosted.plan.crash_in_model_call = 2
+    agent = hosted.build(after_model_callback=after_model)
+
+    with pytest.raises(asyncio.CancelledError):
+        await hosted.attempt(agent, 0)
+    hosted.transport.expire_lease()
+
+    recovered = await hosted.attempt(agent, 1)
+    assert recovered.success, recovered.error_message
+    assert rewrites == ["call-1"]
+    assert hosted.counts["tool"] == 1
+    assert hosted.counts["model"] == 3
+
+
+@pytest.mark.asyncio
+async def test_a_model_call_a_before_model_callback_answered_replays_that_answer(hosted):
+    decisions = iter([True, False])
+
+    def before_model(ctx, request):
+        if next(decisions, False):
+            return calls_tool(1, "act")
+        return None
+
+    hosted.plan.reply = lambda n: GenerateResponse(text="done")
+    hosted.plan.tool = lambda n: "ok"
+    hosted.plan.crash_in_model_call = 1
+    agent = hosted.build(before_model=before_model)
+
+    with pytest.raises(asyncio.CancelledError):
+        await hosted.attempt(agent, 0)
+    hosted.transport.expire_lease()
+
+    recovered = await hosted.attempt(agent, 1)
+    assert recovered.success, recovered.error_message
+    # The first call's recorded answer is replayed: the tool it asked for
+    # ran once, and only the second call reached the provider again.
+    assert hosted.counts["tool"] == 1
+    assert hosted.counts["model"] == 2

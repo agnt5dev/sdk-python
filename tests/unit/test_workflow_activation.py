@@ -554,8 +554,7 @@ async def test_function_form_does_not_memoize_when_completion_ack_is_lost():
 
 
 @pytest.mark.asyncio
-async def test_sibling_agents_on_same_model_have_distinct_durable_activations(monkeypatch):
-    from types import SimpleNamespace
+async def test_sibling_agents_on_same_model_have_distinct_durable_activations(monkeypatch, fake_rust_lm):
 
     from agnt5.agent import Agent
 
@@ -583,7 +582,7 @@ async def test_sibling_agents_on_same_model_have_distinct_durable_activations(mo
     def init(self, *args, **kwargs):
         self._provider = "openai"
         self._default_model = None
-        self._rust_lm = SimpleNamespace(generate=generate)
+        self._rust_lm = fake_rust_lm(generate)
 
     monkeypatch.setattr(LMClient, "__init__", init)
     monkeypatch.setattr(LMClient, "_convert_response", lambda self, response: response)

@@ -66,6 +66,7 @@ from ..lm import (
     ToolDefinition,
     built_in_tool_names,
 )
+from ..lm.client import _model_call_hook, _model_calls_are_durable, _ModelCallHook
 from ..lm.events import (
     LMCompleted,
     LMContentBlockCompleted,
@@ -1386,45 +1387,33 @@ class Agent:
             )
         return response
 
-    async def _generate_with_callbacks(
+    async def _before_model(
         self,
-        context: Context,
+        callback_context: ModelCallbackContext,
         request: GenerateRequest,
-        iteration: int,
-        messages: List[Message],
-        tool_definitions: List[ToolDefinition],
-        display_parent_correlation_id: str = "",
-    ) -> GenerateResponse:
-        callback_context = ModelCallbackContext(
-            agent=self,
-            context=context,
-            iteration=iteration,
-            messages=messages,
-            tool_definitions=tool_definitions,
-        )
-
-        response: Optional[GenerateResponse] = None
+    ) -> Optional[GenerateResponse]:
+        """Run the before-model callback: it may change ``request`` in place,
+        and a response it returns answers instead of the model."""
         before = self.callbacks.before_model
-        if before is not None:
-            raw_result = await self._maybe_await_callback(before(callback_context, request))
-            has_value, value = self._callback_value(raw_result)
-            if has_value:
-                response = self._validate_model_response(value)
+        if before is None:
+            return None
+        raw_result = await self._maybe_await_callback(before(callback_context, request))
+        has_value, value = self._callback_value(raw_result)
+        return self._validate_model_response(value) if has_value else None
 
-        if response is None:
-            response = await self._call_model_generate(
-                request, display_parent_correlation_id
-            )
-            self._track_llm_cost(response, context)
-
+    async def _after_model(
+        self,
+        callback_context: ModelCallbackContext,
+        request: GenerateRequest,
+        response: GenerateResponse,
+    ) -> GenerateResponse:
+        """Run the after-model callback: a response it returns replaces the model's."""
         after = self.callbacks.after_model
-        if after is not None:
-            raw_result = await self._maybe_await_callback(after(callback_context, request, response))
-            has_value, value = self._callback_value(raw_result)
-            if has_value:
-                response = self._validate_model_response(value)
-
-        return response
+        if after is None:
+            return response
+        raw_result = await self._maybe_await_callback(after(callback_context, request, response))
+        has_value, value = self._callback_value(raw_result)
+        return self._validate_model_response(value) if has_value else response
 
     async def _invoke_tool_with_callbacks(
         self,
@@ -2292,13 +2281,6 @@ class Agent:
         from ..lm import LMClient as _LanguageModel
 
         sequence = sequence_start
-        collected_text = ""
-        usage_dict = None
-        tool_calls = []
-        citations: List[Citation] = []
-        finish_reason: Optional[str] = None
-        # Whether a streamed reply ended with its completion event.
-        completed = False
 
         # Tool streaming is opt-in because older/custom LanguageModel
         # implementations may not include complete tool calls in LMCompleted.
@@ -2317,25 +2299,101 @@ class Agent:
             self.callbacks.before_model is not None
             or self.callbacks.after_model is not None
         )
+        callback_context = (
+            ModelCallbackContext(
+                agent=self,
+                context=context,
+                iteration=iteration,
+                messages=messages or request.messages,
+                tool_definitions=tool_definitions or request.tools,
+            )
+            if has_model_callbacks and context is not None
+            else None
+        )
+
+        # The before-model callback runs first: it may change the request, and
+        # the model call's record is keyed by the request it changed. When the
+        # call is durable, what the callbacks decide is applied inside that
+        # record, so a replay returns it without running them again.
+        override: Optional[GenerateResponse] = None
+        hook: Optional[_ModelCallHook] = None
+        if callback_context is not None:
+            override = await self._before_model(callback_context, request)
+            # Only the built-in client records model calls; a custom model's
+            # calls have no record to apply the callbacks in.
+            builtin_client = self._language_model is None or isinstance(
+                self._language_model, _LanguageModel
+            )
+            if builtin_client and _model_calls_are_durable():
+                cb_ctx = callback_context
+
+                async def after(response: GenerateResponse) -> GenerateResponse:
+                    return await self._after_model(cb_ctx, request, response)
+
+                hook = _ModelCallHook(override=override, after=after)
+        apply_callbacks_here = callback_context is not None and hook is None
 
         requires_non_streaming_tools = (
             (has_tools or has_built_in_tools)
             and not supports_streaming_tools
         )
-        if requires_non_streaming_tools or has_model_callbacks:
-            if context is not None:
-                response = await self._generate_with_callbacks(
-                    context=context,
-                    request=request,
-                    iteration=iteration,
-                    messages=messages or request.messages,
-                    tool_definitions=tool_definitions or request.tools,
-                    display_parent_correlation_id=parent_correlation_id,
-                )
+        hook_token = _model_call_hook.set(hook) if hook is not None else None
+        try:
+            async for item in self._model_call_events(
+                request,
+                sequence,
+                parent_correlation_id,
+                context,
+                callback_context,
+                override if apply_callbacks_here else None,
+                apply_callbacks_here,
+                use_generate=requires_non_streaming_tools
+                or (apply_callbacks_here and override is not None),
+            ):
+                yield item
+        finally:
+            if hook_token is not None:
+                _model_call_hook.reset(hook_token)
+
+    async def _model_call_events(
+        self,
+        request: GenerateRequest,
+        sequence_start: int,
+        parent_correlation_id: str,
+        context: Optional[Context],
+        callback_context: Optional[ModelCallbackContext],
+        override: Optional[GenerateResponse],
+        apply_callbacks: bool,
+        *,
+        use_generate: bool,
+    ) -> AsyncGenerator[Tuple[Event, int], None]:
+        """Make one model call and yield its events, then its response.
+
+        ``apply_callbacks`` is set when the agent applies its model callbacks
+        itself, because the call is not a durable one that applies them.
+        """
+        from ..lm import LMClient as _LanguageModel
+
+        sequence = sequence_start
+        collected_text = ""
+        usage_dict = None
+        tool_calls = []
+        citations: List[Citation] = []
+        finish_reason: Optional[str] = None
+        # Whether a streamed reply ended with its completion event.
+        completed = False
+
+        if use_generate:
+            if override is not None:
+                response = override
             else:
                 response = await self._call_model_generate(
                     request, parent_correlation_id
                 )
+                if callback_context is not None:
+                    self._track_llm_cost(response, context)
+            if apply_callbacks and callback_context is not None:
+                response = await self._after_model(callback_context, request, response)
 
             # Emit synthetic LM events for compatibility
             lm_correlation_id = generate_cid()
@@ -2457,6 +2515,21 @@ class Agent:
                     f"The model stream for agent '{self.name}' ended without a completion "
                     "event, so its reply may be incomplete. The agent did not use it."
                 )
+            if apply_callbacks and callback_context is not None:
+                # The deltas showed the model's reply; the agent goes on with
+                # the one the callback gave.
+                streamed = GenerateResponse(
+                    text=collected_text,
+                    tool_calls=tool_calls or None,
+                    citations=citations,
+                    finish_reason=finish_reason,
+                )
+                replaced = await self._after_model(callback_context, request, streamed)
+                if replaced is not streamed:
+                    collected_text = replaced.text
+                    tool_calls = replaced.tool_calls or []
+                    citations = list(getattr(replaced, "citations", None) or [])
+                    finish_reason = getattr(replaced, "finish_reason", None)
 
         # Yield the final response
         yield (_StreamedLMResponse(
