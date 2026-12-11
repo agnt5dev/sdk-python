@@ -805,6 +805,179 @@ impl PyWorker {
         })
     }
 
+    /// Change a value of the agent instance of `run_id` (async).
+    ///
+    /// `op` is `set`, `delete`, `edit`, `append` or `clear_ephemeral`.
+    /// `expect_version` and `expect_new` together say what version the key
+    /// must be at; neither writes without a check. `reads` are
+    /// `(read_id, result)` pairs the run hasn't kept yet. Resolves to a
+    /// `PyInstanceStateChange` whose `outcome` says how it was decided, or
+    /// raises `InstanceStateError(code, message, retryable)`.
+    #[pyo3(signature = (
+        run_id, metadata, op, key, step_key, *, value=None, ephemeral=false,
+        old_text=String::new(), new_text=String::new(), text=String::new(),
+        expect_version=None, expect_new=false, tool_step=None, model_proposed=None,
+        reads=Vec::new()
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn change_instance_state_async<'py>(
+        &self,
+        py: Python<'py>,
+        run_id: String,
+        metadata: HashMap<String, String>,
+        op: &str,
+        key: String,
+        step_key: String,
+        value: Option<Vec<u8>>,
+        ephemeral: bool,
+        old_text: String,
+        new_text: String,
+        text: String,
+        expect_version: Option<u64>,
+        expect_new: bool,
+        tool_step: Option<String>,
+        model_proposed: Option<bool>,
+        reads: Vec<(String, Vec<u8>)>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        use agnt5_sdk_core::instance_state::{ChangeInstanceState, Expect, StateOp};
+        let worker = self.core_worker()?;
+        let op = match op {
+            "set" => StateOp::Set {
+                value: value.ok_or_else(|| {
+                    pyo3::exceptions::PyValueError::new_err("a set needs a value")
+                })?,
+                ephemeral,
+            },
+            "delete" => StateOp::Delete,
+            "edit" => StateOp::Edit { old_text, new_text },
+            "append" => StateOp::Append { text },
+            "clear_ephemeral" => StateOp::ClearEphemeral,
+            other => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "unknown state operation {other:?}"
+                )))
+            }
+        };
+        let expect = match (expect_new, expect_version) {
+            (true, None) => Expect::New,
+            (false, Some(version)) => Expect::Version(version),
+            (false, None) => Expect::Any,
+            (true, Some(_)) => {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "pass expect_version or expect_new, not both",
+                ))
+            }
+        };
+        let change = ChangeInstanceState {
+            key,
+            op,
+            expect,
+            step_key,
+            tool_step,
+            model_proposed,
+            reads: crate::instance_state::kept_reads(reads),
+        };
+        future_into_py(py, async move {
+            let result = worker
+                .change_instance_state(run_id, metadata, change)
+                .await
+                .map_err(crate::instance_state::instance_state_error)?;
+            Ok(crate::instance_state::PyInstanceStateChange::from(result))
+        })
+    }
+
+    /// Read the state of the agent instance of `run_id` (async): one `key`,
+    /// or every key under `prefix`. Resolves to a `PyInstanceStateRead`, or
+    /// raises `InstanceStateError(code, message, retryable)`.
+    #[pyo3(signature = (run_id, metadata, *, key=None, prefix=None, with_values=true, read_id=String::new(), min_offset=0))]
+    #[allow(clippy::too_many_arguments)]
+    fn read_instance_state_async<'py>(
+        &self,
+        py: Python<'py>,
+        run_id: String,
+        metadata: HashMap<String, String>,
+        key: Option<String>,
+        prefix: Option<String>,
+        with_values: bool,
+        read_id: String,
+        min_offset: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        use agnt5_sdk_core::instance_state::{ReadInstanceState, ReadSelector};
+        let worker = self.core_worker()?;
+        let selector = match (key, prefix) {
+            (Some(key), None) => ReadSelector::Key(key),
+            (None, Some(prefix)) => ReadSelector::Prefix(prefix),
+            _ => {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "pass exactly one of key and prefix",
+                ))
+            }
+        };
+        let read = ReadInstanceState {
+            selector,
+            with_values,
+            read_id,
+            min_offset,
+        };
+        future_into_py(py, async move {
+            let read = worker
+                .read_instance_state(run_id, metadata, read)
+                .await
+                .map_err(crate::instance_state::instance_state_error)?;
+            Ok(crate::instance_state::PyInstanceStateRead::from(read))
+        })
+    }
+
+    /// Keep `(read_id, result)` reads of `run_id` that no change carried
+    /// (async). Resolves to the record's offset.
+    #[pyo3(signature = (run_id, metadata, reads))]
+    fn keep_instance_state_reads_async<'py>(
+        &self,
+        py: Python<'py>,
+        run_id: String,
+        metadata: HashMap<String, String>,
+        reads: Vec<(String, Vec<u8>)>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let worker = self.core_worker()?;
+        let reads = crate::instance_state::kept_reads(reads);
+        future_into_py(py, async move {
+            worker
+                .keep_instance_state_reads(run_id, metadata, reads)
+                .await
+                .map_err(crate::instance_state::instance_state_error)
+        })
+    }
+
+    /// The change log of the agent instance of `run_id`, newest first
+    /// (async). Resolves to a `PyInstanceStateHistory`.
+    #[pyo3(signature = (run_id, metadata, *, key=None, by_run_id=None, limit=50, before=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn instance_state_history_async<'py>(
+        &self,
+        py: Python<'py>,
+        run_id: String,
+        metadata: HashMap<String, String>,
+        key: Option<String>,
+        by_run_id: Option<String>,
+        limit: u32,
+        before: Option<u64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let worker = self.core_worker()?;
+        let query = agnt5_sdk_core::instance_state::InstanceStateHistoryQuery {
+            key,
+            by_run_id,
+            limit,
+            before,
+        };
+        future_into_py(py, async move {
+            let history = worker
+                .instance_state_history(run_id, metadata, query)
+                .await
+                .map_err(crate::instance_state::instance_state_error)?;
+            Ok(crate::instance_state::PyInstanceStateHistory::from(history))
+        })
+    }
+
     /// Emit a batch of events in a single AppendBatch RPC (async).
     ///
     /// Reduces gRPC overhead by sending multiple non-terminal events together.

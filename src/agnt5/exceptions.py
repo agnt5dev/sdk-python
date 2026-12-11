@@ -174,13 +174,29 @@ class StateLoadError(StateError, RuntimeError):
         self.scope_id = scope_id
 
 
-class StateConflictError(StateError, RuntimeError):
+class AgentStateError(StateError):
+    """A change or read of ``ctx.state`` that the runtime refused.
+
+    ``reason`` says why, such as ``"stale_version"`` or ``"value_limit"``.
+    The family of the state errors below, so code that catches
+    ``StateError`` around ``ctx.state`` catches each of them.
+    """
+
+    def __init__(self, message: str, *, reason: str = "") -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+class StateConflictError(AgentStateError, RuntimeError):
     """Another writer changed the stored state after this one read it.
 
-    The save was refused, so the other writer's changes are kept. Read the
-    state again and reapply the change; the next access reloads it. It
-    subclasses ``RuntimeError`` because earlier releases raised
-    ``RuntimeError`` for a version conflict.
+    The change was refused, so the other writer's changes are kept. Read the
+    state again and reapply the change. For a durable value, ``key`` is the
+    key and ``current_version`` its value version now (``None`` when it has
+    no value); ``reason`` is ``"stale_version"``, or ``"exists"`` when
+    ``expect_version="new"`` named a key that has a value. It subclasses
+    ``RuntimeError`` because earlier releases raised ``RuntimeError`` for a
+    version conflict.
     """
 
     def __init__(
@@ -192,13 +208,66 @@ class StateConflictError(StateError, RuntimeError):
         scope: str = "",
         scope_id: str = "",
         expected_version: int = 0,
+        reason: str = "stale_version",
+        key: Optional[str] = None,
+        current_version: Optional[int] = None,
     ) -> None:
-        super().__init__(message)
+        super().__init__(message, reason=reason)
         self.entity_type = entity_type
         self.entity_key = entity_key
         self.scope = scope
         self.scope_id = scope_id
         self.expected_version = expected_version
+        self.key = key
+        self.current_version = current_version
+
+
+class StateRefusedError(AgentStateError):
+    """A rule or limit refused a change; the value is unchanged.
+
+    ``reason`` says which, such as ``"key_rule"``, ``"not_json"``,
+    ``"kind_durable"``, ``"text_not_found"`` or ``"value_limit"``. ``key``
+    is the key the change named, and ``limit`` the limit's name when a limit
+    refused it.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str,
+        key: Optional[str] = None,
+        limit: Optional[str] = None,
+    ) -> None:
+        super().__init__(message, reason=reason)
+        self.key = key
+        self.limit = limit
+
+
+class StateExpiredError(AgentStateError):
+    """The state version asked for has expired and can't be read."""
+
+    def __init__(self, message: str, *, version: int, reason: str = "expired") -> None:
+        super().__init__(message, reason=reason)
+        self.version = version
+
+
+class ChildAgentDepthError(AGNT5Error):
+    """A child agent would run deeper than the child agent depth allows.
+
+    Handoffs and agents used as tools nest at most ``limit`` deep in one
+    run, which also stops a cycle such as A running B running A. The child
+    was refused before it ran. ``reason`` is ``"child_agent_depth"``.
+    """
+
+    reason = "child_agent_depth"
+
+    def __init__(self, limit: int) -> None:
+        super().__init__(
+            f"A child agent would run deeper than the child agent depth of {limit}: "
+            "a handoff or an agent used as a tool nests at most that deep in one run."
+        )
+        self.limit = limit
 
 
 class CheckpointError(AGNT5Error):

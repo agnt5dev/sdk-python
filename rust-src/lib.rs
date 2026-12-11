@@ -20,6 +20,7 @@ mod chat;
 mod checkpoint_client;
 mod entity_state;
 mod eval;
+mod instance_state;
 mod instance_timers;
 mod language_model;
 mod mcp;
@@ -912,6 +913,15 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add(
         "InstanceTimerError",
         m.py().get_type::<instance_timers::InstanceTimerError>(),
+    )?;
+    m.add_class::<instance_state::PyInstanceStateChange>()?;
+    m.add_class::<instance_state::PyInstanceStateEntry>()?;
+    m.add_class::<instance_state::PyInstanceStateRead>()?;
+    m.add_class::<instance_state::PyInstanceStateVersion>()?;
+    m.add_class::<instance_state::PyInstanceStateHistory>()?;
+    m.add(
+        "InstanceStateError",
+        m.py().get_type::<instance_state::InstanceStateError>(),
     )?;
     m.add_class::<PyExecuteComponentRequest>()?;
     m.add_class::<PyExecuteComponentResponse>()?;

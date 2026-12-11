@@ -119,8 +119,10 @@ from .exceptions import (
     AgentEventError,
     AgentInstanceError,
     AgentInstancesUnavailableError,
+    AgentStateError,
     AGNT5Error,
     ApprovalRejectedError,
+    ChildAgentDepthError,
     ConfigurationError,
     ExecutionError,
     FileTooLargeError,
@@ -130,7 +132,9 @@ from .exceptions import (
     KeyKindMismatchError,
     RetryError,
     StateConflictError,
+    StateExpiredError,
     StateLoadError,
+    StateRefusedError,
     TimerAlreadyTakenError,
     TimerNotFoundError,
     ToolCannotPauseError,
@@ -281,7 +285,16 @@ from .scorer import (
     run_scorer,
     scorer,
 )
-from .state import SessionContext, StateManager, UserContext
+from .state import (
+    SessionContext,
+    StateChange,
+    StateEntry,
+    StateKeyInfo,
+    StateManager,
+    StateVersion,
+    StateWrite,
+    UserContext,
+)
 from .step import StepContext, step
 from .tool import Tool, ToolRegistry, tool
 from .types import (
@@ -361,6 +374,11 @@ __all__ = [
     "event",
     # State components
     "StateManager",
+    "StateEntry",
+    "StateKeyInfo",
+    "StateWrite",
+    "StateVersion",
+    "StateChange",
     "SessionContext",
     "UserContext",
     # Memory components
@@ -522,6 +540,10 @@ __all__ = [
     "RetryError",
     "StateConflictError",
     "StateLoadError",
+    "AgentStateError",
+    "StateRefusedError",
+    "StateExpiredError",
+    "ChildAgentDepthError",
     "ToolCannotPauseError",
     "ToolPolicyError",
     "ApprovalRejectedError",

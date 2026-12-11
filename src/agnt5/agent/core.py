@@ -1,5 +1,6 @@
 """Agent class - core LLM-driven agent with tool orchestration."""
 
+import hashlib
 import inspect
 import json
 import logging
@@ -15,6 +16,7 @@ from .._serialization import deserialize, serialize, serialize_to_str
 from .._telemetry import setup_module_logger, truncate_span_attribute_value
 from ..activation import (
     ActivationDecision,
+    ActivationKind,
     ActivationRecoveryPolicy,
     ChildJoinPolicy,
     _reset_current_activation,
@@ -22,6 +24,8 @@ from ..activation import (
     child_activation_request_from_context,
     current_activation,
     display_parent_scope,
+    enclosing_child_depth,
+    enclosing_frame,
 )
 from ..callbacks import (
     AfterAgentCallback,
@@ -38,7 +42,13 @@ from ..callbacks import (
 )
 from ..context import Context, get_current_context, set_current_context
 from ..events import Event
-from ..exceptions import ToolCannotPauseError, WaitingForUserInputException, _ApprovalPending
+from ..exceptions import (
+    AgentInstanceError,
+    ChildAgentDepthError,
+    ToolCannotPauseError,
+    WaitingForUserInputException,
+    _ApprovalPending,
+)
 from ..lm import (
     BuiltInTool,
     Citation,
@@ -58,6 +68,7 @@ from ..lm.events import (
 )
 from ..lm.model_caps import rejects_sampling_params
 from ..lm.types import add_unique_citations, citations_from_dicts
+from ..state import is_durable_run
 from ..tool import Tool, ToolRegistry, require_agent_can_pause
 from ..types import TriggerSpec
 from .agents_md import AgentsMdSource, load_agents_md, render_guidance
@@ -152,6 +163,29 @@ class _StreamedLMResponse:
     tool_calls: List[Dict[str, Any]]
     usage: Optional[Dict[str, int]] = None
     citations: List[Citation] = field(default_factory=list)
+
+
+#: How deep child agents (handoffs and agents used as tools) nest in one run,
+#: below the run's own agent.
+CHILD_AGENT_DEPTH = 8
+
+
+def _runs_own_instance(ctx: Any, name: str) -> bool:
+    """Whether ``ctx`` is an instance run of the agent called ``name``."""
+
+    from .instance_tools import current_instance_turn
+
+    metadata = getattr(ctx, "_trace_metadata", None) or {}
+    if not is_durable_run(metadata) and current_instance_turn.get() is None:
+        return False
+    run_agent = metadata.get("component_name")
+    if not run_agent:
+        # The run's own agent is the outermost agent context of the run.
+        root = ctx
+        while getattr(getattr(root, "parent_context", None), "_agent_name", None) is not None:
+            root = root.parent_context
+        run_agent = getattr(root, "_agent_name", None)
+    return run_agent == name
 
 
 def _child_result(result: AgentResult) -> Dict[str, Any]:
@@ -701,13 +735,28 @@ class Agent:
     ) -> Dict[str, Any]:
         """Run or replay this agent as one logical durable child."""
 
+        self._admit_as_child(ctx)
         metadata = getattr(ctx, "_trace_metadata", None) or {}
         activation_client = getattr(ctx, "_activation_client", None)
         if metadata.get("durable_activation_v1") != "true" or activation_client is None:
-            result = await self.run(message, context=ctx, history=history)
+            with enclosing_frame(kind=ActivationKind.CHILD, step=f"child:{self.name}"):
+                result = await self.run(message, context=ctx, history=history)
             return _child_result(result)
 
-        stable_key = ctx.allocate_activation_key("child", self.name)
+        if is_durable_run(metadata):
+            # Two children of one name run together can reach this in either
+            # order on a later attempt. With durable state, swapped keys
+            # would replay each other's changes, so the key names the input
+            # and counts only identical children.
+            input_hash = hashlib.sha256(
+                json.dumps(
+                    [self.name, message, serialize_to_str(history) if history else None],
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest()[:16]
+            stable_key = ctx.allocate_activation_key("child", f"{self.name}:{input_hash}")
+        else:
+            stable_key = ctx.allocate_activation_key("child", self.name)
         request = child_activation_request_from_context(
             ctx,
             child_name=self.name,
@@ -751,21 +800,43 @@ class Agent:
             return _child_result(result)
 
         try:
-            result, _receipt = await activation_client.run(
-                request,
-                execute,
-                encode_output=serialize,
-                decode_output=deserialize,
-                latency_ms=lambda: int((_time.monotonic() - started_at) * 1000),
-                on_admitted=on_admitted,
-                failure_error_code="CHILD_FAILED",
-                failure_retryable=True,
-                failure_external_outcome_certainty="UNKNOWN",
-            )
-            return result
+            with enclosing_frame(kind=ActivationKind.CHILD, step=stable_key):
+                result, _receipt = await activation_client.run(
+                    request,
+                    execute,
+                    encode_output=serialize,
+                    decode_output=deserialize,
+                    latency_ms=lambda: int((_time.monotonic() - started_at) * 1000),
+                    on_admitted=on_admitted,
+                    failure_error_code="CHILD_FAILED",
+                    failure_retryable=True,
+                    failure_external_outcome_certainty="UNKNOWN",
+                )
+                return result
         finally:
             if activation_token is not None:
                 _reset_current_activation(activation_token)
+
+    def _admit_as_child(self, ctx: Context) -> None:
+        """Refuse this agent as a child agent of ``ctx``'s run before it runs.
+
+        A keyed agent's run belongs on its own instance, so only the run's
+        own agent may run as a child of its instance run; any other keyed
+        child is refused, as the runtime refuses a child run of a keyed
+        agent. Children nest at most ``CHILD_AGENT_DEPTH`` deep, which also
+        stops a handoff cycle.
+        """
+
+        if self.per is not None and not _runs_own_instance(ctx, self.name):
+            raise AgentInstanceError(
+                f"Agent {self.name!r} is keyed (per={self.per!r}), so it can't run as a child "
+                "agent here: only an agent's own instance run can run it as a child. Send an "
+                "event to its instance instead.",
+                code="PER_USER_AGENT_CHILD_UNSUPPORTED",
+                retryable=False,
+            )
+        if enclosing_child_depth() >= CHILD_AGENT_DEPTH:
+            raise ChildAgentDepthError(CHILD_AGENT_DEPTH)
 
     def _lifecycle_managed(self, context: Any) -> bool:
         """Whether something else already records this agent's agent.* boundary.

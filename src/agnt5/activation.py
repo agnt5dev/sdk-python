@@ -40,12 +40,36 @@ T = TypeVar("T")
 _SUSPEND_QUIET_SECONDS = 0.2
 
 
-class _ActivationFrame:
-    """One activation counted as in flight, and enclosing the code it runs."""
+class ActivationOrigin(str, Enum):
+    """Who asked for an activation: the developer's code, or the model."""
 
-    def __init__(self, client: ActivationClient, run_id: str) -> None:
+    CODE = "code"
+    # A tool call the model proposed, run by the agent loop.
+    MODEL = "model"
+
+
+class _ActivationFrame:
+    """One activation counted as in flight, and enclosing the code it runs.
+
+    A frame with no client counts nothing: it only marks the code it
+    encloses, such as a tool call the model proposed or a child agent, for
+    the code inside to see through ``_enclosing_activations``.
+    """
+
+    def __init__(
+        self,
+        client: ActivationClient | None,
+        run_id: str,
+        *,
+        kind: ActivationKind | None = None,
+        origin: ActivationOrigin = ActivationOrigin.CODE,
+        step: str = "",
+    ) -> None:
         self.client = client
         self.run_id = run_id
+        self.kind = kind
+        self.origin = origin
+        self.step = step
         self.closed = False
         self._token: Any = None
 
@@ -63,7 +87,8 @@ class _ActivationFrame:
         except ValueError:
             # A stream finalized from another task has a different context.
             pass
-        self.client._frame_closed(self)
+        if self.client is not None:
+            self.client._frame_closed(self)
 
 
 # The frames the current task is running inside. They cannot settle until the
@@ -71,6 +96,30 @@ class _ActivationFrame:
 _enclosing_activations: ContextVar[tuple[_ActivationFrame, ...]] = ContextVar(
     "agnt5_enclosing_activations", default=()
 )
+
+
+@contextmanager
+def enclosing_frame(
+    *,
+    kind: ActivationKind,
+    origin: ActivationOrigin = ActivationOrigin.CODE,
+    step: str = "",
+) -> Iterator[_ActivationFrame]:
+    """Mark the code inside as running in a ``kind`` call that ``origin``
+    asked for. Tasks it starts inherit the mark."""
+
+    frame = _ActivationFrame(None, "", kind=kind, origin=origin, step=step)
+    frame.enter()
+    try:
+        yield frame
+    finally:
+        frame.close()
+
+
+def enclosing_child_depth() -> int:
+    """How many child agents enclose the calling code."""
+
+    return sum(1 for frame in _enclosing_activations.get() if frame.kind is ActivationKind.CHILD)
 
 
 class UInt64(int):
@@ -680,6 +729,11 @@ class ActivationClient:
             request.kind,
             request.stable_key,
         )
+        # Reads of durable state that no change carried reach the journal
+        # before this activation does, so a later attempt reads the same.
+        from .state import keep_pending_reads
+
+        await keep_pending_reads(request.run_id)
         decision = await self._transport.begin(request)
         if decision.activation_id != expected_id:
             raise ActivationError(

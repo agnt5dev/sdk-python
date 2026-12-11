@@ -192,7 +192,12 @@ class AgentContext(Context):
         """
         Get run-scoped state manager for coordination and control flow.
 
-        Run-scoped state is ephemeral and cleared when the run completes.
+        In a keyed agent's instance run, this is the instance's durable state:
+        values kept across its runs, each change a new version. Pass
+        ``ephemeral=True`` to ``set`` for a value that lasts only for the run.
+
+        In every other run, run-scoped state is ephemeral and cleared when
+        the run completes.
         Use this for coordination within a single workflow execution:
         - Phase tracking
         - Agent completion flags
@@ -208,7 +213,26 @@ class AgentContext(Context):
             phase = await ctx.state.get("phase")
             await ctx.state.set("agents_completed", ["researcher", "writer"])
         """
-        from ..state import StateManager
+        from ..state import StateManager, is_durable_run
+
+        if is_durable_run(self._trace_metadata):
+            # The runtime stamped this run durable: ctx.state is the
+            # instance's state, and every context of the run shares one, so
+            # its reads and changes are counted and kept together.
+            root = self
+            while (
+                isinstance(root.parent_context, AgentContext)
+                and root.parent_context.run_id == self.run_id
+            ):
+                root = root.parent_context
+            if not hasattr(root, '_run_state_manager'):
+                root._run_state_manager = StateManager(
+                    state_adapter=root._state_adapter,
+                    scope="run",
+                    scope_id=root._run_id,
+                    _durable_context=root,
+                )
+            return root._run_state_manager
 
         if not hasattr(self, '_run_state_manager'):
             self._run_state_manager = StateManager(

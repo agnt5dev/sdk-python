@@ -6,6 +6,10 @@ State API provides scoped key-value storage for:
 - Session-scoped state (multi-turn conversation state)
 - User-scoped state (long-term user preferences)
 
+In a keyed agent's instance run, ``ctx.state`` is the instance's durable
+state instead: values kept across the instance's runs, each change a new
+version, and values set with ``ephemeral=True`` kept for the run only.
+
 Example:
     # Run-scoped state (coordination within single workflow)
     ctx.state.set("phase", "research")
@@ -18,18 +22,215 @@ Example:
     ctx.user.state.set("theme", "dark")
 """
 
+import hashlib
+import json
 import logging
-from typing import Any, Dict, Optional
+import re
+import weakref
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
 from ._state_adapter import StateAdapter as EntityStateAdapter
-from .exceptions import StateConflictError
+from .exceptions import (
+    AgentInstancesUnavailableError,
+    AgentStateError,
+    StateConflictError,
+    StateRefusedError,
+)
 
 logger = logging.getLogger(__name__)
 
+__all__ = [
+    "Label",
+    "StateChange",
+    "StateEntry",
+    "StateKeyInfo",
+    "StateManager",
+    "StateVersion",
+    "StateWrite",
+]
 
-class StateManager:
+#: A value's taint label: who could have written its content.
+Label = Literal["trusted", "untrusted", "unknown"]
+
+
+@dataclass(frozen=True)
+class StateEntry:
+    """A value with its value version and label."""
+
+    key: str
+    value: Any
+    version: Optional[int]
+    """The value version; ``None`` for an ephemeral value."""
+    label: Label
+    ephemeral: bool
+    named_key: Optional[str]
+    """For a value stored under ``outside/``, the key the run asked for."""
+
+
+@dataclass(frozen=True)
+class StateKeyInfo:
+    """A key with its value's size, version and label, without the value."""
+
+    key: str
+    size: int
+    """Bytes of the value's JSON encoding."""
+    version: Optional[int]
+    """``None`` for an ephemeral value."""
+    label: Label
+    ephemeral: bool
+
+
+@dataclass(frozen=True)
+class StateWrite:
+    """Where a ``set``, ``edit`` or ``append`` landed."""
+
+    key: str
+    version: Optional[int]
+    """The new value version; ``None`` for an ephemeral write or outside an
+    instance run."""
+
+
+@dataclass(frozen=True)
+class StateVersion:
+    """One entry in an instance's change log."""
+
+    number: int
+    """The state version the change made."""
+    keys: Tuple[str, ...]
+    actor: str
+    """A run and step id, or an API caller."""
+    cause: str
+    """Why: an API edit's cause, or the events a run took. Empty when none
+    was recorded."""
+    created_at: datetime
+    edit_id: Optional[str]
+    """Set for an API edit."""
+    model_proposed: bool
+    """Made inside a tool call the model proposed."""
+
+
+@dataclass(frozen=True)
+class StateChange:
+    """What a change from the customer's backend did."""
+
+    state_version: int
+    value_version: Optional[int]
+    """``None`` after a delete."""
+    changed: bool
+    """``False`` when the value was already equal."""
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+# The runtime's limits, checked here too so a change that can't pass is
+# refused with a clear error before anything is sent.
+_MAX_KEY_BYTES = 200
+_MAX_VALUE_BYTES = 64 * 1024
+#: A batch of kept reads is sent before it passes this.
+_MAX_KEPT_READS_BYTES = 1024 * 1024
+_KEY_CHARACTERS = re.compile(r"^[A-Za-z0-9_./-]+$")
+
+# The dispatch fields that carry the run's lease to the runtime, which checks
+# them before it changes anything for the run.
+_AUTHORITY_KEYS = (
+    "project_id",
+    "tenant_id",
+    "deployment_id",
+    "dispatch_mode",
+    "worker_id",
+    "worker_session_id",
+    "lease_id",
+    "lease_attempt",
+    "assignment_commit_offset",
+    "attempt",
+)
+
+_VERSIONS_NEED_AN_INSTANCE = (
+    "Versions and the change log of ctx.state need a keyed agent's instance run: a run "
+    "of an agent declared with per=..., started by an event to one of its instances. "
+    "In this run ctx.state is run state, which has no versions."
+)
+
+
+def _not_an_instance() -> AgentInstancesUnavailableError:
+    return AgentInstancesUnavailableError("not_an_instance", _VERSIONS_NEED_AN_INSTANCE)
+
+
+def _versions_not_readable() -> AgentInstancesUnavailableError:
+    # Old values aren't kept in a readable form yet, so no version but the
+    # current one can be read, even in an instance run.
+    return AgentInstancesUnavailableError(
+        "not_an_instance",
+        "Reading ctx.state at an earlier version isn't available yet: only the current "
+        "versions can be read. Pass no version to read the current value.",
+    )
+
+
+def is_durable_run(metadata: Optional[Dict[str, str]]) -> bool:
+    """Whether the runtime stamped this run's ``ctx.state`` durable.
+
+    The runtime's leader stamps an instance run when it starts it with
+    durable state on; the stamp stays for the run's life. Every other run's
+    ``ctx.state`` is run state.
+    """
+    return (metadata or {}).get("instance_state") == "durable"
+
+
+def _encode(key: str, value: Any) -> bytes:
+    try:
+        text = json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError) as error:
+        raise StateRefusedError(
+            f"The value for {key!r} can't be stored: JSON can't carry it ({error}).",
+            reason="not_json",
+            key=key,
+        ) from error
+    return text.encode("utf-8")
+
+
+def _check_key(key: str) -> None:
+    if not isinstance(key, str):
+        raise TypeError(f"key must be a string, not {type(key).__name__}")
+    problem = None
+    if not key:
+        problem = "it is empty"
+    elif len(key.encode("utf-8")) > _MAX_KEY_BYTES:
+        problem = f"it is over {_MAX_KEY_BYTES} bytes"
+    elif not _KEY_CHARACTERS.match(key):
+        problem = "it may hold only letters, digits, '-', '_', '.' and '/'"
+    elif any(segment in ("", ".", "..") for segment in key.split("/")):
+        problem = "it has an empty, '.' or '..' segment between slashes"
+    if problem is not None:
+        raise StateRefusedError(
+            f"The key {key!r} can't be used: {problem}.", reason="key_rule", key=key
+        )
+
+
+def _text(name: str, value: Any) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be a string, not {type(value).__name__}")
+    return value
+
+
+def _args_hash(*parts: Any) -> str:
+    digest = hashlib.sha256(
+        json.dumps(parts, separators=(",", ":"), sort_keys=True, default=repr).encode("utf-8")
+    )
+    return digest.hexdigest()[:16]
+
+
+def _refused_edit(key: str, reason: str, message: str) -> StateRefusedError:
+    return StateRefusedError(message, reason=reason, key=key)
+
+
+class _RunState:
     """
     Simple key-value state manager for coordination and control flow.
+
+    Run state: ``ctx.state`` in every run that isn't a durable instance run,
+    one JSON blob per scope, as it has always been.
     """
 
     def __init__(
@@ -159,6 +360,32 @@ class StateManager:
         await self._ensure_loaded()
         return list(self._cache.keys())  # type: ignore
 
+    async def edit(self, key: str, old_text: str, new_text: str) -> None:
+        """Replace the one exact occurrence of ``old_text`` in a text value."""
+        await self._ensure_loaded()
+        if key not in self._cache:  # type: ignore
+            raise _refused_edit(key, "no_value", f"There is no value for {key!r} to edit.")
+        current = self._cache[key]  # type: ignore
+        if not isinstance(current, str):
+            raise _refused_edit(key, "not_text", f"The value for {key!r} isn't text.")
+        found = current.count(old_text)
+        if found != 1:
+            reason = "text_not_found" if found == 0 else "text_ambiguous"
+            raise _refused_edit(
+                key,
+                reason,
+                f"The text to replace occurs {found} times in {key!r}; it must occur once.",
+            )
+        await self.set(key, current.replace(old_text, new_text, 1))
+
+    async def append(self, key: str, text: str) -> None:
+        """Add ``text`` to the end of a text value, creating it if there is none."""
+        await self._ensure_loaded()
+        current = self._cache.get(key, "")  # type: ignore
+        if not isinstance(current, str):
+            raise _refused_edit(key, "not_text", f"The value for {key!r} isn't text.")
+        await self.set(key, current + text)
+
     async def _save(self) -> None:
         """Save state to platform with optimistic locking."""
         expected_version = self._version
@@ -194,6 +421,616 @@ class StateManager:
                 raise
             logger.error(f"Failed to save state for {self._scope}:{self._scope_id[:8]}...: {e}")
             raise
+
+
+def _native_error_class() -> Optional[type]:
+    try:
+        from ._core import InstanceStateError
+    except ImportError:  # pragma: no cover - the extension is always built in a worker
+        return None
+    return InstanceStateError
+
+
+def _raise_native(error: BaseException) -> None:
+    """Raise the typed error for a request the runtime refused, or ``error``
+    as it is when it isn't one."""
+    native = _native_error_class()
+    if native is None or not isinstance(error, native) or not error.args:
+        raise error
+    code = str(error.args[0])
+    message = str(error.args[1]) if len(error.args) > 1 else str(error)
+    if code == "INSTANCE_STATE_NOT_ENABLED":
+        raise AgentInstancesUnavailableError(
+            "unsupported_runtime",
+            "The runtime this worker is connected to doesn't serve durable state for this "
+            "run: it is turned off there, or the runtime is older than this SDK.",
+        ) from error
+    if code == "STALE_AUTHORITY":
+        from .exceptions import ActivationError, ActivationErrorCode
+
+        raise ActivationError(ActivationErrorCode.STALE_AUTHORITY, message) from error
+    raise AgentStateError(message, reason=code.lower()) from error
+
+
+class _InstanceSession:
+    """What one attempt of an instance run carries between its state calls.
+
+    Every ``ctx.state`` of the attempt shares it: the newest offset its own
+    changes returned, which each read waits for; the starting version, from
+    the first read; and the reads not yet kept. A read's answer must reach
+    the journal before anything durable follows it, so a later attempt reads
+    what this one did: the next change carries the pending reads, and
+    otherwise they are kept in one call before the run's next activation or
+    its end.
+    """
+
+    def __init__(self, worker: Any, run_id: str, metadata: Dict[str, str]) -> None:
+        self.worker = worker
+        self.run_id = run_id
+        self.metadata = metadata
+        self.min_offset = 0
+        self.starting_version: Optional[int] = None
+        self._pending: List[Tuple[str, bytes]] = []
+        self._pending_bytes = 0
+
+    def note_offset(self, offset: Any) -> None:
+        self.min_offset = max(self.min_offset, int(offset or 0))
+
+    def take_reads(self) -> List[Tuple[str, bytes]]:
+        reads, self._pending, self._pending_bytes = self._pending, [], 0
+        return reads
+
+    def put_back(self, reads: List[Tuple[str, bytes]]) -> None:
+        # Not known to be kept: keeping a read twice is harmless, losing one
+        # isn't.
+        self._pending = list(reads) + self._pending
+        self._pending_bytes = sum(len(i) + len(r) for i, r in self._pending)
+
+    async def pend(self, read_id: str, result: bytes) -> None:
+        size = len(read_id) + len(result)
+        if self._pending and self._pending_bytes + size > _MAX_KEPT_READS_BYTES:
+            await self.flush()
+        self._pending.append((read_id, result))
+        self._pending_bytes += size
+
+    async def flush(self) -> None:
+        reads = self.take_reads()
+        if not reads:
+            return
+        try:
+            offset = await self.worker.keep_instance_state_reads_async(
+                self.run_id, self.metadata, reads
+            )
+        except Exception as error:
+            self.put_back(reads)
+            _raise_native(error)
+        self.note_offset(offset)
+
+
+# The live session of each run's attempt on this worker, so the activation
+# and run-end paths can keep its reads without holding a context.
+_sessions: "weakref.WeakValueDictionary[str, _InstanceSession]" = weakref.WeakValueDictionary()
+
+
+async def keep_pending_reads(run_id: str) -> None:
+    """Keep the reads ``run_id`` made that no change carried.
+
+    Called just before the run's next activation begins and before its end,
+    so nothing durable follows a read that a later attempt couldn't get back.
+    """
+    session = _sessions.get(run_id)
+    if session is not None:
+        await session.flush()
+
+
+def forget_instance_state(run_id: str) -> None:
+    """Drop the attempt's session once its dispatch is over."""
+    _sessions.pop(run_id, None)
+
+
+def _expect(expect_version: Any, *, allow_new: bool) -> Dict[str, Any]:
+    if expect_version is None:
+        return {}
+    if allow_new and expect_version == "new":
+        return {"expect_new": True}
+    if isinstance(expect_version, bool) or not isinstance(expect_version, int):
+        allowed = 'an int or "new"' if allow_new else "an int"
+        raise TypeError(f"expect_version must be {allowed}, not {expect_version!r}")
+    if expect_version < 0:
+        raise ValueError(f"expect_version must not be negative, got {expect_version}")
+    return {"expect_version": expect_version}
+
+
+def _from_ns(ns: int) -> datetime:
+    # datetime holds microseconds, so the runtime's nanoseconds are truncated.
+    return _EPOCH + timedelta(microseconds=int(ns) // 1000)
+
+
+def _value(native: Any) -> Any:
+    raw = bytes(native.value or b"")
+    return json.loads(raw) if raw else None
+
+
+class _InstanceState:
+    """The instance's durable state, as ``ctx.state`` in an instance run.
+
+    Every call goes to the runtime: a read is never answered from a copy, so
+    an API edit made since the run started is seen. A change's step key
+    holds a hash of its arguments and counts only the earlier identical
+    calls under the same parent activation, so a later attempt makes the
+    same keys whatever order its concurrent tasks reach them in, and the
+    runtime answers each with its first result.
+    """
+
+    def __init__(self, ctx: Any) -> None:
+        self._ctx = ctx
+        trace = getattr(ctx, "_trace_metadata", None) or {}
+        metadata = {key: str(trace[key]) for key in _AUTHORITY_KEYS if key in trace}
+        self._session = _InstanceSession(getattr(ctx, "_worker", None), ctx.run_id, metadata)
+        _sessions[ctx.run_id] = self._session
+
+    # -- naming and calling ---------------------------------------------------
+
+    def _named(self, kind: str, name: str) -> str:
+        step = self._ctx.allocate_activation_key(kind, name)
+        # The ordinal counts within the parent activation only, so the key
+        # names the parent too, as a timer's step key does.
+        active = self._ctx.activation
+        parent = (
+            active.activation_id
+            if active is not None
+            else (self._ctx._trace_metadata or {}).get("parent_activation_id", "")
+        )
+        return f"{parent}/{step}" if parent else step
+
+    def _worker(self) -> Any:
+        worker = self._session.worker
+        if worker is None:
+            raise AgentInstancesUnavailableError(
+                "unsupported_runtime", "Durable state needs the run's worker; none is attached."
+            )
+        return worker
+
+    @staticmethod
+    def _origin() -> Tuple[bool, Optional[str]]:
+        """Whether the calling code runs inside a tool call the model proposed,
+        and that call's step."""
+        from .activation import ActivationOrigin, _enclosing_activations
+
+        proposed = [
+            frame
+            for frame in _enclosing_activations.get()
+            if getattr(frame, "origin", None) is ActivationOrigin.MODEL
+        ]
+        if not proposed:
+            return False, None
+        return True, proposed[-1].step or None
+
+    async def _change(self, op: str, key: str, hash_args: tuple, **fields: Any) -> Any:
+        worker = self._worker()
+        step_key = self._named(f"state:{op}", f"{key}:{_args_hash(*hash_args)}")
+        model_proposed, tool_step = self._origin()
+        session = self._session
+        reads = session.take_reads()
+        try:
+            answer = await worker.change_instance_state_async(
+                session.run_id,
+                session.metadata,
+                op,
+                key,
+                step_key,
+                tool_step=tool_step,
+                model_proposed=model_proposed,
+                reads=reads,
+                **fields,
+            )
+        except Exception as error:
+            session.put_back(reads)
+            _raise_native(error)
+        offset = int(answer.offset or 0)
+        if not offset:
+            # Refused before it reached the journal, so its reads didn't either.
+            session.put_back(reads)
+        session.note_offset(offset)
+        outcome = answer.outcome
+        if outcome in ("applied", "unchanged"):
+            return answer
+        if outcome == "conflict":
+            reason = answer.reason or "stale_version"
+            raise StateConflictError(
+                answer.message
+                or (
+                    f"{key!r} already has a value."
+                    if reason == "exists"
+                    else f"{key!r} changed since the version this change expected."
+                ),
+                reason=reason,
+                key=key,
+                current_version=answer.current_version,
+            )
+        if outcome == "refused":
+            raise StateRefusedError(
+                answer.message or f"The change to {key!r} was refused ({answer.reason}).",
+                reason=answer.reason or "refused",
+                key=key,
+                limit=answer.limit or None,
+            )
+        raise AgentStateError(
+            f"The runtime answered a change to {key!r} with an outcome this SDK doesn't know "
+            f"({outcome!r}); upgrade the SDK.",
+            reason="unknown_outcome",
+        )
+
+    async def _read(
+        self, kind: str, *, key: Optional[str] = None, prefix: Optional[str] = None,
+        with_values: bool,
+    ) -> Any:
+        worker = self._worker()
+        read_id = self._named(f"state:{kind}", key if key is not None else prefix or "")
+        session = self._session
+        try:
+            answer = await worker.read_instance_state_async(
+                session.run_id,
+                session.metadata,
+                key=key,
+                prefix=prefix,
+                with_values=with_values,
+                read_id=read_id,
+                min_offset=session.min_offset,
+            )
+        except Exception as error:
+            _raise_native(error)
+        if session.starting_version is None and answer.starting_version is not None:
+            session.starting_version = int(answer.starting_version)
+        if not answer.kept:
+            await session.pend(read_id, bytes(answer.encoded))
+        return answer
+
+    # -- the surface ----------------------------------------------------------
+
+    async def get_entry(self, key: str) -> Optional[StateEntry]:
+        answer = await self._read("get", key=key, with_values=True)
+        for native in answer.entries:
+            if native.key == key:
+                return StateEntry(
+                    key=native.key,
+                    value=_value(native),
+                    version=native.version,
+                    label=native.label,
+                    ephemeral=bool(native.ephemeral),
+                    named_key=native.named_key or None,
+                )
+        return None
+
+    async def keys(self, prefix: str) -> List[str]:
+        answer = await self._read("keys", prefix=prefix, with_values=False)
+        return list(dict.fromkeys(native.key for native in answer.entries))
+
+    async def entries(self, prefix: str) -> List[StateKeyInfo]:
+        answer = await self._read("entries", prefix=prefix, with_values=False)
+        return [
+            StateKeyInfo(
+                key=native.key,
+                size=int(native.size),
+                version=native.version,
+                label=native.label,
+                ephemeral=bool(native.ephemeral),
+            )
+            for native in answer.entries
+        ]
+
+    async def set(
+        self, key: str, value: Any, *, ephemeral: bool, expect_version: Any
+    ) -> StateWrite:
+        _check_key(key)
+        encoded = _encode(key, value)
+        if len(encoded) > _MAX_VALUE_BYTES:
+            raise StateRefusedError(
+                f"The value for {key!r} is {len(encoded)} bytes as JSON; a value is at most "
+                f"{_MAX_VALUE_BYTES} bytes.",
+                reason="value_limit",
+                key=key,
+                limit="value_limit",
+            )
+        expect = _expect(expect_version, allow_new=True)
+        answer = await self._change(
+            "set",
+            key,
+            (encoded.decode("utf-8"), bool(ephemeral), expect_version),
+            value=encoded,
+            ephemeral=bool(ephemeral),
+            **expect,
+        )
+        return StateWrite(key=answer.key or key, version=answer.value_version)
+
+    async def delete(self, key: str, *, expect_version: Any) -> None:
+        _check_key(key)
+        expect = _expect(expect_version, allow_new=False)
+        await self._change("delete", key, (expect_version,), **expect)
+
+    async def edit(
+        self, key: str, old_text: str, new_text: str, *, expect_version: Any
+    ) -> StateWrite:
+        _check_key(key)
+        expect = _expect(expect_version, allow_new=False)
+        answer = await self._change(
+            "edit",
+            key,
+            (old_text, new_text, expect_version),
+            old_text=old_text,
+            new_text=new_text,
+            **expect,
+        )
+        return StateWrite(key=answer.key or key, version=answer.value_version)
+
+    async def append(self, key: str, text: str) -> StateWrite:
+        _check_key(key)
+        answer = await self._change("append", key, (text,), text=text)
+        return StateWrite(key=answer.key or key, version=answer.value_version)
+
+    async def clear(self) -> None:
+        await self._change("clear_ephemeral", "", ())
+
+    async def history(
+        self, key: Optional[str], run: Optional[str], limit: int, before: Optional[int]
+    ) -> List[StateVersion]:
+        worker = self._worker()
+        session = self._session
+        try:
+            answer = await worker.instance_state_history_async(
+                session.run_id,
+                session.metadata,
+                key=key,
+                by_run_id=run,
+                limit=limit,
+                before=before,
+            )
+        except Exception as error:
+            _raise_native(error)
+        return [
+            StateVersion(
+                number=int(version.number),
+                keys=tuple(version.keys),
+                actor=version.actor,
+                cause=version.cause or "",
+                created_at=_from_ns(version.created_at_ns),
+                edit_id=version.edit_id or None,
+                model_proposed=bool(version.model_proposed),
+            )
+            for version in answer.versions
+        ]
+
+    @property
+    def starting_version(self) -> int:
+        version = self._session.starting_version
+        if version is None:
+            raise AgentStateError(
+                "The run's starting version comes with its first read of ctx.state; "
+                "call get, keys or entries first.",
+                reason="starting_version_unread",
+            )
+        return version
+
+
+class StateManager:
+    """
+    Simple key-value state manager for coordination and control flow.
+
+    In a keyed agent's instance run it is the instance's durable state; in
+    every other run it is run state, as it has always been. Calls only an
+    instance run has (``get_entry``, ``entries``, ``history``,
+    ``starting_version``, ``version=`` and ``expect_version=``) raise
+    ``AgentInstancesUnavailableError(reason="not_an_instance")`` elsewhere.
+    """
+
+    def __init__(
+        self,
+        state_adapter: EntityStateAdapter,
+        scope: str,
+        scope_id: str,
+        *,
+        _durable_context: Any = None,
+    ):
+        """
+        Initialize state manager.
+
+        Args:
+            state_adapter: Entity state adapter for platform communication
+            scope: State scope ("run", "session", "user", "global")
+            scope_id: Scope identifier (run_id, session_id, user_id)
+            _durable_context: The context of a run the runtime stamped
+                durable, whose ``ctx.state`` is the instance's durable state.
+                Set only by the agent context.
+        """
+        self._scope = scope
+        self._scope_id = scope_id
+        self._run: Optional[_RunState] = None
+        self._instance: Optional[_InstanceState] = None
+        if _durable_context is not None:
+            self._instance = _InstanceState(_durable_context)
+        else:
+            self._run = _RunState(state_adapter, scope, scope_id)
+
+    def _run_only(self, **instance_only: Any) -> _RunState:
+        if any(value is not None for value in instance_only.values()):
+            raise _not_an_instance()
+        assert self._run is not None
+        return self._run
+
+    async def get(self, key: str, default: Any = None, *, version: Optional[int] = None) -> Any:
+        """
+        Get state value by key.
+
+        Args:
+            key: State key
+            default: Default value if key doesn't exist
+            version: A state version to read at. Not available yet: only the
+                current value can be read.
+
+        Returns:
+            State value or default
+
+        Example:
+            phase = await ctx.state.get("phase", "init")
+            count = await ctx.state.get("iteration_count", 0)
+        """
+        if self._instance is None:
+            return await self._run_only(version=version).get(key, default)
+        if version is not None:
+            raise _versions_not_readable()
+        entry = await self._instance.get_entry(key)
+        return default if entry is None else entry.value
+
+    async def get_entry(self, key: str, *, version: Optional[int] = None) -> Optional[StateEntry]:
+        """The value with its value version and label, or ``None`` when the
+        key has no value. Instance runs only."""
+        if self._instance is None:
+            raise _not_an_instance()
+        if version is not None:
+            raise _versions_not_readable()
+        return await self._instance.get_entry(key)
+
+    async def set(
+        self,
+        key: str,
+        value: Any,
+        *,
+        ephemeral: bool = False,
+        expect_version: Union[int, Literal["new"], None] = None,
+    ) -> StateWrite:
+        """
+        Set state value by key.
+
+        Args:
+            key: State key
+            value: State value (must be JSON-serializable)
+            ephemeral: Keep the value for the current run only. Outside an
+                instance run every value is run state, so it changes nothing.
+            expect_version: The value version you read, or ``"new"`` to
+                create the key only if it has no value. Instance runs only.
+
+        Returns:
+            Where the value landed, with its new value version (``None`` for
+            an ephemeral value or outside an instance run).
+
+        Example:
+            await ctx.state.set("phase", "research")
+            await ctx.state.set("agents_completed", ["researcher", "writer"])
+        """
+        if self._instance is None:
+            await self._run_only(expect_version=expect_version).set(key, value)
+            return StateWrite(key=key, version=None)
+        return await self._instance.set(
+            key, value, ephemeral=ephemeral, expect_version=expect_version
+        )
+
+    async def delete(self, key: str, *, expect_version: Optional[int] = None) -> None:
+        """
+        Delete state key.
+
+        Args:
+            key: State key to delete
+            expect_version: The value version you read. Instance runs only.
+
+        Example:
+            await ctx.state.delete("temp_data")
+        """
+        if self._instance is None:
+            await self._run_only(expect_version=expect_version).delete(key)
+            return
+        await self._instance.delete(key, expect_version=expect_version)
+
+    async def edit(
+        self, key: str, old_text: str, new_text: str, *, expect_version: Optional[int] = None
+    ) -> StateWrite:
+        """Replace the one exact occurrence of ``old_text`` in a text value.
+
+        Raises ``StateRefusedError`` when it occurs zero times or more than
+        once, when the key has no value, or when the value isn't text.
+        """
+        _text("old_text", old_text)
+        _text("new_text", new_text)
+        if self._instance is None:
+            await self._run_only(expect_version=expect_version).edit(key, old_text, new_text)
+            return StateWrite(key=key, version=None)
+        return await self._instance.edit(key, old_text, new_text, expect_version=expect_version)
+
+    async def append(self, key: str, text: str) -> StateWrite:
+        """Add ``text`` to the end of a text value, creating it if it has none."""
+        _text("text", text)
+        if self._instance is None:
+            await self._run_only().append(key, text)
+            return StateWrite(key=key, version=None)
+        return await self._instance.append(key, text)
+
+    async def clear(self) -> None:
+        """
+        Clear all state keys. In an instance run, only the run's ephemeral
+        values: durable values are removed only by ``delete``.
+
+        Example:
+            await ctx.state.clear()
+        """
+        if self._instance is None:
+            await self._run_only().clear()
+            return
+        await self._instance.clear()
+
+    async def keys(self, prefix: str = "", *, version: Optional[int] = None) -> list:
+        """
+        Get list of all state keys, or those under ``prefix``.
+
+        Returns:
+            List of state keys
+
+        Example:
+            all_keys = await ctx.state.keys()
+        """
+        _text("prefix", prefix)
+        if self._instance is None:
+            keys = await self._run_only(version=version).keys()
+            return [key for key in keys if key.startswith(prefix)]
+        if version is not None:
+            raise _versions_not_readable()
+        return await self._instance.keys(prefix)
+
+    async def entries(
+        self, prefix: str = "", *, version: Optional[int] = None
+    ) -> List[StateKeyInfo]:
+        """Every key under ``prefix`` with its size, value version and label.
+        Instance runs only."""
+        _text("prefix", prefix)
+        if self._instance is None:
+            raise _not_an_instance()
+        if version is not None:
+            raise _versions_not_readable()
+        return await self._instance.entries(prefix)
+
+    async def history(
+        self,
+        key: Optional[str] = None,
+        *,
+        run: Optional[str] = None,
+        limit: int = 50,
+        before: Optional[int] = None,
+    ) -> List[StateVersion]:
+        """The instance's change log, newest first: every committed durable
+        change, or only those to ``key``, or only those run ``run`` made.
+        Instance runs only."""
+        if self._instance is None:
+            raise _not_an_instance()
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError(f"limit must be a positive int, got {limit!r}")
+        return await self._instance.history(key, run, limit, before)
+
+    @property
+    def starting_version(self) -> int:
+        """The state version in the run's starting point, the same on every
+        attempt. Known once the run has read ``ctx.state``. Instance runs
+        only."""
+        if self._instance is None:
+            raise _not_an_instance()
+        return self._instance.starting_version
 
 
 class SessionContext:

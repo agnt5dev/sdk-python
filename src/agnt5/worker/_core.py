@@ -31,6 +31,7 @@ from ..scorer import (
     get_builtin_judge_scorer_config,
     register_builtin_scorer_handlers,
 )
+from ..state import forget_instance_state, keep_pending_reads
 from ._discovery import discover_source_paths, discovery_candidates, import_candidates
 from ._executors import ExecutorMixin
 from ._prompt_executor import (
@@ -968,14 +969,17 @@ class Worker(ExecutorMixin):
                 with run_scope(run_id):
                     result = await coro
                     # A pull run's terminal rides in the response: write the
-                    # run's last ctx.progress report before handing it back.
+                    # run's last ctx.progress report, and keep its reads of
+                    # durable state, before handing it back.
                     await finish_progress_execution(execution)
+                    await keep_pending_reads(invocation_id)
                     return result
             except BaseException:
                 discard_progress_execution(execution)
                 raise
             finally:
                 end_progress_execution_scope(execution_token)
+                forget_instance_state(invocation_id)
                 self._inflight.pop(run_id, None)
 
         return _tracked()
