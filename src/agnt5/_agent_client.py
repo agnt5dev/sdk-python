@@ -399,7 +399,6 @@ class AgentInstanceProxy(_InstanceHandle):
             self._client._client.put(url, json=body, headers=headers), "the principals change"
         )
 
-
     @property
     def outbox(self) -> Outbox:
         """The messages this instance sent (preview): ``list``, ``get`` and
@@ -467,7 +466,6 @@ class AsyncAgentInstanceProxy(_InstanceHandle):
         url, headers, body = self._principals_parts(principals, "/principals")
         http = await self._client._ensure_client()
         self._changed(await http.put(url, json=body, headers=headers), "the principals change")
-
 
     @property
     def outbox(self) -> AsyncOutbox:
