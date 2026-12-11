@@ -2,14 +2,29 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
+import hashlib
 import json
 from types import SimpleNamespace
 
 import pytest
 from agnt5._core import InstanceMessageError
 
+from agnt5.activation import (
+    ActivationClient,
+    ActivationCompletionReceipt,
+    ActivationDecision,
+    ActivationDecisionKind,
+    ActivationFailureReceipt,
+    ActivationRecoveryPolicy,
+    _reset_current_activation,
+    _set_current_activation,
+    activation_id,
+)
 from agnt5.agent import AgentContext, SentMessage
 from agnt5.agent.instance_tools import current_instance_turn, enter_instance_turn
+from agnt5.agent.outbox import args_hash
 from agnt5.exceptions import (
     ActivationError,
     ActivationErrorCode,
@@ -278,3 +293,224 @@ def test_sent_message_is_frozen():
     with pytest.raises(Exception):
         message.status = "sending"  # type: ignore[misc]
     assert json.loads(json.dumps({"id": message.message_id})) == {"id": "msg-1"}
+
+
+# One step, one message.
+
+
+class ReplayTransport:
+    """Keeps each completed step's output and replays it on the next begin."""
+
+    def __init__(self):
+        self.outputs = {}
+        self.begins = []
+        self.failed = []
+
+    async def begin(self, request):
+        self.begins.append(request)
+        aid = activation_id(
+            request.project_id,
+            request.run_id,
+            request.parent_activation_id,
+            request.kind,
+            request.stable_key,
+        )
+        if aid in self.outputs:
+            return ActivationDecision(
+                kind=ActivationDecisionKind.REPLAY,
+                activation_id=aid,
+                attempt=1,
+                accepted_journal_offset=2,
+                replay_output=self.outputs[aid],
+            )
+        return ActivationDecision(
+            kind=ActivationDecisionKind.EXECUTE,
+            activation_id=aid,
+            attempt=1,
+            accepted_journal_offset=1,
+            fence_token=b"fence",
+        )
+
+    async def complete(self, **request):
+        self.outputs[request["activation_id"]] = request["output"]
+        return ActivationCompletionReceipt(
+            activation_id=request["activation_id"],
+            attempt=request["attempt"],
+            accepted_journal_offset=2,
+        )
+
+    async def fail(self, **request):
+        self.failed.append(request)
+        return ActivationFailureReceipt(
+            activation_id=request["activation_id"],
+            attempt=request["attempt"],
+            accepted_journal_offset=2,
+            status="FAILED",
+        )
+
+
+def durable_context(worker, transport) -> AgentContext:
+    metadata = lease_metadata()
+    metadata.update(
+        {
+            "durable_activation_v1": "true",
+            "component_name": "support",
+            "activation_artifact_sha256": base64.b64encode(b"a" * 32).decode(),
+            "activation_definition_version": "v1",
+        }
+    )
+    ctx = AgentContext(run_id=RUN_ID, agent_name="support", worker=worker, trace_metadata=metadata)
+    ctx._activation_client = ActivationClient(transport)
+    return ctx
+
+
+def in_parent(parent: str):
+    return _set_current_activation(
+        ActivationDecision(
+            kind=ActivationDecisionKind.EXECUTE,
+            activation_id=parent,
+            attempt=1,
+            accepted_journal_offset=1,
+        )
+    )
+
+
+def test_the_arguments_hash_is_the_canonical_json_of_text_to_and_key():
+    # The runtime hashes the same canonical JSON, so this vector is shared.
+    canonical = b'{"key":null,"text":"hi","to":null}'
+    assert args_hash("hi", None, None) == hashlib.sha256(canonical).hexdigest()
+    assert args_hash("hi", None, None) == (
+        "6ee0c1fb0ac60386036e62b3b6ce49542bf2ebb5065cef5ec1ba617196f9d2c3"
+    )
+    # Non-ASCII text is hashed as UTF-8, not escaped.
+    assert (
+        args_hash("héllo", "u_1", "k")
+        == hashlib.sha256('{"key":"k","text":"héllo","to":"u_1"}'.encode("utf-8")).hexdigest()
+    )
+
+
+async def test_the_step_key_names_the_parent_the_arguments_hash_and_a_count(instance_turn):
+    worker = FakeWorker()
+    ctx = context(worker)
+    token = in_parent("actv1_tool_a")
+    try:
+        await ctx.send("hi")
+    finally:
+        _reset_current_activation(token)
+
+    (request,) = worker.sends
+    assert request["step_key"] == f"actv1_tool_a/send:{args_hash('hi', None, None)}:0"
+
+
+async def test_without_a_parent_the_step_key_still_carries_its_slash(instance_turn):
+    worker = FakeWorker()
+
+    await context(worker).send("hi")
+
+    (request,) = worker.sends
+    assert request["step_key"] == f"/send:{args_hash('hi', None, None)}:0"
+
+
+async def test_an_empty_recipient_or_key_is_refused_before_asking(instance_turn):
+    worker = FakeWorker()
+    ctx = context(worker)
+
+    with pytest.raises(SendRefusedError) as no_one:
+        await ctx.send("hi", to="")
+    with pytest.raises(SendRefusedError) as no_key:
+        await ctx.send("hi", key="")
+
+    assert no_one.value.reason == "invalid_recipient"
+    assert no_key.value.reason == "invalid_key"
+    assert worker.sends == []
+
+
+async def test_two_sends_with_the_same_key_or_arguments_are_two_messages(instance_turn):
+    worker = FakeWorker(
+        sent(message_id="msg-1"), sent(message_id="msg-2"), sent(message_id="msg-3")
+    )
+    ctx = context(worker)
+
+    first = await ctx.send("hi", key="k")
+    second = await ctx.send("hi", key="k")
+    third = await ctx.send("bye", key="k")
+
+    assert [first.message_id, second.message_id, third.message_id] == ["msg-1", "msg-2", "msg-3"]
+    same = args_hash("hi", None, "k")
+    assert [request["step_key"] for request in worker.sends] == [
+        f"/send:{same}:0",
+        f"/send:{same}:1",
+        f"/send:{args_hash('bye', None, 'k')}:0",
+    ]
+
+
+async def test_gathered_sends_keep_their_step_keys_on_a_later_attempt(instance_turn):
+    # Two different sends run together get keys from their own arguments, so
+    # whichever runs first in a later attempt, each gets the key it had.
+    first_worker = FakeWorker()
+    first_ctx = context(first_worker)
+    await asyncio.gather(first_ctx.send("a"), first_ctx.send("b"))
+    first_keys = {request["text"]: request["step_key"] for request in first_worker.sends}
+
+    later_worker = FakeWorker()
+    ctx = context(later_worker)
+
+    async def late_a():
+        await asyncio.sleep(0)
+        await ctx.send("a")
+
+    await asyncio.gather(late_a(), ctx.send("b"))
+    later_keys = {request["text"]: request["step_key"] for request in later_worker.sends}
+
+    assert [request["text"] for request in later_worker.sends] == ["b", "a"]
+    assert later_keys == first_keys
+
+
+async def test_a_send_step_is_ready_to_retry_never_unknown(instance_turn):
+    transport = ReplayTransport()
+    worker = FakeWorker()
+
+    message = await durable_context(worker, transport).send("hi", to="u_2", key="k")
+
+    (begin,) = transport.begins
+    assert begin.recovery_policy == ActivationRecoveryPolicy.IDEMPOTENT_RETRY
+    assert begin.stable_key == f"send:{args_hash('hi', 'u_2', 'k')}:0"
+    # The step records the arguments' hash, never the text.
+    assert json.loads(begin.input_data) == {
+        "args_hash": args_hash("hi", "u_2", "k"),
+        "to": "u_2",
+        "key": "k",
+    }
+    assert message.message_id == "msg-abc"
+
+
+async def test_a_replayed_send_returns_the_recorded_message_and_asks_nothing(instance_turn):
+    transport = ReplayTransport()
+    first = await durable_context(FakeWorker(), transport).send("hi")
+
+    replay_worker = FakeWorker(sent(message_id="msg-other"))
+    replayed = await durable_context(replay_worker, transport).send("hi")
+
+    assert replayed == first
+    assert replay_worker.sends == []
+
+
+async def test_a_replayed_refusal_raises_again(instance_turn):
+    transport = ReplayTransport()
+    with pytest.raises(SendRefusedError):
+        await durable_context(
+            FakeWorker(refused("instance_hourly_limit", "limit")), transport
+        ).send("hi")
+
+    worker = FakeWorker()
+    with pytest.raises(SendRefusedError) as raised:
+        await durable_context(worker, transport).send("hi")
+
+    assert raised.value.reason == "instance_hourly_limit"
+    assert worker.sends == []
+
+
+def test_the_preview_send_tool_is_safe_to_retry():
+    from agnt5.agent.instance_tools import send_tool
+
+    assert send_tool().recovery_policy == ActivationRecoveryPolicy.IDEMPOTENT_RETRY

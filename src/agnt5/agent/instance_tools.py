@@ -285,4 +285,7 @@ def send_tool() -> Tool:
         description="Send the user a message now, in this conversation.",
         handler=_send,
         auto_schema=True,
+        # Its only effect is the send, which is safe to run again: a retried
+        # call gets the message it first recorded.
+        recovery_policy="idempotent_retry",
     )

@@ -20,6 +20,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Changed
 
 - The preview `send` tool's `not_per_user` refusal is now `not_an_instance`.
+- Each send is its own message: two sends with the same text send twice. A send interrupted by a worker crash is retried with the same message id, instead of reporting an unknown outcome. `ctx.send` runs as a recorded step that is safe to retry, and its message id comes from the step and a hash of its arguments, so a step retried or replayed in a later attempt returns the message it first recorded, and a replayed refusal raises again. The preview `send` tool is declared `idempotent_retry`.
+- `ctx.send` refuses an empty `to` with `invalid_recipient` and an empty `key` with `invalid_key`, before asking the runtime.
 
 ### Deprecated
 

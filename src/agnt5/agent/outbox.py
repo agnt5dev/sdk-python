@@ -5,11 +5,19 @@ instance, in the run's own thread. It returns the message's id as soon as the
 message is recorded and never waits for a delivery: the project's webhook
 subscriptions deliver it after. A refusal, such as a limit being reached, is
 raised as ``SendRefusedError`` with a stable code, and nothing is recorded.
+
+Each call is one recorded step, safe to retry. Its key holds a hash of what it
+sends and counts only the earlier sends with the same hash, so the key doesn't
+depend on the order sends run in. The runtime names the message from that key,
+so a step retried after a lost worker gets the message it first recorded, and
+a replay returns the recorded answer, a refusal included, without asking again.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+import time
 from dataclasses import dataclass
 from typing import Any, Literal, Optional
 
@@ -21,7 +29,7 @@ from ..exceptions import (
     SendRefusedError,
 )
 
-__all__ = ["SentMessage"]
+__all__ = ["SentMessage", "args_hash"]
 
 #: The largest text a message holds, counted as its JSON-encoded bytes, so a
 #: text of characters that need escaping can't grow past the record limit
@@ -57,6 +65,19 @@ class SentMessage:
     """The message's id; the same on every retry of the send."""
     status: Literal["queued"]
     """Always ``"queued"``: the send never waits for a delivery."""
+
+
+def args_hash(text: str, to: Optional[str], key: Optional[str]) -> str:
+    """The SHA-256, in hex, of a send's arguments as canonical JSON: sorted
+    keys, no spaces, UTF-8, ``None`` as null. The runtime hashes the same
+    JSON to check that a step key belongs to the text it sends."""
+    canonical = json.dumps(
+        {"key": key, "text": text, "to": to},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def text_bytes(text: str) -> int:
@@ -152,6 +173,58 @@ class _RunOutbox:
         trace = getattr(self._ctx, "_trace_metadata", None) or {}
         return {key: str(trace[key]) for key in _AUTHORITY_KEYS if key in trace}
 
+    async def _recorded(self, digest: str, inputs: dict, call: Any) -> dict:
+        """Run ``call`` once as a recorded step and return what it recorded.
+
+        ``call`` gets the key the runtime names the message by: the step's
+        key under its parent, which is stable across retries and replays.
+        """
+        step_key = self._ctx.allocate_activation_key("send", digest)
+        trace = getattr(self._ctx, "_trace_metadata", None) or {}
+        active = getattr(self._ctx, "activation", None)
+        parent_id = (
+            active.activation_id if active is not None else trace.get("parent_activation_id", "")
+        )
+        # The parent goes in front, as a timer's key does, so two tool calls
+        # that each send the same text are two messages. The slash stays even
+        # without a parent: the runtime reads the send's part after it.
+        request_key = f"{parent_id}/{step_key}"
+        client = getattr(self._ctx, "_activation_client", None)
+        if trace.get("durable_activation_v1") != "true" or client is None:
+            return await call(request_key)
+
+        from .._serialization import deserialize, serialize
+        from ..activation import (
+            ActivationKind,
+            ActivationRecoveryPolicy,
+            activation_request_from_context,
+        )
+
+        request = activation_request_from_context(
+            self._ctx,
+            kind=ActivationKind.STEP,
+            stable_key=step_key,
+            input_value=inputs,
+            # A send is safe to run again: the runtime answers a retried step
+            # with the message it first recorded, so a lost worker never
+            # leaves an unknown outcome.
+            recovery_policy=ActivationRecoveryPolicy.IDEMPOTENT_RETRY,
+            display_name="send",
+            input_data=inputs,
+        )
+        started = time.monotonic()
+        recorded, _receipt = await client.run(
+            request,
+            lambda: call(request_key),
+            encode_output=serialize,
+            decode_output=deserialize,
+            latency_ms=lambda: int((time.monotonic() - started) * 1000),
+            failure_error_code="SEND_FAILED",
+            failure_retryable=True,
+            failure_external_outcome_certainty="UNKNOWN",
+        )
+        return recorded
+
     async def send(
         self,
         text: str,
@@ -163,19 +236,37 @@ class _RunOutbox:
             raise TypeError(f"text must be a string, not {type(text).__name__}")
         turn = self._turn()
         # Checked here too so the caller gets the refusal without a round trip;
-        # the runtime checks the same rules, with the same codes.
+        # the runtime checks the same rules, with the same codes. An empty
+        # recipient or key would travel as "none" and hash differently from
+        # what the runtime sees, so they are refused here.
         if not text:
             raise SendRefusedError("empty_text")
         if text_bytes(text) > MAX_TEXT_BYTES:
             raise SendRefusedError("too_large")
+        if to is not None and not to:
+            raise SendRefusedError("invalid_recipient")
+        if key is not None and not key:
+            raise SendRefusedError("invalid_key")
         worker = self._ctx._worker
-        try:
-            native = await worker.send_instance_message_async(
-                turn.run_id, self._metadata(), text, to, key, ""
-            )
-        except Exception as error:
-            failure = _failure(error)
-            if failure is None:
-                raise
-            raise failure from error
-        return _result(_answer(native))
+        digest = args_hash(text, to, key)
+
+        async def call(step_key: str) -> dict:
+            try:
+                native = await worker.send_instance_message_async(
+                    turn.run_id, self._metadata(), text, to, key, step_key
+                )
+            except Exception as error:
+                failure = _failure(error)
+                if isinstance(failure, AgentInstancesUnavailableError):
+                    # Recorded, so a replay reaches the same answer without
+                    # asking a runtime that may since have turned sends on.
+                    return {"unsupported_runtime": True}
+                if failure is None:
+                    raise
+                raise failure from error
+            return _answer(native)
+
+        # The step records the arguments' hash, never the text: the text lives
+        # once, in the message the runtime records.
+        recorded = await self._recorded(digest, {"args_hash": digest, "to": to, "key": key}, call)
+        return _result(recorded)
