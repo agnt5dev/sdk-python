@@ -24,6 +24,7 @@ from .exceptions import (
     ToolPolicyError,
     _ApprovalPending,
     _ModelInputError,
+    _RecordedError,
 )
 
 DURABLE_ACTIVATION_V1 = "durable_activation_v1"
@@ -238,6 +239,9 @@ class ActivationDecision:
     request_id: str = ""
     policy_result: bytes | None = None
     policy_reason: str = ""
+    # On UNKNOWN_OUTCOME: the error code and data the earlier attempt recorded.
+    failure_code: str = ""
+    failure_data: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -493,6 +497,13 @@ class NativeActivationTransport:
                 else None
             ),
             policy_reason=getattr(response, "policy_reason", "") or "",
+            # The native decision names the recorded error code in its message.
+            failure_code=response.message if response.kind == "UNKNOWN_OUTCOME" else "",
+            failure_data=(
+                bytes(response.failure_data)
+                if getattr(response, "failure_data", None) is not None
+                else None
+            ),
         )
 
     async def commit_approval_wait(
@@ -746,7 +757,14 @@ class ActivationClient:
         # before this activation does, so a later attempt reads the same.
         from .state import keep_pending_reads
 
-        await keep_pending_reads(request.run_id)
+        try:
+            await keep_pending_reads(request.run_id)
+        except Exception as error:
+            # The work never started, so this is not its failure. An agent
+            # that took it for a tool's error would tell the model the tool
+            # failed, and a later attempt would run the tool.
+            error._agnt5_checkpoint_failure = True
+            raise
         decision = await self._transport.begin(request)
         if decision.activation_id != expected_id:
             raise ActivationError(
@@ -910,8 +928,16 @@ class ActivationClient:
         completion_usage: Callable[[T], ActivationUsage] | None = None,
         completion_evidence: Callable[[T], tuple[ActivationEvidence, ...]] | None = None,
         failure_evidence: Callable[[Exception], tuple[ActivationEvidence, ...]] | None = None,
+        failure_is_result: bool = False,
     ) -> tuple[T, ActivationDecision | ActivationCompletionReceipt]:
-        """Execute or replay one activation, returning only after durable acceptance."""
+        """Execute or replay one activation, returning only after durable acceptance.
+
+        ``failure_is_result`` is for a caller that handles the failure and
+        carries on, such as an agent handing a tool's error to the model. The
+        failure is then recorded as final whatever the recovery policy, and a
+        replay raises it again instead of running the work a second time, so
+        the caller acts on the same error both times.
+        """
 
         if max_attempts is not None and max_attempts < 1:
             raise ValueError("max_attempts must be positive")
@@ -937,6 +963,10 @@ class ActivationClient:
                 if decision.kind is ActivationDecisionKind.APPROVAL_REQUIRED:
                     # The call never started: nothing to complete or fail.
                     raise _ApprovalPending((decision.request_id,), tool=request.display_name)
+                if failure_is_result:
+                    recorded = _recorded_failure(decision, failure_error_code)
+                    if recorded is not None:
+                        raise recorded
                 if decision.kind is not ActivationDecisionKind.EXECUTE:
                     raise _decision_error(decision)
                 if on_admitted is not None:
@@ -963,6 +993,9 @@ class ActivationClient:
                     # the same way on every attempt too.
                     retryable = (
                         failure_retryable
+                        # The caller acts on this failure, so it must not be
+                        # replaced by a later attempt's outcome.
+                        and not failure_is_result
                         and not isinstance(user_error, (ToolCannotPauseError, _ModelInputError))
                         and (max_attempts is None or decision.attempt < max_attempts)
                     )
@@ -1380,6 +1413,30 @@ def policy_denial(request: BeginActivationRequest, decision: ActivationDecision)
         step_id=decision.activation_id,
         result=result,
     )
+
+
+def _recorded_failure(decision: ActivationDecision, error_code: str) -> _RecordedError | None:
+    """The error the work itself raised on an earlier attempt, if that is what
+    this decision reports.
+
+    Only a failure recorded under ``error_code`` counts. Any other code, such
+    as a worker lost mid-attempt, means nobody saw the work fail, so there is
+    no error to raise again and the outcome stays unknown.
+    """
+
+    if (
+        decision.kind is not ActivationDecisionKind.UNKNOWN_OUTCOME
+        or decision.failure_code != error_code
+        or decision.failure_data is None
+    ):
+        return None
+    try:
+        data = json.loads(decision.failure_data)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("message"), str):
+        return None
+    return _RecordedError(data["message"], error_type=str(data.get("type") or ""))
 
 
 def _decision_error(decision: ActivationDecision) -> ActivationError:

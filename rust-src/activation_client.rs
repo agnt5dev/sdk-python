@@ -116,6 +116,9 @@ pub struct PyActivationDecision {
     /// Why the call was refused, on `DENIED`.
     #[pyo3(get)]
     pub policy_reason: String,
+    /// The error data an earlier attempt recorded, on `UNKNOWN_OUTCOME`.
+    #[pyo3(get)]
+    pub failure_data: Option<Vec<u8>>,
 }
 
 #[pyclass]
@@ -234,6 +237,7 @@ fn decision_to_python(decision: ActivationDecision) -> PyResult<PyActivationDeci
             request_id: String::new(),
             policy_result: None,
             policy_reason: String::new(),
+            failure_data: None,
         }),
         ActivationDecision::Replay(receipt) => {
             let replay_output = match receipt.result.value {
@@ -266,6 +270,7 @@ fn decision_to_python(decision: ActivationDecision) -> PyResult<PyActivationDeci
                 request_id: String::new(),
                 policy_result: None,
                 policy_reason: String::new(),
+                failure_data: None,
             })
         }
         ActivationDecision::Wait {
@@ -282,6 +287,7 @@ fn decision_to_python(decision: ActivationDecision) -> PyResult<PyActivationDeci
             request_id: String::new(),
             policy_result: None,
             policy_reason: String::new(),
+            failure_data: None,
         }),
         ActivationDecision::Conflict {
             activation_id,
@@ -297,6 +303,7 @@ fn decision_to_python(decision: ActivationDecision) -> PyResult<PyActivationDeci
             request_id: String::new(),
             policy_result: None,
             policy_reason: String::new(),
+            failure_data: None,
         }),
         ActivationDecision::Cancelled {
             activation_id,
@@ -313,6 +320,7 @@ fn decision_to_python(decision: ActivationDecision) -> PyResult<PyActivationDeci
             request_id: String::new(),
             policy_result: None,
             policy_reason: String::new(),
+            failure_data: None,
         }),
         ActivationDecision::UnknownOutcome {
             activation_id,
@@ -328,6 +336,13 @@ fn decision_to_python(decision: ActivationDecision) -> PyResult<PyActivationDeci
             request_id: String::new(),
             policy_result: None,
             policy_reason: String::new(),
+            // A caller that already handed this failure to its own caller,
+            // such as an agent that gave it to the model, needs the same
+            // error again to replay the same way.
+            failure_data: match receipt.error_data.and_then(|data| data.value) {
+                Some(activation_payload::Value::InlineData(value)) => Some(value),
+                _ => None,
+            },
         }),
         ActivationDecision::ApprovalRequired {
             activation_id,
@@ -343,6 +358,7 @@ fn decision_to_python(decision: ActivationDecision) -> PyResult<PyActivationDeci
             request_id,
             policy_result: None,
             policy_reason: String::new(),
+            failure_data: None,
         }),
         ActivationDecision::Denied {
             activation_id,
@@ -359,6 +375,7 @@ fn decision_to_python(decision: ActivationDecision) -> PyResult<PyActivationDeci
             request_id: String::new(),
             policy_result: Some(result),
             policy_reason: reason,
+            failure_data: None,
         }),
     }
 }
@@ -685,6 +702,26 @@ mod tests {
             "activation attempt is owned by another worker session"
         );
         assert!(!converted.message.contains(secret_session));
+    }
+
+    #[test]
+    fn an_unknown_outcome_reaches_python_with_the_recorded_failure() {
+        let recorded = br#"{"message":"boom","type":"ValueError"}"#.to_vec();
+        let decision = ActivationDecision::UnknownOutcome {
+            activation_id: "activation-1".to_string(),
+            receipt: agnt5_sdk_core::pb::ActivationUnknownOutcomeReceipt {
+                error_code: "TOOL_FAILED".to_string(),
+                error_data: Some(ActivationPayload {
+                    value: Some(activation_payload::Value::InlineData(recorded.clone())),
+                }),
+                accepted_journal_offset: 9,
+            },
+        };
+
+        let converted = decision_to_python(decision).expect("UNKNOWN_OUTCOME decision");
+
+        assert_eq!(converted.message, "TOOL_FAILED");
+        assert_eq!(converted.failure_data, Some(recorded));
     }
 
     #[test]

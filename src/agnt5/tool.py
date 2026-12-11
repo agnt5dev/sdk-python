@@ -538,6 +538,8 @@ class Tool:
                 tool_call_id=tool_call_id,
                 iteration=iteration,
                 requires_confirmation=requires_confirmation,
+                # The agent hands this call's error to the model and goes on.
+                failure_is_result=True,
             )
 
         try:
@@ -658,6 +660,7 @@ class Tool:
         tool_call_id: Optional[str] = None,
         iteration: Optional[int] = None,
         requires_confirmation: bool = False,
+        failure_is_result: bool = False,
     ) -> Any:
         """
         Invoke the tool with given arguments.
@@ -687,6 +690,7 @@ class Tool:
                 tool_call_id=tool_call_id,
                 iteration=iteration,
                 requires_confirmation=requires_confirmation,
+                failure_is_result=failure_is_result,
             )
         if requires_confirmation:
             # The worker skipped its own confirmation because the platform
@@ -773,6 +777,7 @@ class Tool:
         tool_call_id: Optional[str] = None,
         iteration: Optional[int] = None,
         requires_confirmation: bool = False,
+        failure_is_result: bool = False,
     ) -> Any:
         logical_key = (
             f"tool:{self.name}:{stable_key}"
@@ -827,6 +832,7 @@ class Tool:
                 failure_error_code="TOOL_FAILED",
                 failure_retryable=retryable,
                 failure_external_outcome_certainty="UNKNOWN",
+                failure_is_result=failure_is_result,
             )
             return result
         finally:

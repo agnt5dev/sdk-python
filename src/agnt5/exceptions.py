@@ -921,6 +921,21 @@ class _ApprovalPending(BaseException):
         self.tool = tool
 
 
+class _RecordedError(AGNT5Error):
+    """A failure an earlier attempt of this run recorded, raised again on replay.
+
+    A caller that handles a failure and carries on, such as an agent that
+    hands a tool's error to the model, has acted on that error. When the run
+    is replayed the work is not run again: this is raised with the recorded
+    message, so the caller sees the error it saw the first time.
+    """
+
+    def __init__(self, message: str, *, error_type: str = "") -> None:
+        super().__init__(message)
+        # The class name of the error first raised.
+        self.error_type = error_type
+
+
 class NotImplementedError(AGNT5Error):
     """Raised when a feature is not yet implemented."""
 

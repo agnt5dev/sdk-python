@@ -1,0 +1,565 @@
+"""A hosted agent must finish the same way when a second worker takes over its run.
+
+The transport here follows the runtime's activation rules (begin decisions,
+failure status by recovery policy, lease expiry), so a second attempt sees what
+a real runtime would return for work the first attempt left behind.
+"""
+
+import asyncio
+import base64
+import copy
+from types import SimpleNamespace
+
+import pytest
+
+from agnt5._serialization import deserialize, serialize
+from agnt5.activation import (
+    ActivationClient,
+    ActivationCompletionReceipt,
+    ActivationDecision,
+    ActivationDecisionKind,
+    ActivationFailureReceipt,
+    ActivationRecoveryPolicy,
+    NativeActivationTransport,
+    activation_id,
+)
+from agnt5.agent import Agent, AgentContext, handoff
+from agnt5.exceptions import ActivationError, ActivationErrorCode, AgentInstanceError
+from agnt5.lm import GenerateResponse, LMClient
+from agnt5.tool import tool
+from agnt5.worker._executors import ExecutorMixin
+
+MODEL = "openai/gpt-4o-mini"
+_RETRIES = (ActivationRecoveryPolicy.IDEMPOTENT_RETRY, ActivationRecoveryPolicy.DURABLE_STEPS)
+
+
+class RuntimeTransport:
+    """The runtime's activation decisions, kept across replacement workers."""
+
+    def __init__(self):
+        self.activations = {}
+        self.decisions = []
+        self.crash_before_begin = None
+        self.fail_complete_of = None
+
+    async def begin(self, request):
+        aid = activation_id(
+            request.project_id,
+            request.run_id,
+            request.parent_activation_id,
+            request.kind,
+            request.stable_key,
+        )
+        if self.crash_before_begin == request.stable_key:
+            self.crash_before_begin = None
+            raise asyncio.CancelledError("worker died before the begin was sent")
+        semantics = (request.input_digest, request.definition_digest, request.recovery_policy)
+        state = self.activations.get(aid)
+
+        def decide(kind, **fields):
+            self.decisions.append((request.stable_key, kind.value))
+            return ActivationDecision(
+                kind=kind,
+                activation_id=aid,
+                attempt=state["attempt"] if state else 1,
+                accepted_journal_offset=1,
+                **fields,
+            )
+
+        if state is None:
+            state = self.activations[aid] = {
+                "semantics": semantics,
+                "status": "ACTIVE",
+                "attempt": 1,
+                "session": request.worker_session_id,
+                "policy": request.recovery_policy,
+                "key": request.stable_key,
+            }
+            return decide(ActivationDecisionKind.EXECUTE, fence_token=b"fence")
+        if state["semantics"] != semantics:
+            return decide(ActivationDecisionKind.CONFLICT)
+        if state["status"] == "ACTIVE":
+            if state["session"] == request.worker_session_id:
+                return decide(ActivationDecisionKind.EXECUTE, fence_token=b"fence")
+            return decide(ActivationDecisionKind.WAIT)
+        if state["status"] == "RETRY_READY":
+            state.update(
+                status="ACTIVE", attempt=state["attempt"] + 1, session=request.worker_session_id
+            )
+            return decide(ActivationDecisionKind.EXECUTE, fence_token=b"fence")
+        if state["status"] == "COMPLETED":
+            return decide(ActivationDecisionKind.REPLAY, replay_output=state["output"])
+        return decide(
+            ActivationDecisionKind.UNKNOWN_OUTCOME,
+            message=state["error_code"],
+            failure_code=state["error_code"],
+            failure_data=state["error_data"],
+        )
+
+    async def complete(self, **request):
+        state = self.activations[request["activation_id"]]
+        if self.fail_complete_of and state["key"].startswith(self.fail_complete_of):
+            self.fail_complete_of = None
+            raise ActivationError(ActivationErrorCode.UNKNOWN_OUTCOME, "journal write timed out")
+        state.update(status="COMPLETED", output=request["output"])
+        return ActivationCompletionReceipt(
+            activation_id=request["activation_id"],
+            attempt=request["attempt"],
+            accepted_journal_offset=2,
+        )
+
+    def _settle_failure(self, state, *, error_code, error_data, retryable):
+        # The runtime's failure_status, for an unknown external outcome.
+        retries = retryable and state["policy"] in _RETRIES
+        state.update(
+            status="RETRY_READY" if retries else "UNKNOWN_OUTCOME",
+            error_code=error_code,
+            error_data=error_data,
+        )
+
+    async def fail(self, **request):
+        if request["external_outcome_certainty"] != "UNKNOWN":
+            # The native bridge takes no other certainty yet.
+            raise ActivationError(
+                ActivationErrorCode.INVALID_ARGUMENT,
+                "failure bridge requires UNKNOWN external outcome certainty",
+            )
+        state = self.activations[request["activation_id"]]
+        self._settle_failure(
+            state,
+            error_code=request["error_code"],
+            error_data=request["error_data"],
+            retryable=request["retryable"],
+        )
+        return ActivationFailureReceipt(
+            activation_id=request["activation_id"],
+            attempt=request["attempt"],
+            accepted_journal_offset=2,
+            status=state["status"],
+        )
+
+    def expire_lease(self):
+        """What the runtime writes for attempts a dead worker left open."""
+        for state in self.activations.values():
+            if state["status"] == "ACTIVE":
+                self._settle_failure(
+                    state,
+                    error_code="WORKER_LOST",
+                    error_data=b'{"message":"the worker stopped"}',
+                    retryable=True,
+                )
+
+    def status_of(self, stable_key):
+        return next(s["status"] for s in self.activations.values() if s["key"] == stable_key)
+
+
+class _Worker:
+    def emit_event_sync(self, **kwargs):
+        pass
+
+    async def emit_event_async(self, **kwargs):
+        pass
+
+    async def emit_event_batch_async(self, events):
+        pass
+
+    def queue_event(self, **kwargs):
+        pass
+
+
+class _Executor(ExecutorMixin):
+    def __init__(self):
+        self._checkpoint_client = None
+        self._rust_worker = _Worker()
+        self.service_name = "test"
+
+
+class _SessionState:
+    version = 0
+
+    async def load_state(self, *args, **kwargs):
+        return {}
+
+    async def load_with_version(self, *args, **kwargs):
+        return {}, self.version
+
+    async def save_state(self, *args, **kwargs):
+        self.version += 1
+        return self.version
+
+
+def _metadata(attempt):
+    return {
+        "dispatch_mode": "pull",
+        "durable_activation_v1": "true",
+        "project_id": "project-fixture",
+        "worker_session_id": f"session-{attempt}",
+        "lease_id": f"lease-{attempt}",
+        "component_name": "assistant",
+        "activation_artifact_sha256": base64.b64encode(b"a" * 32).decode(),
+        "activation_definition_version": "v1",
+        "activation_definition_config": '["object",[]]',
+    }
+
+
+def calls_tool(number, name):
+    return GenerateResponse(
+        text="", tool_calls=[{"id": f"call-{number}", "name": name, "arguments": '{"x":"1"}'}]
+    )
+
+
+@pytest.fixture
+def hosted(monkeypatch):
+    """Run one agent on successive workers against the same runtime."""
+
+    transport = RuntimeTransport()
+    counts = {"model": 0, "tool": 0}
+    model_inputs = []
+    plan = SimpleNamespace(reply=None, tool=None, crash_in_model_call=None)
+
+    async def generate(**kwargs):
+        counts["model"] += 1
+        model_inputs.append(copy.deepcopy(kwargs["prompt"]))
+        if plan.crash_in_model_call == counts["model"]:
+            raise asyncio.CancelledError("worker died during the provider call")
+        return plan.reply(counts["model"])
+
+    def init(self, *args, **kwargs):
+        self._provider = "openai"
+        self._default_model = None
+        self._rust_lm = SimpleNamespace(generate=generate)
+
+    monkeypatch.setattr(LMClient, "__init__", init)
+    monkeypatch.setattr(LMClient, "_convert_response", lambda self, response: response)
+
+    def build(recovery_policy="unknown_outcome", before_model=None, tools=None):
+        @tool(name="act", recovery_policy=recovery_policy)
+        async def act(ctx, x: str) -> str:
+            """Do one thing."""
+            counts["tool"] += 1
+            return plan.tool(counts["tool"])
+
+        return Agent(
+            name="assistant",
+            model=MODEL,
+            tools=tools or [act],
+            instructions="Use the tool",
+            # A model callback keeps the loop on the non-streaming model path.
+            before_model_callback=before_model or (lambda ctx, request: None),
+        )
+
+    async def attempt(agent, number):
+        request = SimpleNamespace(
+            invocation_id="run-fixture",
+            input_data=serialize({"message": "question"}),
+            runtime_context=None,
+            session_id="session",
+            user_id="",
+            attempt=number,
+            is_streaming=False,
+            component_name=agent.name,
+            component_type="agent",
+            metadata=_metadata(number),
+        )
+        executor = _Executor()
+        executor._entity_state_adapter = _SessionState()
+        executor._activation_client_for_metadata = lambda _: ActivationClient(transport)
+        return await executor._execute_agent(agent, request.input_data, request)
+
+    return SimpleNamespace(
+        attempt=attempt,
+        build=build,
+        counts=counts,
+        model_inputs=model_inputs,
+        plan=plan,
+        transport=transport,
+    )
+
+
+def tool_messages(prompt):
+    return [message["content"] for message in prompt if message.get("tool_call_id")]
+
+
+@pytest.mark.asyncio
+async def test_a_run_recovers_from_a_worker_lost_during_a_model_call(hosted):
+    hosted.plan.reply = lambda n: GenerateResponse(text="done")
+    hosted.plan.crash_in_model_call = 1
+    agent = hosted.build()
+
+    with pytest.raises(asyncio.CancelledError):
+        await hosted.attempt(agent, 0)
+    hosted.transport.expire_lease()
+
+    recovered = await hosted.attempt(agent, 1)
+    assert recovered.success, recovered.error_message
+    assert deserialize(recovered.output_data)["output"] == "done"
+    assert hosted.counts["model"] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_model_call_keeps_a_recovery_policy_a_callback_set(hosted):
+    hosted.plan.reply = lambda n: GenerateResponse(text="done")
+    hosted.plan.crash_in_model_call = 1
+
+    def keep_unknown(ctx, request):
+        request.config.recovery_policy = "unknown_outcome"
+
+    agent = hosted.build(before_model=keep_unknown)
+
+    with pytest.raises(asyncio.CancelledError):
+        await hosted.attempt(agent, 0)
+    hosted.transport.expire_lease()
+
+    refused = await hosted.attempt(agent, 1)
+    assert not refused.success
+    assert "UNKNOWN_OUTCOME" in refused.error_message
+    assert hosted.counts["model"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recovery_policy", ["unknown_outcome", "idempotent_retry"])
+async def test_a_replay_gives_the_model_the_same_error_from_a_tool_that_raised(
+    hosted, recovery_policy
+):
+    def run_tool(n):
+        if n == 1:
+            raise ValueError("boom")
+        return "ok"
+
+    hosted.plan.reply = lambda n: calls_tool(n, "act") if n < 3 else GenerateResponse(text="done")
+    hosted.plan.tool = run_tool
+    hosted.transport.crash_before_begin = f"model:{MODEL}:2"
+    agent = hosted.build(recovery_policy)
+
+    with pytest.raises(asyncio.CancelledError):
+        await hosted.attempt(agent, 0)
+    hosted.transport.expire_lease()
+
+    recovered = await hosted.attempt(agent, 1)
+    assert recovered.success, recovered.error_message
+    assert deserialize(recovered.output_data)["output"] == "done"
+    # The failed call is not run again, and neither is the one that succeeded.
+    assert hosted.counts == {"model": 3, "tool": 2}
+    assert tool_messages(hosted.model_inputs[-1]) == ["Error: boom", '"ok"']
+    assert (f"model:{MODEL}:1", "REPLAY") in hosted.transport.decisions
+
+
+@pytest.mark.asyncio
+async def test_a_tool_lost_with_its_worker_fails_the_run_instead_of_reaching_the_model(hosted):
+    hosted.plan.reply = lambda n: calls_tool(n, "act")
+    hosted.plan.tool = lambda n: (_ for _ in ()).throw(asyncio.CancelledError("worker died"))
+    agent = hosted.build()
+
+    with pytest.raises(asyncio.CancelledError):
+        await hosted.attempt(agent, 0)
+    hosted.transport.expire_lease()
+
+    refused = await hosted.attempt(agent, 1)
+    assert not refused.success
+    assert "UNKNOWN_OUTCOME" in refused.error_message
+    # The effect may have happened, so it is not run again and the model is
+    # not asked what to do about it.
+    assert hosted.counts == {"model": 1, "tool": 1}
+
+
+@pytest.mark.asyncio
+async def test_a_tool_result_that_was_not_recorded_fails_the_run(hosted):
+    hosted.plan.reply = lambda n: calls_tool(n, "act") if n < 2 else GenerateResponse(text="done")
+    hosted.plan.tool = lambda n: "charged the card"
+    hosted.transport.fail_complete_of = "tool:"
+    agent = hosted.build()
+
+    response = await hosted.attempt(agent, 0)
+
+    assert not response.success
+    assert "UNKNOWN_OUTCOME" in response.error_message
+    assert hosted.counts == {"model": 1, "tool": 1}
+
+
+@pytest.mark.asyncio
+async def test_a_replay_gives_the_model_the_same_error_from_a_delegated_agent_that_failed(
+    hosted, monkeypatch
+):
+    child_runs = []
+
+    async def failing_run(self, message, context=None, history=None, prompt_context=None):
+        child_runs.append(message)
+        raise RuntimeError("the specialist could not answer")
+
+    specialist = Agent(name="specialist", model=MODEL, instructions="Answer")
+    monkeypatch.setattr(type(specialist), "run", failing_run)
+    ask = "ask_specialist"
+
+    def reply(n):
+        if n == 1:
+            return GenerateResponse(
+                text="",
+                tool_calls=[{"id": "call-1", "name": ask, "arguments": '{"message":"help"}'}],
+            )
+        return calls_tool(n, "act") if n == 2 else GenerateResponse(text="done")
+
+    hosted.plan.reply = reply
+    hosted.plan.tool = lambda n: "ok"
+    hosted.transport.crash_before_begin = f"model:{MODEL}:2"
+
+    @tool(name="act")
+    async def act(ctx, x: str) -> str:
+        """Do one thing."""
+        hosted.counts["tool"] += 1
+        return "ok"
+
+    agent = hosted.build(tools=[specialist, act])
+
+    with pytest.raises(asyncio.CancelledError):
+        await hosted.attempt(agent, 0)
+    # A required child that failed is settled, so it cannot hold the run open.
+    assert hosted.transport.status_of("child:specialist:0") == "UNKNOWN_OUTCOME"
+    hosted.transport.expire_lease()
+
+    recovered = await hosted.attempt(agent, 1)
+    assert recovered.success, recovered.error_message
+    assert child_runs == ["help"]
+    assert tool_messages(hosted.model_inputs[-1]) == [
+        "Error: the specialist could not answer",
+        '"ok"',
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_history_read_raises_its_own_error_and_can_be_retried():
+    transport = RuntimeTransport()
+
+    def context_for(attempt):
+        context = AgentContext(
+            run_id="history-run",
+            agent_name="assistant",
+            session_id="history-session",
+            state_manager=_SessionState(),
+            trace_metadata=_metadata(attempt),
+        )
+        context._activation_client = ActivationClient(transport)
+        return context
+
+    async def unreadable():
+        raise OSError("state store unavailable")
+
+    first = context_for(0)
+    first.get_conversation_history = unreadable
+    with pytest.raises(OSError, match="state store unavailable"):
+        await first._get_initial_conversation_history()
+    assert transport.status_of("agent_history:assistant:0") == "RETRY_READY"
+
+    async def readable():
+        return []
+
+    second = context_for(1)
+    second.get_conversation_history = readable
+    assert await second._get_initial_conversation_history() == []
+
+
+@pytest.mark.asyncio
+async def test_the_native_decision_carries_the_recorded_failure():
+    recorded = b'{"message":"boom","type":"ValueError"}'
+
+    class NativeClient:
+        async def begin_activation(self, *args):
+            return SimpleNamespace(
+                kind="UNKNOWN_OUTCOME",
+                activation_id="activation-1",
+                attempt=0,
+                accepted_journal_offset=9,
+                fence_token=b"",
+                replay_output=None,
+                message="TOOL_FAILED",
+                failure_data=list(recorded),
+            )
+
+    request = SimpleNamespace(
+        project_id="p",
+        run_id="r",
+        parent_activation_id="",
+        kind=4,
+        stable_key="tool:act:call-1",
+        input_digest=b"",
+        definition_digest=b"",
+        recovery_policy=3,
+        worker_session_id="s",
+        run_authority=b"",
+        lease_authority=b"",
+        child=None,
+        display_name="act",
+        input_data=b"",
+        display_parent_correlation_id="",
+        requires_confirmation=False,
+    )
+
+    decision = await NativeActivationTransport(NativeClient()).begin(request)
+
+    assert decision.failure_code == "TOOL_FAILED"
+    assert decision.failure_data == recorded
+
+
+@pytest.mark.asyncio
+async def test_a_hosted_run_that_handed_off_names_the_agent_it_handed_off_to(hosted):
+    def reply(n):
+        if n == 1:
+            return GenerateResponse(
+                text="",
+                tool_calls=[
+                    {
+                        "id": "call-1",
+                        "name": "transfer_to_specialist",
+                        "arguments": '{"message":"take this"}',
+                    }
+                ],
+            )
+        return GenerateResponse(text="handled by the specialist")
+
+    hosted.plan.reply = reply
+    specialist = Agent(
+        name="specialist",
+        model=MODEL,
+        instructions="Answer",
+        before_model_callback=lambda ctx, request: None,
+    )
+    agent = Agent(
+        name="assistant",
+        model=MODEL,
+        instructions="Route the question",
+        handoffs=[handoff(specialist, "Transfer to the specialist")],
+        before_model_callback=lambda ctx, request: None,
+    )
+
+    response = await hosted.attempt(agent, 0)
+
+    assert response.success, response.error_message
+    result = deserialize(response.output_data)
+    assert result["output"] == "handled by the specialist"
+    assert result["handoff_to"] == "specialist"
+
+
+@pytest.mark.asyncio
+async def test_an_outage_before_a_tool_call_begins_fails_the_run(hosted, monkeypatch):
+    hosted.plan.reply = lambda n: calls_tool(n, "act") if n == 1 else GenerateResponse(text="done")
+    hosted.plan.tool = lambda n: "ok"
+    outages = []
+
+    async def keep_pending_reads(run_id):
+        # The first begin after the first model reply is the tool call's.
+        if hosted.counts["model"] == 1 and not outages:
+            outages.append(run_id)
+            raise AgentInstanceError("state unavailable", code="UNAVAILABLE", retryable=True)
+
+    monkeypatch.setattr("agnt5.state.keep_pending_reads", keep_pending_reads)
+    agent = hosted.build()
+
+    # The tool never ran, so the model must not be told it failed: a later
+    # attempt would run it and give the model a different result.
+    failed = await hosted.attempt(agent, 0)
+    assert not failed.success
+    assert "state unavailable" in failed.error_message
+    assert hosted.counts == {"model": 1, "tool": 0}
+
+    recovered = await hosted.attempt(agent, 1)
+    assert recovered.success, recovered.error_message
+    assert hosted.counts == {"model": 2, "tool": 1}

@@ -45,12 +45,14 @@ from ..callbacks import (
 from ..context import Context, get_current_context, set_current_context
 from ..events import Event
 from ..exceptions import (
+    ActivationError,
     AgentInstanceError,
     ChildAgentDepthError,
     ConfigurationError,
     ToolCannotPauseError,
     WaitingForUserInputException,
     _ApprovalPending,
+    _RecordedError,
 )
 from ..lm import (
     BuiltInTool,
@@ -189,6 +191,20 @@ def _runs_own_instance(ctx: Any, name: str) -> bool:
             root = root.parent_context
         run_agent = getattr(root, "_agent_name", None)
     return run_agent == name
+
+
+def _fails_the_run(error: Exception) -> bool:
+    """Whether a tool call's error ends the run instead of going to the model.
+
+    A tool's own error is a result the model can act on. An error from
+    recording the call is not: the call may have run, or this worker may no
+    longer own the run, so the model must not be told the tool failed and
+    asked to carry on.
+    """
+
+    return isinstance(error, ActivationError) or bool(
+        getattr(error, "_agnt5_checkpoint_failure", False)
+    )
 
 
 def _child_result(result: AgentResult) -> Dict[str, Any]:
@@ -831,6 +847,13 @@ class Agent:
             request.config.reasoning_effort = self.reasoning_effort
         if self.cache is not None:
             request.config.cache = self.cache
+        if request.config.recovery_policy is None:
+            # Asking the model again changes nothing outside the run, so a
+            # call cut short by a lost worker or a provider error runs again
+            # when the run is retried. Left at the model default, the run
+            # could never get past that call. A before-model callback can
+            # still set another policy.
+            request.config.recovery_policy = "idempotent_retry"
         if include_built_in_tools and self._built_in_tools:
             request.config.built_in_tools = list(self._built_in_tools)
 
@@ -1044,6 +1067,11 @@ class Agent:
                     failure_error_code="CHILD_FAILED",
                     failure_retryable=True,
                     failure_external_outcome_certainty="UNKNOWN",
+                    # The calling agent hands this failure to its model and goes
+                    # on, so it is final: a replay raises it again instead of
+                    # running the child a second time, and a required child that
+                    # failed no longer holds the run open.
+                    failure_is_result=True,
                 )
                 return result
         finally:
@@ -1962,7 +1990,7 @@ class Agent:
                                 raise
 
                             except Exception as e:
-                                if getattr(e, "_agnt5_checkpoint_failure", False):
+                                if _fails_the_run(e):
                                     raise
                                 self.logger.error(f"Tool execution error: {e}")
                                 tool_results.append({
@@ -1977,7 +2005,12 @@ class Agent:
                                     parent_correlation_id=iteration_correlation_id,
                                     tool_name=tool_name,
                                     tool_call_id=tool_call_id or "",
-                                    error_code=type(e).__name__,
+                                    # A replayed failure names the error first raised.
+                                    error_code=(
+                                        e.error_type
+                                        if isinstance(e, _RecordedError) and e.error_type
+                                        else type(e).__name__
+                                    ),
                                     error_message=str(e),
                                 )
                                 # Emit to platform for persistence
@@ -2914,7 +2947,7 @@ class Agent:
                                     raise
 
                                 except Exception as e:
-                                    if getattr(e, "_agnt5_checkpoint_failure", False):
+                                    if _fails_the_run(e):
                                         raise
                                     # Regular tool errors - log and continue
                                     self.logger.error(f"Tool execution error: {e}")
@@ -3343,7 +3376,7 @@ class Agent:
                         raise
 
                     except Exception as e:
-                        if getattr(e, "_agnt5_checkpoint_failure", False):
+                        if _fails_the_run(e):
                             raise
                         # Regular tool errors - log and continue
                         self.logger.error(f"Tool execution error: {e}")
