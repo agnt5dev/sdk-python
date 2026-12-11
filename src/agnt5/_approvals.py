@@ -2,7 +2,7 @@
 
 ``client.agent(name).instance(key).approvals``, or ``.user(user_id).approvals``,
 lists the requests a run of that instance is waiting on and answers them. The
-API key must hold the ``approvals`` scope to answer.
+API key must hold the ``approvals`` scope to list, read or answer them.
 
 The sync and async forms share everything but the HTTP call, so the request
 and the reading of the answer live in plain functions here.
@@ -258,6 +258,9 @@ class InstanceApprovals(_Approvals):
                 first; ``winner`` says how.
             ApproverNotAllowedError: This client can't answer, such as an API
                 key without the ``approvals`` scope.
+            httpx.HTTPStatusError: Any other refusal, such as a token for
+                another request, or a 409 with no winner because the run no
+                longer waits on the request.
         """
         url = f"{self._base_url}/{_approval_id(approval_id)}/answer"
         response = self._client._client.post(

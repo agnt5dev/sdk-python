@@ -17,7 +17,12 @@ if not _agnt5_logger.handlers:
 
 from . import chat, eval, events, improvement, lm, serverless
 from ._agent_client import AcceptedEvent
-from ._approvals import ApprovalOutcome, ApprovalRequest
+from ._approvals import (
+    ApprovalOutcome,
+    ApprovalRequest,
+    AsyncInstanceApprovals,
+    InstanceApprovals,
+)
 from ._telemetry import get_logger, set_log_level
 from .activation import (
     ActivationEvidence,
@@ -469,8 +474,10 @@ __all__ = [
     "ApprovalOutcome",
     "ApprovalRequest",
     "AsyncClient",
+    "AsyncInstanceApprovals",
     "AsyncMappings",
     "Client",
+    "InstanceApprovals",
     "Mapping",
     "Mappings",
     "ReceivedEvent",

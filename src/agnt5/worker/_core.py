@@ -708,7 +708,7 @@ class Worker(ExecutorMixin):
             )
 
         # Process agents
-        from ..agent.core import approval_expiry_config
+        from ..agent.core import _approval_expiry_config
 
         for agent in self._served_agents().values():
             # Build agent definition with tool schemas
@@ -746,7 +746,7 @@ class Worker(ExecutorMixin):
                         "max_iterations": str(agent.max_iterations),
                         # The runtime fixes each approval request's expiry
                         # from this when the request is made.
-                        **approval_expiry_config(agent),
+                        **_approval_expiry_config(agent),
                     },
                     definition=definition,
                     # Registered as a workflow's are, so the runtime matches

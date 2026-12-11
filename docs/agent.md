@@ -376,7 +376,7 @@ All three are `AgentInstanceError`s with `code` and `retryable`.
 
 ### Answering an Instance's Approval Requests (preview)
 
-When a keyed agent's tool call waits for approval, your backend can list the request and answer it through the instance handle's `approvals`. The client's API key must hold the `approvals` scope to answer.
+When a keyed agent's tool call waits for approval, your backend can list the request and answer it through the instance handle's `approvals`. The client's API key must hold the `approvals` scope to list, read or answer them.
 
 ```python
 from agnt5 import Client

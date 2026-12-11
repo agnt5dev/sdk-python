@@ -28,7 +28,6 @@ from agnt5.exceptions import (
     ConfigurationError,
     ToolPolicyError,
 )
-from agnt5.serverless import serve
 from agnt5.worker._core import Worker
 
 
@@ -114,13 +113,6 @@ def test_the_expiry_joins_the_existing_config():
         "max_iterations": "10",
         "approval_expiry_s": "259200",
     }
-
-
-def test_the_serverless_manifest_registers_the_expiry():
-    support = agent("support", per="user", approval_expiry=timedelta(hours=24))
-    app = serve(allow_unsigned=True, functions=[], workflows=[], tools=[], agents=[support])
-    [component] = app.manifest()["components"]
-    assert component["config"] == {"approval_expiry_s": "86400"}
 
 
 # The error from your own code

@@ -249,7 +249,7 @@ def _check_approval_expiry(expiry: timedelta) -> timedelta:
     return expiry
 
 
-def approval_expiry_config(agent: Any) -> Dict[str, str]:
+def _approval_expiry_config(agent: Any) -> Dict[str, str]:
     """The agent's approval expiry as its registered config entry, in whole
     seconds; empty for an object that isn't an ``Agent``."""
     expiry = getattr(agent, "approval_expiry", None)
