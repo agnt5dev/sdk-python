@@ -121,7 +121,10 @@ async def _set_timer(
         return {"error": str(error)}
     except (ValueError, AgentEventError) as error:
         return {"error": str(error)}
-    return {"timer_id": timer.timer_id, "due_in_seconds": delay_seconds}
+    # The runtime moves a delay under a minute up to it, so the answer says
+    # when the timer is due, not what was asked.
+    due_in_seconds = round((timer.due_at - timer.set_at).total_seconds())
+    return {"timer_id": timer.timer_id, "due_in_seconds": due_in_seconds}
 
 
 async def _schedule_followup(

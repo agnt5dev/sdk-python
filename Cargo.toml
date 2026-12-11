@@ -56,3 +56,7 @@ pyo3-build-config = "0.27"
 
 [dev-dependencies]
 opentelemetry_sdk = { version = "0.30", features = ["testing"] }
+
+# Until the sdk-core release with the timer-limit errors is published.
+[patch.crates-io]
+agnt5-sdk-core = { git = "https://github.com/agnt5dev/sdk-core", branch = "arun/timer-limits" }

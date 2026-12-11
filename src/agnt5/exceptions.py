@@ -1,5 +1,6 @@
 """AGNT5 SDK exceptions and error types."""
 
+from datetime import datetime, timedelta
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -667,6 +668,48 @@ class InvalidTimerError(AgentEventError):
     def __init__(self, reason: str) -> None:
         self.reason = reason
         super().__init__(f"The runtime refused this timer: {reason}")
+
+
+class TimerTooFarError(AgentEventError):
+    """A timer would be due later than the longest delay a timer takes."""
+
+    code = "TIMER_TOO_FAR"
+
+    def __init__(self, due_at: datetime, longest_delay: timedelta) -> None:
+        self.due_at = due_at
+        self.longest_delay = longest_delay
+        super().__init__(
+            f"A timer can be due at most {longest_delay.days} days ahead; this one would be "
+            f"due at {due_at.isoformat()}. Set a nearer timer and set the next one when it "
+            "fires."
+        )
+
+
+class TimerLimitError(AgentEventError):
+    """The instance already has the most timers pending it can; ``limit`` is that number."""
+
+    code = "TIMER_LIMIT_REACHED"
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        super().__init__(
+            f"This instance already has {limit} timers pending, the limit. Cancel one, or "
+            "set an existing key to replace its timer."
+        )
+
+
+class TimerTooLargeError(AgentEventError):
+    """A timer's content is over the limit for timer and cron content."""
+
+    code = "TIMER_TOO_LARGE"
+
+    def __init__(self, size_bytes: int, limit_bytes: int) -> None:
+        self.size_bytes = size_bytes
+        self.limit_bytes = limit_bytes
+        super().__init__(
+            f"The timer's content is {size_bytes} bytes, over the limit of {limit_bytes}. "
+            "Keep the data in the instance's state and put a reference to it in the timer."
+        )
 
 
 class TimerNotFoundError(AgentEventError):

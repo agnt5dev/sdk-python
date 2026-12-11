@@ -7,6 +7,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- `TimerTooFarError`, `TimerLimitError` and `TimerTooLargeError` in `agnt5.exceptions`. `ctx.timers.set` raises them when the runtime refuses a timer under its limits: due more than 400 days ahead (`due_at`, `longest_delay`), an instance that already has 100 timers pending (`limit`), or content over 16 KiB (`size_bytes`, `limit_bytes`). Nothing is set. On a runtime that predates the limits, `set` behaves as before.
+
+### Changed
+
+- A timer is due at least a minute after it is set: the runtime moves a shorter delay up to a minute, and the returned `Timer.due_at` shows the moved time. The built-in `schedule_followup` tool's `due_in_seconds` now reports when the timer is due, not the delay asked for.
+
 ## [0.18.1] - 2026-12-11
 
 ### Added
