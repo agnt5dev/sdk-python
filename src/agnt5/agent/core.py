@@ -2425,7 +2425,7 @@ class Agent:
                 response = await self._call_model_generate(
                     request, parent_correlation_id
                 )
-                if callback_context is not None:
+                if context is not None:
                     self._track_llm_cost(response, context)
             if apply_callbacks and callback_context is not None:
                 response = await self._after_model(callback_context, request, response)

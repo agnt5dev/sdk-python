@@ -131,3 +131,24 @@ async def test_a_request_before_model_changed_is_the_one_the_model_gets():
 
     await agent.run("Answer")
     assert model.requests[0].config.temperature == 0.0
+
+
+async def test_an_agent_without_model_callbacks_still_adds_up_its_model_costs():
+    from agnt5 import Context
+    from agnt5.tool import tool
+
+    @tool
+    async def noop(ctx: Context) -> str:
+        """Do nothing."""
+        return "ok"
+
+    class Priced(GenerateOnly):
+        async def generate(self, request):
+            response = await super().generate(request)
+            response.cost_usd = 0.25
+            return response
+
+    # A custom model without streamed tool calls is called through generate().
+    agent = Agent(name="writer", model=Priced("a", "b"), instructions="Write.", tools=[noop])
+    await agent.run("Hi")
+    assert agent.cumulative_cost_usd == 0.25
