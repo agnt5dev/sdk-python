@@ -258,6 +258,21 @@ def test_an_older_runtime_is_an_unsupported_runtime(
 # --- set_principals ---------------------------------------------------------
 
 
+# INST-10: a key the runtime refuses raises InvalidInstanceRequestError with
+# the events route's code, from create and from a replace.
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("method", ["create", "set_principals"])
+def test_a_refused_key_raises_invalid_instance_request_error(mode: str, method: str) -> None:
+    response = _refusal(
+        400, error="key must not contain control characters", error_code="INVALID_INBOX_ITEM"
+    )
+    args = ([DANA],) if method == "set_principals" else ()
+    with pytest.raises(InvalidInstanceRequestError) as raised:
+        _call(mode, _answering(response), _repo, method, *args)
+    assert raised.value.code == "INVALID_INBOX_ITEM"
+    assert raised.value.reason == "invalid_inbox_item"
+
+
 # INST-65: a replace sends the whole new list.
 @pytest.mark.parametrize("mode", MODES)
 def test_set_principals_puts_the_whole_list(mode: str) -> None:

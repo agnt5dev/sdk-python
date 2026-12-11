@@ -405,7 +405,7 @@ Besides the errors `send` raises, they raise:
 | --- | --- |
 | `InstanceExistsError` | `create` named a key that already has an instance. Its `generation` is the live instance's. |
 | `InstanceNotFoundError` | `set_principals` named a key with no instance. |
-| `InvalidInstanceRequestError` | The runtime refused a principal, a role or the list, or principals on a `user` instance. Its `reason` says which. |
+| `InvalidInstanceRequestError` | The runtime refused the key, a principal, a role or the list, or principals on a `user` instance. Its `reason` says which; a refused key has `code` `"INVALID_INBOX_ITEM"` and `reason` `"invalid_inbox_item"`. |
 
 ## Common Patterns
 

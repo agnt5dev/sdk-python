@@ -303,18 +303,20 @@ class KeyKindMismatchError(AgentInstanceError):
 
 
 class InvalidInstanceRequestError(AgentInstanceError):
-    """The runtime refused a key, principal, role or list in the request.
+    """The runtime refused a key, event, principal, role or list in the request.
 
     ``reason`` says what it refused, such as ``"invalid_principals"`` for a
     list it doesn't accept or ``"user_instance_principals"`` for principals
-    on a ``user`` instance, whose one principal is its user. Not retryable.
+    on a ``user`` instance, whose one principal is its user. A key or an
+    event the runtime refuses has ``code`` ``"INVALID_INBOX_ITEM"`` and
+    ``reason`` ``"invalid_inbox_item"``. Not retryable.
     """
 
     code = "INVALID_INSTANCE_REQUEST"
 
-    def __init__(self, message: str, *, reason: str) -> None:
+    def __init__(self, message: str, *, reason: str, code: Optional[str] = None) -> None:
         self.reason = reason
-        super().__init__(message)
+        super().__init__(message, code=code)
 
 
 class InstanceExistsError(AgentInstanceError):

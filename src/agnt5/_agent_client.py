@@ -168,6 +168,14 @@ def _refusal(
             str(body.get("error") or "The runtime refused the request"),
             reason=str(body.get("reason") or "invalid"),
         )
+    if code == "INVALID_INBOX_ITEM":
+        # A key, or an event's body, the runtime refuses: the events route's
+        # code, which the create and principals routes share for a key.
+        return InvalidInstanceRequestError(
+            str(body.get("error") or "The runtime refused the key or the event"),
+            reason="invalid_inbox_item",
+            code=code,
+        )
     if code == "INSTANCE_EXISTS":
         return InstanceExistsError(int(body.get("generation") or 1), agent=agent, key=key)
     if code == "INSTANCE_NOT_FOUND":
