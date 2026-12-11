@@ -29,6 +29,9 @@ from .exceptions import (
 )
 
 DURABLE_ACTIVATION_V1 = "durable_activation_v1"
+# The runtime keeps a run's step results for resume, so a pause needn't save
+# them. Stamped "true" on a dispatch whose session negotiated it.
+RESUME_STATE_BY_REFERENCE_V1 = "resume_state_by_reference_v1"
 _IDENTITY_DOMAIN = b"agnt5.activation.identity.v1\0"
 _DEFINITION_DOMAIN = b"agnt5.activation.definition.v1\0"
 _CHILD_DEFINITION_DOMAIN = b"agnt5.activation.child-definition.v1\0"

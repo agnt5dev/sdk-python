@@ -31,6 +31,7 @@ from ._schema_utils import extract_function_metadata, extract_function_schemas
 from ._serialization import serialize_to_str
 from ._state_adapter import StateInterface, _get_state_adapter
 from ._telemetry import setup_module_logger
+from .activation import RESUME_STATE_BY_REFERENCE_V1
 from .context import Context, set_current_context
 from .function import FunctionContext
 from .types import HandlerFunc, TriggerSpec, WorkflowConfig
@@ -39,6 +40,20 @@ logger = setup_module_logger(__name__)
 
 T = TypeVar("T")
 _STEP_ARGUMENT_UNSET = object()
+
+# A dispatch carrying one of these continues a paused run: an answer, a signal
+# or approval resume, or a fired durable timer.
+_RESUME_DISPATCH_KEYS = ("user_response", "agnt5_resume_source_id", "timer_key")
+
+
+def resume_state_by_reference(metadata: Optional[Dict[str, str]]) -> bool:
+    """Whether a dispatch's session negotiated resume state by reference."""
+    return (metadata or {}).get(RESUME_STATE_BY_REFERENCE_V1) == "true"
+
+
+def is_resume_dispatch(metadata: Optional[Dict[str, str]]) -> bool:
+    """Whether a dispatch continues a paused run rather than starting one."""
+    return any(key in (metadata or {}) for key in _RESUME_DISPATCH_KEYS)
 
 
 def _removed_batch_method(name: str) -> AttributeError:
@@ -178,6 +193,11 @@ class WorkflowContext(Context):
         # Workflow-specific metadata for events (set by worker during execution)
         self._workflow_name: Optional[str] = None
         self._is_replay: bool = False
+
+    @property
+    def _resume_state_by_reference(self) -> bool:
+        """Whether this run's session negotiated resume state by reference."""
+        return resume_state_by_reference(self._trace_metadata)
 
     def _next_step_ordinal(self, *, parent_scoped: bool = False) -> int:
         from .activation import next_activation_ordinal
@@ -1604,10 +1624,11 @@ class WorkflowContext(Context):
         # Send only what resume reads. The runtime counts pause metadata several
         # times against its record size limit, so anything extra here makes
         # long workflows fail at the pause after their work is done.
-        if self._workflow_entity._step_events:
-            checkpoint_metadata["step_events"] = _json.dumps(
-                self._workflow_entity.resume_step_events()
-            )
+        resume_step_events = self._workflow_entity.resume_step_events(
+            by_reference=self._resume_state_by_reference
+        )
+        if resume_step_events:
+            checkpoint_metadata["step_events"] = _json.dumps(resume_step_events)
         # Send the state whenever there is any, not only when this attempt
         # changed it: a resumed run that pauses again would otherwise lose it.
         # Snapshot now, after running steps drained, not at the top of the pause.
@@ -1828,6 +1849,9 @@ class WorkflowEntity:
         # Step tracking for replay and recovery
         self._step_events: list[Dict[str, Any]] = []
         self._completed_steps: Dict[str, Any] = {}
+        # Steps the runtime recorded as activations. A resumed run asks the
+        # runtime for these again, so a pause by reference leaves them out.
+        self._runtime_recorded_steps: set[str] = set()
 
         # HITL pause tracking - each wait_for_user gets unique index
         self._pause_index: int = 0
@@ -1858,7 +1882,13 @@ class WorkflowEntity:
         return self._key
 
     def record_step_completion(
-        self, step_name: str, handler_name: str, input_data: Any, result: Any
+        self,
+        step_name: str,
+        handler_name: str,
+        input_data: Any,
+        result: Any,
+        *,
+        recorded_by_runtime: bool = False,
     ) -> None:
         """
         Record completed step for replay and recovery.
@@ -1868,7 +1898,13 @@ class WorkflowEntity:
             handler_name: Function handler name
             input_data: Input data passed to function
             result: Function result
+            recorded_by_runtime: The runtime holds this result as a completed
+                activation, because it ran or replayed through one.
         """
+        if recorded_by_runtime:
+            self._runtime_recorded_steps.add(step_name)
+        else:
+            self._runtime_recorded_steps.discard(step_name)
         # Sanitize input_data and result to ensure JSON serializability
         # This removes WorkflowContext objects and other non-serializable types
         sanitized_input = _sanitize_for_json(input_data)
@@ -1897,17 +1933,35 @@ class WorkflowEntity:
                 return
         self._step_events.append(event)
 
-    def resume_step_events(self) -> list[Dict[str, Any]]:
+    def resume_step_events(self, *, by_reference: bool = False) -> list[Dict[str, Any]]:
         """Recorded steps as a pause saves them: what replay needs, no inputs.
 
         Resume replays a step from its name and result. Inputs often repeat
         earlier results, such as a report step given the research results, so
         saving them would double the pause record for no use.
+
+        With ``by_reference``, steps the runtime recorded are left out too: the
+        resumed run gets them back from the runtime when it replays them.
         """
         return [
             {key: value for key, value in event.items() if key != "input"}
             for event in self._step_events
+            if not (by_reference and event.get("step_name") in self._runtime_recorded_steps)
         ]
+
+    def resume_completed_steps(self, *, by_reference: bool = False) -> Dict[str, Any]:
+        """Completed step results as a sleep continuation saves them.
+
+        With ``by_reference``, steps the runtime recorded are left out, as in
+        ``resume_step_events``.
+        """
+        if not by_reference:
+            return self._completed_steps
+        return {
+            name: result
+            for name, result in self._completed_steps.items()
+            if name not in self._runtime_recorded_steps
+        }
 
     def get_completed_step(self, step_name: str) -> Optional[Any]:
         """
