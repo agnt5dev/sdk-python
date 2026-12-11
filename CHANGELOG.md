@@ -7,15 +7,23 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Upgrade
+
+- In a keyed agent's instance run, on a runtime with durable state on, values set with `ctx.state` now outlive the run: the instance's next run reads them. Pass `ephemeral=True` to `set` for a value that should last only for the run. `ctx.state.clear()` still removes only the run's values.
+- A keyed agent (`per=...`) used as a handoff or a tool outside its own instance run now raises `AgentInstanceError` with code `PER_USER_AGENT_CHILD_UNSUPPORTED` before it runs.
+- `StateConflictError` is now also an `AgentStateError`, so `except AgentStateError` catches it. It is still a `StateError` and a `RuntimeError`, and keeps its fields.
+
 ### Added
 
 - `ctx.state.edit()` and `append()` change a text value without a version; `expect_version=` on `set`, `delete` and `edit` compares and sets, raising `StateConflictError`; `get_entry`, `entries`, `history()` and `starting_version` show versions, labels and the change log.
+- `AgentStateError`, `StateRefusedError`, `StateExpiredError` and `ChildAgentDepthError` in `agnt5`, each with a `reason`, a stable `code` and `retryable`, which is false: a refusal or a conflict fails the same way again. A runtime that can't answer a `ctx.state` call raises `AgentInstanceError` with its `code` and `retryable` instead. `Label`, the type of a value's taint label, is exported from `agnt5`.
 - `client.agent(...).instance(...).state` and `.user(...).state` (preview) read, edit and compare an instance's state from your backend; every change names the version it read. `get_entry`, `get_all`, `entries` and `history` read durable values and the change log; `set` and `delete` take `expect_version` and `edit_id`, both required, and return a `StateChange`. A stale version raises `StateConflictError`, a rule or limit `StateRefusedError`. Reading at an earlier version, `diff`, `revert` and `confirm` come later.
 
 ### Changed
 
 - In a keyed agent's instance run, `ctx.state` is now the instance's durable state: values kept across its runs, each change a new version. Pass `ephemeral=True` to `set` for a value that lasts only for the current run. `ctx.state` in workflows, functions and agents without a key is unchanged.
 - A keyed agent (`per=...`) used as a handoff or a tool now runs only as a child of its own instance run; anywhere else it raises `AgentInstanceError` with code `PER_USER_AGENT_CHILD_UNSUPPORTED` before it runs. Child agents nest at most 8 deep in one run; the ninth raises `ChildAgentDepthError`, which also stops a handoff cycle.
+- `ctx.timers.set` and `cancel` keep the run's earlier reads of `ctx.state` before they ask the runtime, so a later attempt reads what this one read; when the reads can't be kept, nothing is set or cancelled.
 
 ## [0.17.1] - 2026-12-10
 

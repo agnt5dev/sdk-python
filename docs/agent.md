@@ -374,6 +374,66 @@ async def notify() -> None:
 
 All three are `AgentInstanceError`s with `code` and `retryable`.
 
+### An Instance's Durable State (preview)
+
+In a keyed agent's instance run, on a runtime with durable state on, `ctx.state` is the instance's durable state: JSON values kept across all the instance's runs, each change a new numbered version. In every other run (workflows, functions, agents without `per=`) it is run state, as before.
+
+```python
+from agnt5 import Agent, tool
+
+@tool
+async def refund_order(ctx, order_id: str) -> str:
+    result = await issue_refund(order_id)
+    # Durable: later runs of this instance read it.
+    await ctx.state.set(f"orders/{order_id}", {"refund": result.id})
+    # Ephemeral: only this run needs it.
+    await ctx.state.set("last_tool", "refund_order", ephemeral=True)
+    return result.id
+
+@tool
+async def note(ctx, thread_id: str, text: str) -> str:
+    # append and edit change a text value without a version.
+    await ctx.state.append(f"threads/{thread_id}/notes", text + "\n")
+    return "noted"
+
+support = Agent(
+    name="support",
+    model="openai/gpt-4o-mini",
+    instructions="You help customers with orders and refunds.",
+    tools=[refund_order, note],
+    per="user",
+)
+```
+
+- `set(key, value, *, ephemeral=False, expect_version=None)` returns a `StateWrite` with the key and its new value version. `ephemeral=True` keeps the value for the current run only. `expect_version` is the value version you read, or `"new"` to create the key only if it has none; a stale one raises `StateConflictError`.
+- `delete(key, *, expect_version=None)`, `edit(key, old_text, new_text)` and `append(key, text)` change a value. `edit` replaces one exact occurrence of `old_text`.
+- `get_entry(key)` returns a `StateEntry` with the value, its version and label; `entries(prefix)` lists keys with their size, version and label; `history()` lists the change log, newest first; `starting_version` is the state version the run started at, the same on every attempt. These are for instance runs only, and raise `AgentInstancesUnavailableError(reason="not_an_instance")` elsewhere.
+- `clear()` removes only the run's ephemeral values.
+
+Your backend reads and changes the same state through `.state` on an instance handle. Every change names the value version it read and carries an `edit_id`, so a retry with the same id is one change:
+
+```python
+state = client.agent("support").user("u_123").state   # InstanceStateStore; awaited on AsyncClient
+current = state.get_entry("preferences")
+state.set(
+    "preferences",
+    "short answers",
+    expect_version=current.version if current else "new",
+    edit_id="onboarding-u_123-1",
+)
+```
+
+The store also has `get_all`, `entries`, `delete` and `history`. It sees durable values only, never a run's ephemeral ones.
+
+Refusals and conflicts raise errors from `agnt5`, each an `AgentStateError` with a `reason`, a `code` and `retryable` set to false:
+
+| Error | When |
+| --- | --- |
+| `StateConflictError` | `expect_version` is stale, or `"new"` names a key that has a value. Its `current_version` is the value version now. |
+| `StateRefusedError` | A rule or limit refused the change, such as a key that breaks the key rules, a value over 64 KiB, or an `edit` whose text doesn't occur once. The value is unchanged. |
+
+A runtime that can't answer, such as one that is briefly unavailable, raises `AgentInstanceError` instead, with its `code`, and `retryable` says whether the same call can succeed later.
+
 ## Common Patterns
 
 ### Research Agent Pattern
