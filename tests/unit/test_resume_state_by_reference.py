@@ -374,3 +374,129 @@ async def test_a_resume_without_the_capability_is_told_apart_by_its_saved_steps(
     await _dispatch_workflow({"user_response": "yes", "step_events": json.dumps(step_events)})
 
     assert "run.started" not in emitted
+
+
+# A run that asks several questions is dispatched once per answer. Each resume
+# replays the earlier steps from the runtime and then pauses again, so every
+# pause after the first is built by a resumed run.
+
+
+class RecordingRuntime:
+    """Keeps what each activation returned across dispatches, as the runtime does."""
+
+    def __init__(self):
+        self.completed = {}
+        self.executed = []
+        self._keys = {}
+
+    async def begin(self, request):
+        key = request.stable_key
+        aid = activation_id(
+            request.project_id,
+            request.run_id,
+            request.parent_activation_id,
+            request.kind,
+            key,
+        )
+        self._keys[aid] = key
+        replay = key in self.completed
+        if not replay:
+            self.executed.append(key)
+        return ActivationDecision(
+            kind=ActivationDecisionKind.REPLAY if replay else ActivationDecisionKind.EXECUTE,
+            activation_id=aid,
+            attempt=1,
+            accepted_journal_offset=1,
+            fence_token=b"" if replay else b"fence",
+            replay_output=self.completed.get(key),
+        )
+
+    async def complete(self, **request):
+        self.completed[self._keys[request["activation_id"]]] = request["output"]
+        return ActivationCompletionReceipt(
+            activation_id=request["activation_id"],
+            attempt=request["attempt"],
+            accepted_journal_offset=2,
+        )
+
+
+PAUSE_KEYS = (
+    "step_events",
+    "workflow_state",
+    "pause_index",
+    "step_name",
+    "step_correlation_id",
+    "workflow_correlation_id",
+)
+
+
+async def three_questions(ctx):
+    answers = []
+    for index in range(3):
+        await ctx.step(f"draft_{index}", lambda index=index: str(index) * 50_000)
+        answers.append(await ctx.wait_for_user(f"Question {index}?"))
+    return {"answers": answers}
+
+
+async def _dispatch_three_questions(runtime, metadata):
+    class Executor(_Executor):
+        def _activation_client_for_metadata(self, _metadata):
+            return ActivationClient(runtime)
+
+    request = SimpleNamespace(
+        invocation_id="run-1",
+        input_data=serialize({}),
+        runtime_context=None,
+        metadata=metadata,
+        session_id="",
+        user_id="",
+        attempt=0,
+        is_streaming=False,
+        component_name="workflow",
+    )
+    return await Executor()._execute_workflow(
+        SimpleNamespace(name="workflow", handler=three_questions), request.input_data, request
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capability", [True, False], ids=["by-reference", "legacy"])
+async def test_each_resume_pauses_again_with_every_earlier_answer(emitted, capability):
+    runtime = RecordingRuntime()
+    base = {
+        "project_id": "project-1",
+        "worker_session_id": "session-1",
+        "lease_id": "lease-1",
+        "activation_artifact_sha256": base64.b64encode(b"a" * 32).decode(),
+        "activation_definition_version": "v1",
+        "activation_definition_config": '["object",[]]',
+        "component_name": "workflow",
+        "durable_suspension_v1": "true",
+        "durable_activation_v1": "true",
+        "dispatch_mode": "pull",
+        **(BY_REFERENCE if capability else {}),
+    }
+
+    response = await _dispatch_three_questions(runtime, dict(base))
+    for index in range(3):
+        assert response.metadata["pause_index"] == str(index), response.error_message
+        saved = saved_step_names(response.metadata)
+        answers = [f"user_response:run-1:{earlier}" for earlier in range(index)]
+        drafts = [f"step:draft_{earlier}:{earlier}" for earlier in range(index + 1)]
+        if capability:
+            # Only the answers ride the pause; the runtime holds the drafts.
+            assert saved == answers
+            assert len(json.dumps(response.metadata)) < 10_000
+        else:
+            assert sorted(saved) == sorted(answers + drafts)
+
+        pause_metadata = {
+            key: response.metadata[key] for key in PAUSE_KEYS if key in response.metadata
+        }
+        response = await _dispatch_three_questions(
+            runtime, {**base, **pause_metadata, "user_response": f"answer {index}"}
+        )
+
+    assert response.event_type == "run.completed", response.error_message
+    assert json.loads(response.output_data) == {"answers": ["answer 0", "answer 1", "answer 2"]}
+    assert sorted(runtime.executed) == ["step:draft_0:0", "step:draft_1:1", "step:draft_2:2"]
