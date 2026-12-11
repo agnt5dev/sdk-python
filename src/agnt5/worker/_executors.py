@@ -198,6 +198,37 @@ def _workflow_dispatch_metadata(request: Any) -> dict[str, str]:
     return metadata
 
 
+def _recorded_steps(metadata: dict[str, str]) -> tuple[dict, list]:
+    """The step results a resumed dispatch carries, and the entries to save again.
+
+    A sleep continuation carries both ``completed_steps`` and ``step_events``,
+    and the next pause saves only ``step_events``. Loading just the first
+    dropped an earlier answer from that pause, so its resume asked again.
+    ``step_events`` results win: they come from the newest pause, while a
+    ``completed_steps`` beside them may come from an older sleep continuation.
+    """
+    completed_steps: dict = {}
+    step_events: list = []
+    if metadata.get("completed_steps"):
+        try:
+            parsed = json.loads(metadata["completed_steps"])
+            if isinstance(parsed, dict):
+                completed_steps = parsed
+        except json.JSONDecodeError:
+            logger.warning("Failed to parse completed_steps from metadata")
+    if metadata.get("step_events"):
+        try:
+            parsed = json.loads(metadata["step_events"])
+            if isinstance(parsed, list):
+                step_events = parsed
+        except json.JSONDecodeError:
+            logger.warning("Failed to parse step_events from metadata")
+    for event in step_events:
+        if "step_name" in event and "result" in event:
+            completed_steps[event["step_name"]] = event["result"]
+    return completed_steps, step_events
+
+
 def _is_resumed_run(metadata: dict[str, str], completed_steps: dict) -> bool:
     """Whether a dispatch continues a paused run, which announces no fresh start.
 
@@ -249,19 +280,9 @@ def _pausable_tool_context(executor: Any, tool: Any, input_dict: dict, request: 
         component_name=tool.name,
     )
 
-    completed_steps: dict = {}
-    step_events: list = []
     try:
-        if metadata.get("completed_steps"):
-            completed_steps = json.loads(metadata["completed_steps"])
-        elif metadata.get("step_events"):
-            step_events = json.loads(metadata["step_events"])
-            completed_steps = {
-                event["step_name"]: event["result"]
-                for event in step_events
-                if "step_name" in event and "result" in event
-            }
-    except (json.JSONDecodeError, TypeError):
+        completed_steps, step_events = _recorded_steps(metadata)
+    except TypeError:
         logger.warning("Failed to parse recorded steps from tool resume metadata")
         completed_steps, step_events = {}, []
     if completed_steps:
@@ -1863,30 +1884,9 @@ class ExecutorMixin:
 
             if dispatch_metadata:
                 # Parse completed steps for replay
-                if "completed_steps" in dispatch_metadata:
-                    completed_steps_json = dispatch_metadata["completed_steps"]
-                    if completed_steps_json:
-                        try:
-                            completed_steps = json.loads(completed_steps_json)
-                            logger.debug(
-                                f"Replaying workflow with {len(completed_steps)} cached steps"
-                            )
-                        except json.JSONDecodeError:
-                            logger.warning("Failed to parse completed_steps from metadata")
-                elif "step_events" in dispatch_metadata:
-                    step_events_json = dispatch_metadata["step_events"]
-                    if step_events_json:
-                        try:
-                            step_events_list = json.loads(step_events_json)
-                            for event in step_events_list:
-                                if "step_name" in event and "result" in event:
-                                    completed_steps[event["step_name"]] = event["result"]
-                            step_events = step_events_list
-                            logger.debug(
-                                f"Resuming workflow with {len(completed_steps)} completed steps"
-                            )
-                        except json.JSONDecodeError:
-                            logger.warning("Failed to parse step_events from metadata")
+                completed_steps, step_events = _recorded_steps(dispatch_metadata)
+                if completed_steps:
+                    logger.debug(f"Resuming workflow with {len(completed_steps)} completed steps")
 
                 # Parse initial workflow state
                 if "workflow_state" in dispatch_metadata:

@@ -50,6 +50,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - In an agent instance's run with durable state, an outage while a tool call begins (the run's reads of durable state could not be kept) fails the run with that error. The agent used to tell the model the tool had failed, though it never ran, and a later attempt ran it.
 - A hosted agent run that handed off to another agent names that agent as `handoff_to` in its result. The key was always missing.
 - A failed read of an agent's session history at the start of a run raises the read's own error and is retried on the next attempt. It raised `ActivationError` `INVALID_ARGUMENT` instead and left the read open.
+- A workflow that asks with `wait_for_user`, sleeps with `ctx.sleep`, then asks again no longer asks the first question again once the second is answered. The run resumed from the sleep lost the first answer, so the next pause didn't save it.
 - A workflow whose earlier steps returned more than about 175 KB in total no longer fails when it pauses at `wait_for_user` or sleeps, on a runtime that offers resume state by reference: the pause and the sleep leave out the step results the runtime already keeps, and the resumed run replays them from the runtime without running the steps again. Earlier answers and `ctx.state` still ride the pause. On a runtime without it, a pause saves what it does today.
 
 ## [0.18.1] - 2026-12-11
