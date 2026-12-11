@@ -452,3 +452,88 @@ def test_the_schedule_is_checked_when_the_agent_is_declared(scripted_model):
 def test_the_bookkeeping_value_is_outside_the_roots():
     assert not any(BOOKKEEPING_KEY.startswith(root) for root in FileMemory().memory_roots)
     assert json.loads(json.dumps({"rearm_bytes": 1}))
+
+
+# -- a full instance -------------------------------------------------------------
+
+FULL_BYTES = 1024 * 1024 - 20
+
+
+@pytest.fixture
+def run_log(caplog):
+    """The run's log: ctx.logger writes to the execution logger, which
+    doesn't pass records up to the root logger caplog watches."""
+    from agnt5._telemetry import _EXECUTION_LOGGER_NAME
+
+    execution = logging.getLogger(_EXECUTION_LOGGER_NAME)
+    execution.addHandler(caplog.handler)
+    caplog.set_level(logging.WARNING)
+    yield caplog
+    execution.removeHandler(caplog.handler)
+
+
+async def test_a_full_instance_run_completes_and_logs_why(
+    scripted_model, instance_turn, schedules, state_engine, run_log
+):
+    # No room for a starter file: memory skips it, and the run goes on.
+    fill(state_engine, FULL_BYTES)
+    with instance_turn() as ctx:
+        result = await support(scripted_model()).run("hello", context=ctx)
+
+    assert result.output == "done"
+    assert state_engine.value("memory/profile.md") is None
+    assert "Memory couldn't save memory/index.md" in run_log.text
+    assert "the instance's state is full" in run_log.text
+
+
+async def test_a_consolidation_run_on_a_full_instance_frees_space(
+    scripted_model, instance_turn, schedules, state_engine
+):
+    fill(state_engine, FULL_BYTES - 50_000)
+    state_engine.api_set("memory/old.md", "x" * 49_998)
+    model = scripted_model(
+        [
+            [
+                {
+                    "id": "c1",
+                    "name": "memory_delete",
+                    "arguments": json.dumps({"path": "memory/old.md"}),
+                }
+            ]
+        ]
+    )
+    with instance_turn(thread_id=cron_item()["conversation_id"], items=[cron_item()]) as ctx:
+        result = await support(model).run("Consolidate memory.", context=ctx)
+
+    assert result.output == "done"
+    assert "memory/old.md" not in state_engine.values
+    # With space freed, the re-arm total is saved.
+    assert state_engine.value(BOOKKEEPING_KEY)["rearm_bytes"] > NEAR_LIMIT_BYTES
+
+
+async def test_an_unsaved_rearm_is_checked_again_next_run(
+    scripted_model, instance_turn, schedules, state_engine, run_log
+):
+    fill(state_engine, FULL_BYTES)
+    with instance_turn(
+        run_id=run_number(1), thread_id=cron_item()["conversation_id"], items=[cron_item()]
+    ) as ctx:
+        result = await support(scripted_model()).run("Consolidate memory.", context=ctx)
+    assert result.output == "done"
+    assert BOOKKEEPING_KEY not in state_engine.values
+    assert f"Memory couldn't save {BOOKKEEPING_KEY}" in run_log.text
+
+    # With no re-arm saved, the next run past the mark asks again.
+    AgentRegistry.clear()
+    with instance_turn(run_id=run_number(2), thread_id="thread-7") as ctx:
+        await support(scripted_model()).run("hello", context=ctx)
+    assert timer_sets(schedules) == [("timer_set", TIMER_KEY, 0, CONTENT_TIMER, "thread-7")]
+
+
+def test_only_the_state_limits_are_skipped():
+    from agnt5.agent.file_memory.limits import skip_at_limit
+    from agnt5.exceptions import StateRefusedError
+
+    refused = StateRefusedError("no", reason="reserved_prefix", key="agnt5-x", limit=None)
+    with pytest.raises(StateRefusedError):
+        skip_at_limit(None, "agnt5-x", refused)

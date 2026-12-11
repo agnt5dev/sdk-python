@@ -19,8 +19,10 @@ from ...exceptions import (
     CronLimitError,
     CronNotFoundError,
     InvalidCronError,
+    StateRefusedError,
 )
 from .config import FileMemory
+from .limits import skip_at_limit
 
 logger = logging.getLogger(__name__)
 
@@ -204,7 +206,11 @@ async def end_consolidation_run(ctx: Any, rearm_bytes: Optional[int]) -> None:
     """Leave the total for the re-arm check when the run ended past the mark,
     and clear it when the run brought memory under it."""
     total = await durable_total(ctx)
-    if total > NEAR_LIMIT_BYTES:
-        await ctx.state.set(BOOKKEEPING_KEY, {"rearm_bytes": total})
-    elif rearm_bytes is not None:
-        await ctx.state.delete(BOOKKEEPING_KEY)
+    try:
+        if total > NEAR_LIMIT_BYTES:
+            await ctx.state.set(BOOKKEEPING_KEY, {"rearm_bytes": total})
+        elif rearm_bytes is not None:
+            await ctx.state.delete(BOOKKEEPING_KEY)
+    except StateRefusedError as error:
+        # Without the total, the next run past the mark asks again.
+        skip_at_limit(ctx, BOOKKEEPING_KEY, error)
