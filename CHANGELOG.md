@@ -7,6 +7,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- A tool that is safe to retry (`recovery_policy` `idempotent_retry` or `durable_steps`) recovers on the run's next attempt from an outage inside the call, such as while a call the tool makes begins. In 0.18.2 such an outage was recorded as final, so every later attempt of the run failed the same way. With `unknown_outcome` the run still fails again, since the tool may have done its work.
+
 ## [0.18.2] - 2026-12-12
 
 ### Upgrade

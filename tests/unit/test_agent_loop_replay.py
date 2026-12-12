@@ -571,6 +571,74 @@ async def test_an_outage_before_a_tool_call_begins_fails_the_run(hosted, monkeyp
     assert hosted.counts == {"model": 2, "tool": 1}
 
 
+def tool_with_a_nested_call(hosted, recovery_policy):
+    """``act`` makes a durable call of its own, whose begin flushes state."""
+
+    @tool(name="lookup")
+    async def lookup(ctx) -> str:
+        """Look something up."""
+        return "found"
+
+    @tool(name="act", recovery_policy=recovery_policy)
+    async def act(ctx, x: str) -> str:
+        """Do one thing."""
+        hosted.counts["tool"] += 1
+        return await lookup.invoke_with_stable_key(
+            ctx, {}, stable_key="nested-1", tool_call_id="nested-1"
+        )
+
+    return act
+
+
+def state_outage_inside_the_first_tool_call(hosted, monkeypatch):
+    outages = []
+
+    async def keep_pending_reads(run_id):
+        # Only the nested call begins while ``act`` runs for the first time.
+        if hosted.counts["tool"] == 1 and not outages:
+            outages.append(run_id)
+            raise AgentInstanceError("state unavailable", code="UNAVAILABLE", retryable=True)
+
+    monkeypatch.setattr("agnt5.state.keep_pending_reads", keep_pending_reads)
+
+
+@pytest.mark.asyncio
+async def test_an_outage_inside_a_retryable_tool_call_is_retried_on_the_next_attempt(
+    hosted, monkeypatch
+):
+    """The outage is not the tool's error, so the model never saw it, and a
+    tool that is safe to retry runs again on the run's next attempt."""
+    hosted.plan.reply = lambda n: calls_tool(n, "act") if n == 1 else GenerateResponse(text="done")
+    state_outage_inside_the_first_tool_call(hosted, monkeypatch)
+    agent = hosted.build(tools=[tool_with_a_nested_call(hosted, "idempotent_retry")])
+
+    failed = await hosted.attempt(agent, 0)
+    assert not failed.success
+    assert "state unavailable" in failed.error_message
+    assert hosted.counts == {"model": 1, "tool": 1}
+
+    recovered = await hosted.attempt(agent, 1)
+    assert recovered.success, recovered.error_message
+    assert hosted.counts == {"model": 2, "tool": 2}
+
+
+@pytest.mark.asyncio
+async def test_an_outage_inside_a_tool_call_that_must_not_rerun_fails_the_run_again(
+    hosted, monkeypatch
+):
+    """A tool with an unknown outcome may have done its work, so it isn't run
+    again, and the model isn't told it failed: the run fails again."""
+    hosted.plan.reply = lambda n: calls_tool(n, "act") if n == 1 else GenerateResponse(text="done")
+    state_outage_inside_the_first_tool_call(hosted, monkeypatch)
+    agent = hosted.build(tools=[tool_with_a_nested_call(hosted, "unknown_outcome")])
+
+    assert not (await hosted.attempt(agent, 0)).success
+    again = await hosted.attempt(agent, 1)
+
+    assert not again.success
+    assert hosted.counts == {"model": 1, "tool": 1}
+
+
 @pytest.mark.asyncio
 async def test_a_replayed_tool_call_shows_the_model_the_result_its_callback_gave(hosted):
     """after_tool decides what the model reads. A replay must not run it again

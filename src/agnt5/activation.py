@@ -1077,11 +1077,18 @@ class ActivationClient:
                     # the earlier tools again to get there.
                     # Content a model refused before any provider call fails
                     # the same way on every attempt too.
+                    # A failure to record durable state, such as an outage
+                    # while a nested call begins, isn't the work's own error.
+                    checkpoint_failure = bool(
+                        getattr(user_error, "_agnt5_checkpoint_failure", False)
+                    )
                     retryable = (
                         failure_retryable
                         # The caller acts on this failure, so it must not be
-                        # replaced by a later attempt's outcome.
-                        and not failure_is_result
+                        # replaced by a later attempt's outcome. A checkpoint
+                        # failure fails the run instead, so nobody acted on
+                        # it, and the work's own policy decides.
+                        and (not failure_is_result or checkpoint_failure)
                         and not isinstance(
                             user_error,
                             (
@@ -1102,8 +1109,7 @@ class ActivationClient:
                     # under its own code: a replay then fails the run again,
                     # instead of handing it to the caller as the call's result.
                     run_fatal = failure_is_result and (
-                        isinstance(user_error, ToolCannotPauseError)
-                        or bool(getattr(user_error, "_agnt5_checkpoint_failure", False))
+                        isinstance(user_error, ToolCannotPauseError) or checkpoint_failure
                     )
                     failed_latency_ms = latency_ms()
                     usage = failure_usage(user_error) if failure_usage is not None else None
