@@ -419,8 +419,13 @@ def get_execution_logger(log_level: Optional[int] = None) -> logging.Logger:
         console_handler._agnt5_execution_console = True
         logger.addHandler(console_handler)
 
-    console_handler.setLevel(effective_level)
-    logger.setLevel(logging.DEBUG)
+    # This runs for every run. Logger.setLevel clears the level cache of every
+    # logger in the process even when the level is unchanged, which cost a
+    # busy worker about 8% of its CPU, so set each level only when it differs.
+    if console_handler.level != effective_level:
+        console_handler.setLevel(effective_level)
+    if logger.level != logging.DEBUG:
+        logger.setLevel(logging.DEBUG)
     logger.propagate = False
     return logger
 

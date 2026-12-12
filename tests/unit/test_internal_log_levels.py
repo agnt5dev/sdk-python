@@ -20,7 +20,7 @@ def forwarded(monkeypatch):
     monkeypatch.setattr(telemetry, "_default_log_level", None)
     monkeypatch.setattr(telemetry.OpenTelemetryHandler, "emit", lambda _self, record: calls.append(record))
     yield calls
-    for name in ("agnt5.test.internal", "agnt5.test.execution", "customer.application"):
+    for name in ("agnt5.test.internal", "agnt5.test.execution", "customer.application", telemetry._EXECUTION_LOGGER_NAME):
         logger = logging.getLogger(name)
         logger.handlers.clear()
         logger.setLevel(logging.NOTSET)
@@ -81,3 +81,28 @@ def test_explicit_module_override_survives_global_configuration(forwarded):
     logger.info("hidden")
     logger.warning("visible")
     assert [record.getMessage() for record in forwarded] == ["visible"]
+
+
+def test_a_run_leaves_logger_levels_alone_once_they_are_set(forwarded, monkeypatch):
+    """Each run gets the execution logger. Logger.setLevel clears every
+    logger's level cache in the process, so a run that changes no level must
+    not call it."""
+    telemetry.get_execution_logger()
+    clears = []
+    monkeypatch.setattr(logging.Logger.manager, "_clear_cache", lambda: clears.append(1))
+
+    for _ in range(3):
+        telemetry.get_execution_logger()
+
+    assert clears == []
+
+
+def test_a_changed_log_level_reaches_the_execution_logger(forwarded):
+    telemetry.get_execution_logger()
+    telemetry.set_log_level("WARNING")
+
+    logger = telemetry.get_execution_logger()
+
+    [console] = [h for h in logger.handlers if getattr(h, "_agnt5_execution_console", False)]
+    assert console.level == logging.WARNING
+    assert logger.level == logging.DEBUG
