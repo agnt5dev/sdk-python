@@ -314,6 +314,35 @@ def _failed_call_usage(
     return None
 
 
+def _keep_billed_usage(
+    response: GenerateResponse, billed: Optional[TokenUsage]
+) -> GenerateResponse:
+    """The after-model callback's reply, carrying the usage the provider billed.
+
+    A callback that replaces the reply usually builds one without usage. The
+    provider still billed the call, so the reply keeps that usage and the
+    agent's token totals count it. A reply that sets its own usage keeps it.
+    """
+    if billed is None or response.usage is not None:
+        return response
+    return replace(response, usage=billed)
+
+
+def _billed_activation_usage(
+    billed: Optional[TokenUsage], *, latency_ms: int, provider: str, model: str
+) -> ActivationUsage:
+    """A model call's record usage: what the provider billed, or no tokens when
+    no provider was called, such as for a reply before_model gave."""
+    return ActivationUsage(
+        tokens_in=billed.prompt_tokens if billed else 0,
+        tokens_out=billed.completion_tokens if billed else 0,
+        cached_tokens=(getattr(billed, "cached_tokens", 0) or 0) if billed else 0,
+        latency_ms=latency_ms,
+        provider=provider,
+        model=model,
+    )
+
+
 def _model_terminal_evidence(response: GenerateResponse) -> tuple[ActivationEvidence, ...]:
     payload = json.dumps(
         {
@@ -539,7 +568,9 @@ class LMClient(LanguageModel):
                 # under this call, so a replay, which runs no callback, keys
                 # the run's later calls as the first attempt did.
                 if hook is not None and hook.after is not None:
-                    response = await hook.after(response)
+                    response = _keep_billed_usage(
+                        await hook.after(response), billed.usage if billed else None
+                    )
                 return response
             finally:
                 _reset_current_activation(activation_token)
@@ -558,12 +589,11 @@ class LMClient(LanguageModel):
                 ActivationRecoveryPolicy.DURABLE_STEPS,
             },
             failure_external_outcome_certainty="UNKNOWN",
-            completion_usage=lambda response: ActivationUsage(
-                tokens_in=response.usage.prompt_tokens if response.usage else 0,
-                tokens_out=response.usage.completion_tokens if response.usage else 0,
-                cached_tokens=(
-                    (getattr(response.usage, "cached_tokens", 0) or 0) if response.usage else 0
-                ),
+            # What the provider billed, not the usage of a reply a callback
+            # gave or replaced.
+            completion_usage=lambda response: _billed_activation_usage(
+                billed.usage if billed is not None else None,
+                latency_ms=0,
                 provider=self._call_provider(request.model),
                 model=request.model,
             ),
@@ -957,11 +987,17 @@ class LMClient(LanguageModel):
                     yield failure_event
                 raise error
 
+            # What the provider billed: none for a reply before_model gave.
+            billed_usage = (
+                terminal_response.usage if hook is None or hook.override is None else None
+            )
             if hook is not None and hook.after is not None:
                 # The streamed deltas showed the provider's reply; the
                 # completion event and the record carry what the agent uses.
                 try:
-                    terminal_response = await hook.after(terminal_response)
+                    terminal_response = _keep_billed_usage(
+                        await hook.after(terminal_response), billed_usage
+                    )
                 except Exception as error:
                     # The callback failed the call, so the call's record
                     # says so, as it does when generate runs it: otherwise
@@ -1010,15 +1046,12 @@ class LMClient(LanguageModel):
                     parent_correlation_id=terminal.parent_correlation_id,
                     duration_ms=terminal.duration_ms or 0,
                 )
-            usage = terminal_response.usage
             await activation_client.complete(
                 activation_request,
                 decision,
                 output=serialize(terminal_response.to_dict()),
-                usage=ActivationUsage(
-                    tokens_in=usage.prompt_tokens if usage else 0,
-                    tokens_out=usage.completion_tokens if usage else 0,
-                    cached_tokens=(getattr(usage, "cached_tokens", 0) or 0) if usage else 0,
+                usage=_billed_activation_usage(
+                    billed_usage,
                     latency_ms=int((time.monotonic() - started) * 1000),
                     provider=self._provider or "",
                     model=model,

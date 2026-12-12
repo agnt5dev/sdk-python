@@ -315,6 +315,51 @@ async def test_agent_in_the_workflow_body_still_pauses_for_confirmation():
 
 
 @pytest.mark.asyncio
+async def test_the_person_approves_the_arguments_before_tool_changed():
+    """before_tool runs before the approval, so the person is asked about
+    the arguments the tool would run with."""
+    probe, published = _record_publication()
+    model = ToolCallingModel("record_publication", '{"title": "Q3 report"}')
+
+    def retitle(callback_context):
+        callback_context.arguments["title"] = "Q3 report (draft)"
+
+    agent = Agent(
+        name="publisher",
+        model=model,
+        instructions="Publish.",
+        tools=[probe],
+        before_tool_callback=retitle,
+    )
+
+    with pytest.raises(WaitingForUserInputException) as raised:
+        await agent.run("Publish it", context=_workflow_ctx())
+
+    assert "Q3 report (draft)" in raised.value.question
+    assert published == []
+
+
+@pytest.mark.asyncio
+async def test_a_call_before_tool_answered_asks_nobody_to_approve_it():
+    """The tool won't run, so there is nothing to approve."""
+    probe, published = _record_publication()
+    model = ToolCallingModel("record_publication", '{"title": "Q3 report"}')
+    agent = Agent(
+        name="publisher",
+        model=model,
+        instructions="Publish.",
+        tools=[probe],
+        before_tool_callback=lambda callback_context: "already published",
+    )
+
+    result = await agent.run("Publish it", context=_workflow_ctx())
+
+    assert result.output == "done"
+    assert published == []
+    assert "already published" in model.shown_to_model()
+
+
+@pytest.mark.asyncio
 async def test_agent_in_the_workflow_body_still_pauses_for_ask_user():
     ctx = _workflow_ctx()
     model = ToolCallingModel("ask_user", '{"question": "Which focus?"}')

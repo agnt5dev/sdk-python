@@ -21,6 +21,7 @@ from .exceptions import (
     ActivationErrorCode,
     ApprovalExpiredError,
     ApprovalRejectedError,
+    ExecutionError,
     RunCostCapError,
     ToolCannotPauseError,
     ToolPolicyError,
@@ -1050,6 +1051,11 @@ class ActivationClient:
                     # The call never started: nothing to complete or fail.
                     raise _ApprovalPending((decision.request_id,), tool=request.display_name)
                 if failure_is_result:
+                    if (
+                        decision.kind is ActivationDecisionKind.UNKNOWN_OUTCOME
+                        and decision.error_code == RUN_FATAL_ERROR_CODE
+                    ):
+                        raise _recorded_run_failure(request, decision)
                     recorded = _recorded_failure(decision, failure_error_code)
                     if recorded is not None:
                         raise recorded
@@ -1077,11 +1083,18 @@ class ActivationClient:
                     # the earlier tools again to get there.
                     # Content a model refused before any provider call fails
                     # the same way on every attempt too.
+                    # A failure to record durable state, such as an outage
+                    # while a nested call begins, isn't the work's own error.
+                    checkpoint_failure = bool(
+                        getattr(user_error, "_agnt5_checkpoint_failure", False)
+                    )
                     retryable = (
                         failure_retryable
                         # The caller acts on this failure, so it must not be
-                        # replaced by a later attempt's outcome.
-                        and not failure_is_result
+                        # replaced by a later attempt's outcome. A checkpoint
+                        # failure fails the run instead, so nobody acted on
+                        # it, and the work's own policy decides.
+                        and (not failure_is_result or checkpoint_failure)
                         and not isinstance(
                             user_error,
                             (
@@ -1103,7 +1116,8 @@ class ActivationClient:
                     # instead of handing it to the caller as the call's result.
                     run_fatal = failure_is_result and (
                         isinstance(user_error, ToolCannotPauseError)
-                        or bool(getattr(user_error, "_agnt5_checkpoint_failure", False))
+                        or checkpoint_failure
+                        or bool(getattr(user_error, "_agnt5_fails_run", False))
                     )
                     failed_latency_ms = latency_ms()
                     usage = failure_usage(user_error) if failure_usage is not None else None
@@ -1525,6 +1539,35 @@ def policy_denial(request: BeginActivationRequest, decision: ActivationDecision)
 
 RUN_COST_CAP = "run_cost_cap"
 UNPRICED_MODEL = "unpriced_model"
+
+
+def _recorded_run_failure(request: BeginActivationRequest, decision: ActivationDecision) -> ExecutionError:
+    """The error for work whose earlier attempt failed the run, raised on replay.
+
+    The work isn't run again. The error names it and the error it first
+    failed with, so the run fails the way it did the first time and on-call
+    sees why, not an unknown outcome that looks like a lost worker.
+    """
+
+    data: Any = None
+    if decision.error_data is not None:
+        try:
+            data = json.loads(decision.error_data)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            data = None
+    if not isinstance(data, dict):
+        data = {}
+    message = str(data.get("message") or "")
+    error_type = str(data.get("type") or "")
+    if message:
+        cause = f"{error_type}: {message}" if error_type else message
+    else:
+        cause = "an error that could not be read back"
+    name = request.display_name or request.stable_key
+    error = ExecutionError(f"'{name}' failed the run on an earlier attempt: {cause}")
+    # An agent fails the run with it, as it did with the first error.
+    error._agnt5_fails_run = True
+    return error
 
 
 def _cost_cap_refusal(decision: ActivationDecision) -> RunCostCapError | UnpricedModelError | None:

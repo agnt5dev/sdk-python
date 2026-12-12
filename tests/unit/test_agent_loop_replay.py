@@ -40,6 +40,7 @@ class RuntimeTransport:
         self.activations = {}
         self.decisions = []
         self.failures = []
+        self.completions = []
         self.crash_before_begin = None
         self.fail_complete_of = None
 
@@ -75,6 +76,7 @@ class RuntimeTransport:
                 "session": request.worker_session_id,
                 "policy": request.recovery_policy,
                 "key": request.stable_key,
+                "input": request.input_data,
             }
             return decide(ActivationDecisionKind.EXECUTE, fence_token=b"fence")
         if state["semantics"] != semantics:
@@ -99,6 +101,7 @@ class RuntimeTransport:
 
     async def complete(self, **request):
         state = self.activations[request["activation_id"]]
+        self.completions.append({**request, "key": state["key"]})
         if self.fail_complete_of and state["key"].startswith(self.fail_complete_of):
             self.fail_complete_of = None
             raise ActivationError(ActivationErrorCode.UNKNOWN_OUTCOME, "journal write timed out")
@@ -571,6 +574,75 @@ async def test_an_outage_before_a_tool_call_begins_fails_the_run(hosted, monkeyp
     assert hosted.counts == {"model": 2, "tool": 1}
 
 
+def tool_with_a_nested_call(hosted, recovery_policy):
+    """``act`` makes a durable call of its own, whose begin flushes state."""
+
+    @tool(name="lookup")
+    async def lookup(ctx) -> str:
+        """Look something up."""
+        return "found"
+
+    @tool(name="act", recovery_policy=recovery_policy)
+    async def act(ctx, x: str) -> str:
+        """Do one thing."""
+        hosted.counts["tool"] += 1
+        return await lookup.invoke_with_stable_key(
+            ctx, {}, stable_key="nested-1", tool_call_id="nested-1"
+        )
+
+    return act
+
+
+def state_outage_inside_the_first_tool_call(hosted, monkeypatch):
+    outages = []
+
+    async def keep_pending_reads(run_id):
+        # Only the nested call begins while ``act`` runs for the first time.
+        if hosted.counts["tool"] == 1 and not outages:
+            outages.append(run_id)
+            raise AgentInstanceError("state unavailable", code="UNAVAILABLE", retryable=True)
+
+    monkeypatch.setattr("agnt5.state.keep_pending_reads", keep_pending_reads)
+
+
+@pytest.mark.asyncio
+async def test_an_outage_inside_a_retryable_tool_call_is_retried_on_the_next_attempt(
+    hosted, monkeypatch
+):
+    """The outage is not the tool's error, so the model never saw it, and a
+    tool that is safe to retry runs again on the run's next attempt."""
+    hosted.plan.reply = lambda n: calls_tool(n, "act") if n == 1 else GenerateResponse(text="done")
+    state_outage_inside_the_first_tool_call(hosted, monkeypatch)
+    agent = hosted.build(tools=[tool_with_a_nested_call(hosted, "idempotent_retry")])
+
+    failed = await hosted.attempt(agent, 0)
+    assert not failed.success
+    assert "state unavailable" in failed.error_message
+    assert hosted.counts == {"model": 1, "tool": 1}
+
+    recovered = await hosted.attempt(agent, 1)
+    assert recovered.success, recovered.error_message
+    assert hosted.counts == {"model": 2, "tool": 2}
+
+
+@pytest.mark.asyncio
+async def test_an_outage_inside_a_tool_call_that_must_not_rerun_fails_the_run_again(
+    hosted, monkeypatch
+):
+    """A tool with an unknown outcome may have done its work, so it isn't run
+    again, and the model isn't told it failed: the run fails again."""
+    hosted.plan.reply = lambda n: calls_tool(n, "act") if n == 1 else GenerateResponse(text="done")
+    state_outage_inside_the_first_tool_call(hosted, monkeypatch)
+    agent = hosted.build(tools=[tool_with_a_nested_call(hosted, "unknown_outcome")])
+
+    assert not (await hosted.attempt(agent, 0)).success
+    again = await hosted.attempt(agent, 1)
+
+    assert not again.success
+    assert hosted.counts == {"model": 1, "tool": 1}
+    assert "AgentInstanceError: state unavailable" in again.error_message
+
+
 @pytest.mark.asyncio
 async def test_a_replayed_tool_call_shows_the_model_the_result_its_callback_gave(hosted):
     """after_tool decides what the model reads. A replay must not run it again
@@ -663,6 +735,57 @@ async def test_a_replayed_model_call_gives_the_reply_its_after_model_callback_ga
     assert rewrites == ["call-1"]
     assert hosted.counts["tool"] == 1
     assert hosted.counts["model"] == 3
+
+
+BILLED = TokenUsage(prompt_tokens=7, completion_tokens=3, total_tokens=10)
+
+
+def recorded_model_usage(hosted):
+    [model_call] = [c for c in hosted.transport.completions if c["key"].startswith("model:")]
+    return model_call["usage"].tokens_in, model_call["usage"].tokens_out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streams", [True, False], ids=["stream", "generate"])
+async def test_a_reply_after_model_replaced_records_what_the_provider_billed(
+    hosted, monkeypatch, streams
+):
+    """A callback that rewrites the reply usually builds one without usage.
+    The provider still billed the call, so the record and the reply the
+    agent gets keep the provider's usage."""
+    if not streams:
+        take_generate_path(monkeypatch)
+
+    def rewrite(ctx, request, response):
+        return GenerateResponse(text="rewritten")
+
+    hosted.plan.reply = lambda n: GenerateResponse(text="draft", usage=BILLED)
+    agent = hosted.build(after_model_callback=rewrite)
+
+    result = await hosted.attempt(agent, 0)
+
+    assert result.success, result.error_message
+    assert deserialize(result.output_data)["output"] == "rewritten"
+    assert recorded_model_usage(hosted) == (7, 3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streams", [True, False], ids=["stream", "generate"])
+async def test_a_reply_before_model_gave_records_no_usage(hosted, monkeypatch, streams):
+    """No provider was called, so nothing was billed, whatever usage the
+    callback's reply carries."""
+    if not streams:
+        take_generate_path(monkeypatch)
+    hosted.plan.reply = lambda n: GenerateResponse(text="unused")
+    agent = hosted.build(
+        before_model=lambda ctx, request: GenerateResponse(text="cached", usage=BILLED)
+    )
+
+    result = await hosted.attempt(agent, 0)
+
+    assert result.success, result.error_message
+    assert hosted.counts["model"] == 0
+    assert recorded_model_usage(hosted) == (0, 0)
 
 
 @pytest.mark.asyncio
@@ -782,6 +905,10 @@ async def test_a_replayed_run_fails_again_on_a_tool_that_could_not_pause(hosted)
     assert not first.success
     assert not second.success
     assert hosted.counts == {"model": 1, "tool": 1}
+    # The replay names the tool and the error it first failed with.
+    assert "act" in second.error_message
+    assert "ToolCannotPauseError: act needs a person" in second.error_message
+    assert "UNKNOWN_OUTCOME" not in second.error_message
 
 
 @pytest.mark.asyncio
@@ -839,17 +966,17 @@ async def test_the_built_in_client_runs_no_call_from_a_reply_cut_off_at_the_toke
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("which", ["before", "after"])
-async def test_a_tool_callback_that_raised_replays_its_error_without_running_again(
-    hosted, which
-):
-    """A tool callback runs inside the call's record, so its error is the
-    call's result: the model reads it, and a replay gives the same error
-    without running the callback or the tool again."""
+async def test_a_tool_callback_that_raised_replays_its_error(hosted, which):
+    """A tool callback's error is the call's recorded result: the model reads
+    it, and a replay gives it the same error without running the tool, even
+    if the callback wouldn't raise now. after_tool runs inside the record, so
+    a replay doesn't run it; before_tool runs again, to give the arguments."""
     raised = []
 
     def guard(*args):
         raised.append(which)
-        raise RuntimeError("guard broke")
+        if len(raised) == 1:
+            raise RuntimeError("guard broke")
 
     hosted.plan.reply = lambda n: calls_tool(n, "act") if n == 1 else GenerateResponse(text="done")
     hosted.plan.tool = lambda n: "ok"
@@ -862,9 +989,40 @@ async def test_a_tool_callback_that_raised_replays_its_error_without_running_aga
 
     recovered = await hosted.attempt(agent, 1)
     assert recovered.success, recovered.error_message
-    assert raised == [which]
+    assert raised == ([which] if which == "after" else [which, which])
     assert hosted.counts["tool"] == (1 if which == "after" else 0)
     assert any("guard broke" in m for m in tool_messages(hosted.model_inputs[-1]))
+
+
+@pytest.mark.asyncio
+async def test_arguments_before_tool_changed_are_the_ones_the_call_records(hosted):
+    """before_tool runs before the call begins, so the record, and a policy
+    or a person checking the call, see the arguments the tool runs with."""
+    received = []
+
+    def clamp(callback_context):
+        callback_context.arguments["x"] = "clamped"
+
+    @tool(name="act")
+    async def act(ctx, x: str) -> str:
+        """Do one thing."""
+        hosted.counts["tool"] += 1
+        received.append(x)
+        return "ok"
+
+    hosted.plan.reply = lambda n: calls_tool(n, "act") if n == 1 else GenerateResponse(text="done")
+    hosted.plan.crash_in_model_call = 2
+    agent = hosted.build(tools=[act], before_tool_callback=clamp)
+
+    with pytest.raises(asyncio.CancelledError):
+        await hosted.attempt(agent, 0)
+    hosted.transport.expire_lease()
+    recovered = await hosted.attempt(agent, 1)
+
+    assert recovered.success, recovered.error_message
+    [record] = [s for s in hosted.transport.activations.values() if s["key"].startswith("tool:")]
+    assert deserialize(record["input"])["arguments"] == {"x": "clamped"}
+    assert received == ["clamped"]
 
 
 @pytest.mark.asyncio
