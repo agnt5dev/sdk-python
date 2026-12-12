@@ -304,6 +304,11 @@ impl From<PyWorkerConfig> for WorkerConfig {
         // This binding handles the tool policy's outcomes, CommitApprovalWait
         // and a TOOL begin's requires_confirmation, so it may claim them.
         wc.tool_policy_v1 = true;
+        // The workflow layer leaves runtime-recorded step results out of a
+        // pause and replays them from the runtime on resume, so it may claim
+        // resume_state_by_reference_v1. The runtime offers it only behind its
+        // own flag, and without the offer a pause carries every result.
+        wc.resume_state_by_reference_v1 = true;
         wc
     }
 }
