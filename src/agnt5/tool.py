@@ -561,6 +561,7 @@ class Tool:
                 # The agent hands this call's error to the model and goes on.
                 failure_is_result=True,
                 around=around,
+                answered=answered,
             )
 
         try:
@@ -683,6 +684,7 @@ class Tool:
         requires_confirmation: bool = False,
         failure_is_result: bool = False,
         around: Optional[_Around] = None,
+        answered: bool = False,
     ) -> Any:
         """
         Invoke the tool with given arguments.
@@ -714,6 +716,7 @@ class Tool:
                 requires_confirmation=requires_confirmation,
                 failure_is_result=failure_is_result,
                 around=around,
+                answered=answered,
             )
         if requires_confirmation:
             # The worker skipped its own confirmation because the platform
@@ -725,7 +728,10 @@ class Tool:
                 tool_name=self.name,
             )
 
-        injected_fault = _consume_eval_tool_fault(ctx, self.name)
+        # An eval's injected fault stands in for the tool failing, so a call
+        # the agent's before_tool answered, which won't run the tool, neither
+        # faults nor uses up a fault meant for a call that runs.
+        injected_fault = None if answered else _consume_eval_tool_fault(ctx, self.name)
         if injected_fault:
             raise RuntimeError(injected_fault)
 
@@ -805,6 +811,7 @@ class Tool:
         requires_confirmation: bool = False,
         failure_is_result: bool = False,
         around: Optional[_Around] = None,
+        answered: bool = False,
     ) -> Any:
         logical_key = (
             f"tool:{self.name}:{stable_key}"
@@ -843,6 +850,7 @@ class Tool:
                 allow_activation=False,
                 allow_memo=False,
                 around=around,
+                answered=answered,
             )
 
         retryable = self.recovery_policy in {
