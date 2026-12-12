@@ -120,7 +120,7 @@ class SpanPayloadPolicy:
         self._redactor = redactor
 
     @staticmethod
-    def captures() -> bool:
+    def enabled() -> bool:
         """Whether capture, as configured now, can record any payload."""
         return bool(
             _span_byte_limit()
@@ -129,7 +129,7 @@ class SpanPayloadPolicy:
         )
 
     def capture(self, value: Any) -> tuple[str, bool] | None:
-        if not self.captures():
+        if not self.enabled():
             return None
         limit = _span_byte_limit()
         try:

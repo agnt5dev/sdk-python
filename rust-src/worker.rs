@@ -1656,14 +1656,14 @@ impl PyWorker {
                             log::error!("{}", err_msg);
                             agnt5_sdk_core::error::SdkError::Other(anyhow::anyhow!(err_msg))
                         };
-                        let lock_error = |what: &str| {
-                            let err_msg = format!("Failed to lock {}", what);
+                        let lock_error = |what: &str, cause: &dyn std::fmt::Display| {
+                            let err_msg = format!("Failed to lock {}: {}", what, cause);
                             log::error!("{}", err_msg);
                             agnt5_sdk_core::error::SdkError::Other(anyhow::anyhow!(err_msg))
                         };
                         let handler = handler_arc
                             .lock()
-                            .map_err(|_| lock_error("message handler"))?
+                            .map_err(|e| lock_error("message handler", &e))?
                             .as_ref()
                             .map(|handler| handler.clone_ref(py))
                             .ok_or_else(|| {
@@ -1674,7 +1674,7 @@ impl PyWorker {
                             })?;
                         let task_locals: TaskLocals = event_loop_locals_arc
                             .lock()
-                            .map_err(|_| lock_error("event loop locals"))?
+                            .map_err(|e| lock_error("event loop locals", &e))?
                             .as_ref()
                             .ok_or_else(|| {
                                 let err_msg = "Event loop not initialized. Call set_event_loop() first.";

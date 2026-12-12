@@ -9,7 +9,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
-- A worker reads its span payload capture settings (`AGNT5_CAPTURE`, `AGNT5_CAPTURE_CONTENT_MODE`, `AGNT5_LLM_CAPTURE_CONTENT` and `AGNT5_SPAN_ATTRIBUTE_VALUE_MAX_BYTES`) once, when it starts. Changing them in a running worker's environment no longer turns payload capture on.
+- A worker decides whether its run spans record payloads once, when `Worker.run()` starts, from `AGNT5_CAPTURE`, `AGNT5_CAPTURE_CONTENT_MODE`, `AGNT5_LLM_CAPTURE_CONTENT` and `AGNT5_SPAN_ATTRIBUTE_VALUE_MAX_BYTES`. Turning capture on in a running worker's environment no longer reaches its run spans; workflow and step spans still read the settings each time. Turning capture off still takes effect everywhere at once.
 
 ### Fixed
 

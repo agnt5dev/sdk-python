@@ -330,10 +330,36 @@ def test_explicit_content_mode_wins_over_legacy_boolean(monkeypatch):
     assert content_capture_mode() == "redacted"
 
 
-def test_worker_registers_its_policy_at_native_boundary(fake_native_core, monkeypatch):
+async def _run_briefly(worker):
+    """Run a worker against the fake native layer until its run returns."""
+    native = worker._rust_worker
+    for name in ("set_components", "set_service_metadata", "set_entity_state_manager",
+                 "set_event_loop", "set_message_handler", "set_cancel_handler", "initialize"):
+        setattr(native, name, lambda *args: None)
+
+    async def run():
+        return None
+
+    native.run = run
+    worker._discover_components = lambda: []
+    worker._print_startup_banner = lambda components: None
+    await worker.run()
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        {"AGNT5_CAPTURE_CONTENT_MODE": "full"},
+        {"AGNT5_CAPTURE_CONTENT_MODE": "redacted"},
+        {"AGNT5_LLM_CAPTURE_CONTENT": "true"},
+    ],
+    ids=["full", "redacted", "legacy-flag"],
+)
+async def test_a_running_worker_installs_its_policy_at_the_native_boundary(
+    fake_native_core, monkeypatch, setting
+):
     from agnt5 import Worker
 
-    monkeypatch.setenv("AGNT5_CAPTURE_CONTENT_MODE", "full")
     calls = []
 
     def redact(value):
@@ -341,11 +367,15 @@ def test_worker_registers_its_policy_at_native_boundary(fake_native_core, monkey
         return {"message": "application redacted"}
 
     worker = Worker(service_name="capture-test", span_payload_redactor=redact)
+    # Set after Worker() and before run(): the worker reads it as it starts.
+    for name, value in setting.items():
+        monkeypatch.setenv(name, value)
+    await _run_briefly(worker)
+
     capture = worker._rust_worker.span_payload_capture
     original = b'{"message":"private message","bot_token":"synthetic-secret"}'
     assert capture(original) == ('{"message": "application redacted"}', False)
     assert calls == [{"message": "private message", "bot_token": "[REDACTED]"}]
-    assert original == b'{"message":"private message","bot_token":"synthetic-secret"}'
 
 
 @pytest.mark.parametrize(
@@ -358,7 +388,7 @@ def test_worker_registers_its_policy_at_native_boundary(fake_native_core, monkey
     ],
     ids=["default", "metadata-only", "capture-off", "zero-cap"],
 )
-def test_a_worker_that_captures_nothing_installs_no_policy(fake_native_core, monkeypatch, setting):
+async def test_a_worker_that_captures_nothing_installs_no_policy(fake_native_core, monkeypatch, setting):
     """With no policy the native layer neither takes the GIL nor copies the
     payload into Python, which each run did twice to get nothing back."""
     from agnt5 import Worker
@@ -367,5 +397,6 @@ def test_a_worker_that_captures_nothing_installs_no_policy(fake_native_core, mon
         monkeypatch.setenv(name, value)
 
     worker = Worker(service_name="capture-test")
+    await _run_briefly(worker)
 
     assert not hasattr(worker._rust_worker, "span_payload_capture")
