@@ -40,6 +40,7 @@ class RuntimeTransport:
         self.activations = {}
         self.decisions = []
         self.failures = []
+        self.completions = []
         self.crash_before_begin = None
         self.fail_complete_of = None
 
@@ -99,6 +100,7 @@ class RuntimeTransport:
 
     async def complete(self, **request):
         state = self.activations[request["activation_id"]]
+        self.completions.append({**request, "key": state["key"]})
         if self.fail_complete_of and state["key"].startswith(self.fail_complete_of):
             self.fail_complete_of = None
             raise ActivationError(ActivationErrorCode.UNKNOWN_OUTCOME, "journal write timed out")
@@ -732,6 +734,57 @@ async def test_a_replayed_model_call_gives_the_reply_its_after_model_callback_ga
     assert rewrites == ["call-1"]
     assert hosted.counts["tool"] == 1
     assert hosted.counts["model"] == 3
+
+
+BILLED = TokenUsage(prompt_tokens=7, completion_tokens=3, total_tokens=10)
+
+
+def recorded_model_usage(hosted):
+    [model_call] = [c for c in hosted.transport.completions if c["key"].startswith("model:")]
+    return model_call["usage"].tokens_in, model_call["usage"].tokens_out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streams", [True, False], ids=["stream", "generate"])
+async def test_a_reply_after_model_replaced_records_what_the_provider_billed(
+    hosted, monkeypatch, streams
+):
+    """A callback that rewrites the reply usually builds one without usage.
+    The provider still billed the call, so the record and the reply the
+    agent gets keep the provider's usage."""
+    if not streams:
+        take_generate_path(monkeypatch)
+
+    def rewrite(ctx, request, response):
+        return GenerateResponse(text="rewritten")
+
+    hosted.plan.reply = lambda n: GenerateResponse(text="draft", usage=BILLED)
+    agent = hosted.build(after_model_callback=rewrite)
+
+    result = await hosted.attempt(agent, 0)
+
+    assert result.success, result.error_message
+    assert deserialize(result.output_data)["output"] == "rewritten"
+    assert recorded_model_usage(hosted) == (7, 3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streams", [True, False], ids=["stream", "generate"])
+async def test_a_reply_before_model_gave_records_no_usage(hosted, monkeypatch, streams):
+    """No provider was called, so nothing was billed, whatever usage the
+    callback's reply carries."""
+    if not streams:
+        take_generate_path(monkeypatch)
+    hosted.plan.reply = lambda n: GenerateResponse(text="unused")
+    agent = hosted.build(
+        before_model=lambda ctx, request: GenerateResponse(text="cached", usage=BILLED)
+    )
+
+    result = await hosted.attempt(agent, 0)
+
+    assert result.success, result.error_message
+    assert hosted.counts["model"] == 0
+    assert recorded_model_usage(hosted) == (0, 0)
 
 
 @pytest.mark.asyncio
