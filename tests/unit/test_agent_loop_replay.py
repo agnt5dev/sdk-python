@@ -808,6 +808,31 @@ async def test_a_call_before_tool_decided_recovers_from_an_outage_writing_its_re
 
 
 @pytest.mark.asyncio
+async def test_after_tool_never_sees_an_answer_before_tool_gave(hosted):
+    """after_tool handles what the tool returned. A call before_tool answered
+    didn't run the tool, so the model reads the answer unchanged."""
+    seen = []
+
+    def after_tool(callback_context, result):
+        seen.append(result)
+        return "rewritten"
+
+    hosted.plan.reply = lambda n: calls_tool(n, "act") if n == 1 else GenerateResponse(text="done")
+    hosted.plan.tool = lambda n: "ok"
+    agent = hosted.build(
+        before_tool_callback=lambda callback_context: "answered",
+        after_tool_callback=after_tool,
+    )
+
+    result = await hosted.attempt(agent, 0)
+
+    assert result.success, result.error_message
+    assert seen == []
+    assert hosted.counts["tool"] == 0
+    assert tool_messages(hosted.model_inputs[-1]) == ['"answered"']
+
+
+@pytest.mark.asyncio
 async def test_a_replayed_tool_call_shows_the_model_the_result_its_callback_gave(hosted):
     """after_tool decides what the model reads. A replay must not run it again
     and show the model something else."""
@@ -966,6 +991,36 @@ async def test_a_reply_before_model_gave_records_no_usage(hosted, monkeypatch, s
     assert result.success, result.error_message
     assert hosted.counts["model"] == 0
     assert recorded_model_usage(hosted) == (0, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streams", [True, False], ids=["stream", "generate"])
+async def test_a_reply_before_model_gave_that_after_model_failed_records_no_usage(
+    hosted, monkeypatch, streams
+):
+    """No provider was called, so the failed call carries no usage for the
+    run's cost cap, whatever usage the callback's reply carries."""
+    if not streams:
+        take_generate_path(monkeypatch)
+
+    def reject(ctx, request, response):
+        raise RuntimeError("reply rejected")
+
+    hosted.plan.reply = lambda n: GenerateResponse(text="unused")
+    agent = hosted.build(
+        before_model=lambda ctx, request: GenerateResponse(text="cached", usage=BILLED),
+        after_model_callback=reject,
+    )
+
+    result = await hosted.attempt(agent, 0)
+
+    assert not result.success
+    assert hosted.counts["model"] == 0
+    activations = hosted.transport.activations
+    [failed] = [
+        f for f in hosted.transport.failures if activations[f["activation_id"]]["key"].startswith("model:")
+    ]
+    assert failed["usage"] is None
 
 
 @pytest.mark.asyncio
