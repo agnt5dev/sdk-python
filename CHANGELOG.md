@@ -9,6 +9,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- The worker's journal flusher, from sdk-core 0.6.2, sleeps until an event is queued instead of waking every 50 ms, so an idle worker no longer drains an empty queue twenty times a second. The first event after a quiet spell goes out at once, and a finished run's completion no longer waits for the next tick.
 - A worker decides whether its run spans record payloads once, when `Worker.run()` starts, from `AGNT5_CAPTURE`, `AGNT5_CAPTURE_CONTENT_MODE`, `AGNT5_LLM_CAPTURE_CONTENT` and `AGNT5_SPAN_ATTRIBUTE_VALUE_MAX_BYTES`. Turning capture on in a running worker's environment no longer reaches its run spans; workflow and step spans still read the settings each time. Turning capture off still takes effect everywhere at once.
 
 ### Fixed
