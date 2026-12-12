@@ -165,6 +165,43 @@ async def test_after_model_replaces_response() -> None:
 
 
 @pytest.mark.asyncio
+async def test_an_error_from_before_tool_that_fails_the_run_says_where_it_came_from() -> None:
+    """The error names only what failed to be recorded, so a note names the
+    tool call whose before_tool raised it, keeping its type."""
+    from agnt5.exceptions import ActivationError, ActivationErrorCode
+
+    model = MockLanguageModel(
+        [
+            GenerateResponse(
+                text="",
+                tool_calls=[{"id": "call-7", "name": "lookup", "arguments": '{"query": "x"}'}],
+            ),
+            GenerateResponse(text="done"),
+        ]
+    )
+
+    @tool
+    async def lookup(ctx: Context, query: str) -> str:
+        return f"real {query}"
+
+    def guard(callback_context):
+        raise ActivationError(ActivationErrorCode.DURABILITY_UNAVAILABLE, "nested call refused")
+
+    agent = Agent(
+        name="callback-agent",
+        model=model,
+        instructions="Use tools",
+        tools=[lookup],
+        before_tool_callback=guard,
+    )
+
+    with pytest.raises(ActivationError) as raised:
+        await agent.run("hello")
+
+    assert "raised by before_tool for tool 'lookup' (call call-7)" in raised.value.__notes__
+
+
+@pytest.mark.asyncio
 async def test_an_eval_fault_leaves_a_call_before_tool_answered_alone() -> None:
     """The fault stands in for the tool failing. A call before_tool answered
     doesn't run the tool, so the model gets the answer, and the fault is

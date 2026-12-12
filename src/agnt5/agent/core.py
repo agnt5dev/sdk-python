@@ -1522,6 +1522,13 @@ class Agent:
                 # attempt runs before_tool again. Kept as the call's answer,
                 # it would fail every attempt, though the tool never ran.
                 if _fails_the_run(error):
+                    # The error names only what failed to be recorded, so say
+                    # which call's before_tool it came from. A note keeps its
+                    # type and identity, which decide how the run fails.
+                    error.add_note(
+                        f"raised by before_tool for tool '{callback_context.tool_name}'"
+                        f" (call {callback_context.tool_call_id or 'without an id'})"
+                    )
                     raise
                 refusal = error
             else:
