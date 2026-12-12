@@ -76,6 +76,7 @@ class RuntimeTransport:
                 "session": request.worker_session_id,
                 "policy": request.recovery_policy,
                 "key": request.stable_key,
+                "input": request.input_data,
             }
             return decide(ActivationDecisionKind.EXECUTE, fence_token=b"fence")
         if state["semantics"] != semantics:
@@ -965,17 +966,17 @@ async def test_the_built_in_client_runs_no_call_from_a_reply_cut_off_at_the_toke
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("which", ["before", "after"])
-async def test_a_tool_callback_that_raised_replays_its_error_without_running_again(
-    hosted, which
-):
-    """A tool callback runs inside the call's record, so its error is the
-    call's result: the model reads it, and a replay gives the same error
-    without running the callback or the tool again."""
+async def test_a_tool_callback_that_raised_replays_its_error(hosted, which):
+    """A tool callback's error is the call's recorded result: the model reads
+    it, and a replay gives it the same error without running the tool, even
+    if the callback wouldn't raise now. after_tool runs inside the record, so
+    a replay doesn't run it; before_tool runs again, to give the arguments."""
     raised = []
 
     def guard(*args):
         raised.append(which)
-        raise RuntimeError("guard broke")
+        if len(raised) == 1:
+            raise RuntimeError("guard broke")
 
     hosted.plan.reply = lambda n: calls_tool(n, "act") if n == 1 else GenerateResponse(text="done")
     hosted.plan.tool = lambda n: "ok"
@@ -988,9 +989,40 @@ async def test_a_tool_callback_that_raised_replays_its_error_without_running_aga
 
     recovered = await hosted.attempt(agent, 1)
     assert recovered.success, recovered.error_message
-    assert raised == [which]
+    assert raised == ([which] if which == "after" else [which, which])
     assert hosted.counts["tool"] == (1 if which == "after" else 0)
     assert any("guard broke" in m for m in tool_messages(hosted.model_inputs[-1]))
+
+
+@pytest.mark.asyncio
+async def test_arguments_before_tool_changed_are_the_ones_the_call_records(hosted):
+    """before_tool runs before the call begins, so the record, and a policy
+    or a person checking the call, see the arguments the tool runs with."""
+    received = []
+
+    def clamp(callback_context):
+        callback_context.arguments["x"] = "clamped"
+
+    @tool(name="act")
+    async def act(ctx, x: str) -> str:
+        """Do one thing."""
+        hosted.counts["tool"] += 1
+        received.append(x)
+        return "ok"
+
+    hosted.plan.reply = lambda n: calls_tool(n, "act") if n == 1 else GenerateResponse(text="done")
+    hosted.plan.crash_in_model_call = 2
+    agent = hosted.build(tools=[act], before_tool_callback=clamp)
+
+    with pytest.raises(asyncio.CancelledError):
+        await hosted.attempt(agent, 0)
+    hosted.transport.expire_lease()
+    recovered = await hosted.attempt(agent, 1)
+
+    assert recovered.success, recovered.error_message
+    [record] = [s for s in hosted.transport.activations.values() if s["key"].startswith("tool:")]
+    assert deserialize(record["input"])["arguments"] == {"x": "clamped"}
+    assert received == ["clamped"]
 
 
 @pytest.mark.asyncio

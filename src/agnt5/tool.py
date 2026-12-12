@@ -501,6 +501,7 @@ class Tool:
         tool_call_id: Optional[str] = None,
         iteration: Optional[int] = None,
         _around: Optional[_Around] = None,
+        _answered: bool = False,
     ) -> Any:
         """Invoke using a provider/tool-call identity when one is available.
 
@@ -509,6 +510,8 @@ class Tool:
         marked as the model's. ``_around`` wraps running the handler with
         the agent's tool callbacks, inside the call's durable record, so a
         replay returns what the callbacks produced without running them.
+        ``_answered`` says the agent's ``before_tool`` answered for the call,
+        so the tool won't run and nobody is asked to approve it.
         """
         active = current_activation()
         parent = (
@@ -529,6 +532,7 @@ class Tool:
                 tool_call_id=tool_call_id,
                 iteration=iteration,
                 around=_around,
+                answered=_answered,
             )
 
     async def _invoke_model_proposed(
@@ -540,7 +544,12 @@ class Tool:
         tool_call_id: Optional[str],
         iteration: Optional[int],
         around: Optional[_Around] = None,
+        answered: bool = False,
     ) -> Any:
+        # A call the agent's before_tool answered won't run, so there is
+        # nothing for a person to approve.
+        confirmation = self.confirmation and not answered
+
         def execute(requires_confirmation: bool = False) -> Awaitable[Any]:
             return self._invoke(
                 ctx,
@@ -555,9 +564,9 @@ class Tool:
             )
 
         try:
-            if self.confirmation and not tool_policy_decides(self, ctx):
+            if confirmation and not tool_policy_decides(self, ctx):
                 return await self._run_confirmed(ctx, arguments, execute)
-            return await execute(requires_confirmation=self.confirmation)
+            return await execute(requires_confirmation=confirmation)
         except ToolPolicyError as refused:
             # A call the model proposed and the platform refused returns the
             # platform's result to the model, and the run goes on. Code that

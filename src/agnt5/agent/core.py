@@ -1506,28 +1506,44 @@ class Agent:
     ) -> Any:
         """Run one tool call the model made, with the agent's tool callbacks.
 
-        The callbacks run inside the call's durable record: what the record
-        keeps is what the model reads, whether the tool ran or ``before_tool``
-        answered for it. A replay returns that without running the tool or
-        either callback again, so it can't show the model something else.
+        ``before_tool`` runs before the call begins, so arguments it changes
+        are the ones the person approves, the tool policy checks and the
+        call's record keeps. If it answers for the call, the record keeps
+        that answer instead of running the tool, and nobody is asked to
+        approve a call that won't run. ``after_tool`` runs inside the record.
+        A replay returns what the record kept without running the tool or
+        ``after_tool`` again, so it can't show the model something else.
+        ``before_tool`` runs again on replay, as it must to give the same
+        arguments, so it should change them, and decide whether to answer,
+        the same way each time.
         """
         before = self.callbacks.before_tool
         after = self.callbacks.after_tool
 
-        if callback_context.tool is None:
-            if before is not None:
+        answered, answer = False, None
+        # An error before_tool raised is its answer too: the record keeps it,
+        # so a replay gives the model the same error.
+        refusal: Optional[Exception] = None
+        if before is not None:
+            try:
                 raw_result = await self._maybe_await_callback(before(callback_context))
-                has_value, value = self._callback_value(raw_result)
-                if has_value:
-                    return value
+            except Exception as error:
+                refusal = error
+            else:
+                answered, answer = self._callback_value(raw_result)
+
+        if callback_context.tool is None:
+            if refusal is not None:
+                raise refusal
+            if answered:
+                return answer
             raise ValueError(f"Tool '{callback_context.tool_name}' not found")
 
         async def around(run_tool):
-            if before is not None:
-                raw_result = await self._maybe_await_callback(before(callback_context))
-                has_value, value = self._callback_value(raw_result)
-                if has_value:
-                    return value
+            if refusal is not None:
+                raise refusal
+            if answered:
+                return answer
             result = await run_tool()
             if after is not None:
                 raw_result = await self._maybe_await_callback(after(callback_context, result))
@@ -1545,7 +1561,10 @@ class Agent:
                 stable_key=callback_context.tool_call_id or None,
                 tool_call_id=callback_context.tool_call_id or None,
                 iteration=callback_context.iteration,
-                _around=around if before is not None or after is not None else None,
+                _around=(
+                    around if answered or refusal is not None or after is not None else None
+                ),
+                _answered=answered or refusal is not None,
             )
 
     async def _run_core(
