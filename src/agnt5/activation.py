@@ -1054,11 +1054,9 @@ class ActivationClient:
                     # The call never started: nothing to complete or fail.
                     raise _ApprovalPending((decision.request_id,), tool=request.display_name)
                 if failure_is_result:
-                    if (
-                        decision.kind is ActivationDecisionKind.UNKNOWN_OUTCOME
-                        and decision.error_code == RUN_FATAL_ERROR_CODE
-                    ):
-                        raise _recorded_run_failure(request, decision)
+                    run_failure = _recorded_run_failure(request, decision)
+                    if run_failure is not None:
+                        raise run_failure
                     recorded = _recorded_failure(decision, failure_error_code)
                     if recorded is not None:
                         raise recorded
@@ -1478,6 +1476,18 @@ def _frame(value: bytes) -> bytes:
 def failure_error_data(error: BaseException) -> dict[str, Any]:
     """A failed activation's error data: the message and type, plus the
     fields of an error that names them, such as a refused file's media type."""
+    if isinstance(error, _RunFailedEarlierError):
+        # A replay of a call this error failed in turn: keep the first error
+        # and its record, not this replay of it.
+        return {
+            "message": error.cause,
+            "type": error.error_type,
+            "first_recorded_in": {
+                "stable_key": error.stable_key,
+                "activation_id": error.activation_id,
+                "attempt": error.attempt,
+            },
+        }
     data: dict[str, Any] = {"message": str(error), "type": type(error).__name__}
     if isinstance(error, _ModelInputError):
         data.update(error.error_data())
@@ -1553,37 +1563,55 @@ def _recorded_error_data(decision: ActivationDecision) -> dict[str, Any] | None:
 
 def _recorded_run_failure(
     request: BeginActivationRequest, decision: ActivationDecision
-) -> _RunFailedEarlierError:
-    """The error for work whose earlier attempt failed the run, raised on replay.
+) -> _RunFailedEarlierError | None:
+    """The error for work whose earlier attempt failed the run, raised on
+    replay, if that is what this decision reports.
 
-    The work isn't run again. The error names it and the error it first
-    failed with, so the run fails the way it did the first time and on-call
-    sees why, not an unknown outcome that looks like a lost worker.
+    The work isn't run again. The error names it, the error it first failed
+    with and the record that error was first recorded in, so the run fails
+    the way it did the first time and on-call sees why, not an unknown
+    outcome that looks like a lost worker.
     """
 
+    if (
+        decision.kind is not ActivationDecisionKind.UNKNOWN_OUTCOME
+        or decision.error_code != RUN_FATAL_ERROR_CODE
+    ):
+        return None
     data = _recorded_error_data(decision) or {}
     message = str(data.get("message") or "")
     error_type = str(data.get("type") or "")
-    if message:
-        cause = f"{error_type}: {message}" if error_type else message
-    else:
-        cause = "an error that could not be read back"
-        logging.getLogger(__name__).warning(
-            "activation %s recorded a failure that failed the run, but its error could "
-            "not be read back; the run fails again without it",
-            decision.activation_id,
-        )
     name = request.display_name or request.stable_key
+    if not message:
+        message = "an error that could not be read back"
+        logging.getLogger(__name__).warning(
+            "run %s: activation %s ('%s') recorded a failure that failed the run, but "
+            "its error could not be read back; the run fails again without it",
+            request.run_id,
+            decision.activation_id,
+            name,
+        )
+    cause = f"{error_type}: {message}" if error_type else message
+    first = data.get("first_recorded_in")
+    if not isinstance(first, dict):
+        first = {}
+    stable_key = str(first.get("stable_key") or request.stable_key)
+    activation_id = str(first.get("activation_id") or decision.activation_id)
+    try:
+        attempt = int(first.get("attempt") or decision.attempt)
+    except (TypeError, ValueError):
+        attempt = decision.attempt
     # The tool's name alone doesn't say which of its calls failed, so name the
-    # call's record too, for on-call to open.
-    # An agent fails the run with it, as it did with the first error.
+    # record the error was first recorded in, for on-call to open.
     return _RunFailedEarlierError(
         f"'{name}' failed the run on an earlier attempt: {cause} "
-        f"(call {request.stable_key}, activation {decision.activation_id}, "
-        f"attempt {decision.attempt})",
+        f"(first recorded in call {stable_key}, activation {activation_id}, "
+        f"attempt {attempt})",
+        cause=message,
         error_type=error_type,
-        activation_id=decision.activation_id,
-        attempt=decision.attempt,
+        stable_key=stable_key,
+        activation_id=activation_id,
+        attempt=attempt,
     )
 
 

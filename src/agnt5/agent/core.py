@@ -54,6 +54,7 @@ from ..exceptions import (
     WaitingForUserInputException,
     _ApprovalPending,
     _fails_the_run,
+    _failure_code,
     _RecordedError,
 )
 from ..lm import (
@@ -2284,7 +2285,7 @@ class Agent:
                     name=self.name,
                     correlation_id=agent_correlation_id,
                     parent_correlation_id=context._parent_correlation_id,
-                    error_code=type(e).__name__,
+                    error_code=_failure_code(e),
                     error_message=str(e),
                     iterations=iterations_started,
                     metadata={"name": self.name},
@@ -2704,7 +2705,7 @@ class Agent:
                 correlation_id=run_correlation_id,
                 parent_correlation_id="",
                 iterations=0,
-                error_code=type(e).__name__,
+                error_code=_failure_code(e),
                 error_message=str(e),
             )
             raise

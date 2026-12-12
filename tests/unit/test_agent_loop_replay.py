@@ -732,10 +732,20 @@ async def test_a_call_two_levels_up_from_an_outage_fails_the_run_on_every_attemp
     hosted.plan.reply = lambda n: calls_tool(n, "act") if n == 1 else GenerateResponse(text="done")
     agent = hosted.build(tools=[act])
 
-    outcomes = [(await hosted.attempt(agent, n)).success for n in range(3)]
+    results = [await hosted.attempt(agent, n) for n in range(3)]
 
-    assert outcomes == [False, False, False]
+    assert [r.success for r in results] == [False, False, False]
     assert hosted.counts == {"model": 1, "tool": 2}
+    # Each replay names the outage and the record it was first recorded in,
+    # not the replay of it in the call above.
+    [mid_record] = [
+        aid for aid, state in hosted.transport.activations.items() if state["key"] == "tool:mid:mid-1"
+    ]
+    for replayed in results[1:]:
+        assert "_RunFailedEarlierError" not in replayed.error_message
+        assert replayed.error_message.count("failed the run on an earlier attempt") == 1
+        assert "AgentInstanceError: state unavailable" in replayed.error_message
+        assert f"activation {mid_record}" in replayed.error_message
 
 
 @pytest.mark.asyncio
@@ -1018,7 +1028,10 @@ async def test_a_replayed_run_fails_again_on_a_tool_that_could_not_pause(hosted)
     [record] = [
         aid for aid, state in hosted.transport.activations.items() if state["key"] == "tool:act:call-1"
     ]
-    assert f"(call tool:act:call-1, activation {record}, attempt 1)" in second.error_message
+    assert (
+        f"(first recorded in call tool:act:call-1, activation {record}, attempt 1)"
+        in second.error_message
+    )
     assert "UNKNOWN_OUTCOME" not in second.error_message
 
 

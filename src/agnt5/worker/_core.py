@@ -19,7 +19,7 @@ from .._telemetry import (
     run_scope,
     setup_module_logger,
 )
-from ..exceptions import AutoDiscoveryError
+from ..exceptions import AutoDiscoveryError, _failure_code
 from ..function import FunctionRegistry
 from ..progress import begin_execution as begin_progress_execution
 from ..progress import discard_execution as discard_progress_execution
@@ -1113,7 +1113,7 @@ class Worker(ExecutorMixin):
                     output_data=b"",
                     state_update=None,
                     error_message=str(e),
-                    metadata={"error_code": type(e).__name__},
+                    metadata={"error_code": _failure_code(e)},
                     event_type="run.failed",
                     content_index=0,
                     sequence=0,

@@ -1100,19 +1100,46 @@ class _RecordedError(AGNT5Error):
         self.error_type = error_type
 
 
-class _RunFailedEarlierError(ExecutionError):
+class _RunFailedEarlierError(ActivationError):
     """A replay of work whose error failed the run on an earlier attempt.
 
     The work isn't run again: the run fails again with this, which names the
-    work, its record and the error it first failed with.
+    work, the error it first failed with and the record that error was first
+    recorded in. It is the ``ActivationError`` (``UNKNOWN_OUTCOME``) such a
+    replay raised before, so code that catches errors catches the same ones,
+    with a message that says what happened instead of looking like a lost
+    worker.
     """
 
-    def __init__(self, message: str, *, error_type: str, activation_id: str, attempt: int) -> None:
-        super().__init__(message)
-        # The class name of the error first raised.
+    def __init__(
+        self,
+        message: str,
+        *,
+        cause: str,
+        error_type: str,
+        stable_key: str,
+        activation_id: str,
+        attempt: int,
+    ) -> None:
+        AGNT5Error.__init__(self, message)
+        self.code = ActivationErrorCode.UNKNOWN_OUTCOME
+        # The first error, and the record it was first recorded in, so a
+        # replay of a call that this error failed in turn keeps them.
+        self.cause = cause
         self.error_type = error_type
+        self.stable_key = stable_key
         self.activation_id = activation_id
         self.attempt = attempt
+
+
+def _failure_code(error: BaseException) -> str:
+    """The code a failed run or call reports for ``error``: its class name,
+    or for a replayed run failure the class of the error it first failed
+    with, so both attempts of one failure report the same code."""
+
+    if isinstance(error, _RunFailedEarlierError) and error.error_type:
+        return error.error_type
+    return type(error).__name__
 
 
 # Set on an error raised while recording durable state, whatever its type,
