@@ -767,6 +767,47 @@ async def test_a_call_two_levels_up_from_an_outage_fails_the_run_on_every_attemp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("before_tool", ["answers", "raises"])
+async def test_a_call_before_tool_decided_recovers_from_an_outage_writing_its_record(
+    hosted, before_tool
+):
+    """The tool never runs, so running the call again only gives before_tool's
+    answer again: an outage while its record is written is retried, whatever
+    the tool's own policy, instead of failing the run for good."""
+
+    def guard(callback_context):
+        if before_tool == "raises":
+            raise RuntimeError("blocked")
+        return "cached answer"
+
+    hosted.plan.reply = lambda n: calls_tool(n, "act") if n == 1 else GenerateResponse(text="done")
+    hosted.plan.tool = lambda n: "ok"
+    agent = hosted.build(before_tool_callback=guard)
+    if before_tool == "answers":
+        hosted.transport.fail_complete_of = "tool:act"
+    else:
+        record_failure = hosted.transport.fail
+        timeouts = []
+
+        async def fail_once(**request):
+            if not timeouts:
+                timeouts.append(request)
+                raise ActivationError(ActivationErrorCode.UNKNOWN_OUTCOME, "journal write timed out")
+            return await record_failure(**request)
+
+        hosted.transport.fail = fail_once
+
+    assert not (await hosted.attempt(agent, 0)).success
+    hosted.transport.expire_lease()
+    recovered = await hosted.attempt(agent, 1)
+
+    assert recovered.success, recovered.error_message
+    assert hosted.counts["tool"] == 0
+    [message] = tool_messages(hosted.model_inputs[-1])
+    assert ("blocked" if before_tool == "raises" else "cached answer") in message
+
+
+@pytest.mark.asyncio
 async def test_a_replayed_tool_call_shows_the_model_the_result_its_callback_gave(hosted):
     """after_tool decides what the model reads. A replay must not run it again
     and show the model something else."""
@@ -793,10 +834,13 @@ async def test_a_replayed_tool_call_shows_the_model_the_result_its_callback_gave
 
 
 @pytest.mark.asyncio
-async def test_a_call_a_before_tool_callback_answered_replays_that_answer(hosted):
+@pytest.mark.parametrize("on_replay", ["answers again", "stops answering"])
+async def test_a_call_a_before_tool_callback_answered_replays_that_answer(hosted, on_replay):
     """A before_tool answer is the call's recorded result, so a replay keeps
-    it even if the callback would decide differently now."""
-    decisions = iter([True, False])
+    it without running the tool. A before_tool that stops answering on replay
+    fails the run instead of running the tool or showing the model something
+    else."""
+    decisions = iter([True, on_replay == "answers again"])
 
     def before_tool(callback_context):
         if next(decisions):
@@ -813,8 +857,12 @@ async def test_a_call_a_before_tool_callback_answered_replays_that_answer(hosted
     hosted.transport.expire_lease()
 
     recovered = await hosted.attempt(agent, 1)
-    assert recovered.success, recovered.error_message
     assert hosted.counts["tool"] == 0
+    if on_replay == "stops answering":
+        assert not recovered.success
+        assert "NON_DETERMINISTIC_REPLAY" in recovered.error_message
+        return
+    assert recovered.success, recovered.error_message
     assert tool_messages(hosted.model_inputs[-1]) == ['"answered by the callback"']
 
 
@@ -1110,14 +1158,15 @@ async def test_the_built_in_client_runs_no_call_from_a_reply_cut_off_at_the_toke
 @pytest.mark.parametrize("which", ["before", "after"])
 async def test_a_tool_callback_that_raised_replays_its_error(hosted, which):
     """A tool callback's error is the call's recorded result: the model reads
-    it, and a replay gives it the same error without running the tool, even
-    if the callback wouldn't raise now. after_tool runs inside the record, so
-    a replay doesn't run it; before_tool runs again, to give the arguments."""
+    it, and a replay gives it the same error without running the tool.
+    after_tool runs inside the record, so a replay doesn't run it, even if it
+    wouldn't raise now; before_tool runs again, to give the arguments, and
+    raises again."""
     raised = []
 
     def guard(*args):
         raised.append(which)
-        if len(raised) == 1:
+        if which == "before" or len(raised) == 1:
             raise RuntimeError("guard broke")
 
     hosted.plan.reply = lambda n: calls_tool(n, "act") if n == 1 else GenerateResponse(text="done")

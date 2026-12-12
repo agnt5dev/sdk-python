@@ -1493,8 +1493,9 @@ class Agent:
         ``before_tool`` runs before the call begins, so arguments it changes
         are the ones the person approves, the tool policy checks and the
         call's record keeps. If it answers for the call, the record keeps
-        that answer instead of running the tool, and nobody is asked to
-        approve a call that won't run. ``after_tool`` runs inside the record.
+        that answer instead of running the tool, recorded as safe to retry
+        since running it again only gives the answer again, and the worker
+        asks nobody to approve a call that won't run. ``after_tool`` runs inside the record.
         A replay returns what the record kept without running the tool or
         ``after_tool`` again, so it can't show the model something else.
         ``before_tool`` runs again on replay, as it must to give the same

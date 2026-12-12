@@ -823,12 +823,21 @@ class Tool:
             if stable_key
             else ctx.allocate_activation_key("tool", self.name)
         )
+        # A call the agent's before_tool decided never runs the tool: running
+        # it again only gives before_tool's answer again. So it is safe to
+        # retry whatever the tool's own policy, and an outage while its
+        # record is written doesn't fail the run for good.
+        recovery_policy = (
+            ActivationRecoveryPolicy.IDEMPOTENT_RETRY
+            if callbacks is not None and callbacks.answered
+            else self.recovery_policy
+        )
         request = activation_request_from_context(
             ctx,
             kind=ActivationKind.TOOL,
             stable_key=logical_key,
             input_value={"name": self.name, "arguments": arguments},
-            recovery_policy=self.recovery_policy,
+            recovery_policy=recovery_policy,
             display_name=self.name,
             input_data={
                 "name": self.name,
@@ -857,7 +866,7 @@ class Tool:
                 callbacks=callbacks,
             )
 
-        retryable = self.recovery_policy in {
+        retryable = recovery_policy in {
             ActivationRecoveryPolicy.IDEMPOTENT_RETRY,
             ActivationRecoveryPolicy.DURABLE_STEPS,
         }
