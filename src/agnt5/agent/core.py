@@ -77,7 +77,7 @@ from ..lm.events import (
 from ..lm.model_caps import rejects_sampling_params
 from ..lm.types import add_unique_citations, citations_from_dicts
 from ..state import is_durable_run
-from ..tool import Tool, ToolRegistry, require_agent_can_pause
+from ..tool import Tool, ToolRegistry, _AgentCallbacks, require_agent_can_pause
 from ..types import TriggerSpec
 from .agents_md import AgentsMdSource, load_agents_md, render_guidance
 from .context import AgentContext
@@ -1500,6 +1500,9 @@ class Agent:
         arguments, so it should change them, and decide whether to answer,
         the same way each time.
         """
+        tool = callback_context.tool
+        if tool is None:
+            raise ValueError(f"Tool '{callback_context.tool_name}' not found")
         before = self.callbacks.before_tool
         after = self.callbacks.after_tool
 
@@ -1522,12 +1525,7 @@ class Agent:
             else:
                 answered, answer = self._callback_value(raw_result)
 
-        if callback_context.tool is None:
-            if refusal is not None:
-                raise refusal
-            if answered:
-                return answer
-            raise ValueError(f"Tool '{callback_context.tool_name}' not found")
+        decided = answered or refusal is not None
 
         async def around(run_tool):
             if refusal is not None:
@@ -1545,16 +1543,17 @@ class Agent:
         # A durable tool, and any agent it hands off to, is shown under the
         # iteration that called it.
         with display_parent_scope(display_parent_correlation_id):
-            return await callback_context.tool.invoke_with_stable_key(
+            return await tool.invoke_with_stable_key(
                 callback_context.context,
                 callback_context.arguments,
                 stable_key=callback_context.tool_call_id or None,
                 tool_call_id=callback_context.tool_call_id or None,
                 iteration=callback_context.iteration,
-                _around=(
-                    around if answered or refusal is not None or after is not None else None
+                _callbacks=(
+                    _AgentCallbacks(around, answered=decided)
+                    if decided or after is not None
+                    else None
                 ),
-                _answered=answered or refusal is not None,
             )
 
     async def _run_core(

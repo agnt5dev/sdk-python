@@ -10,6 +10,7 @@ import functools
 import inspect
 import json
 import time
+from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -398,9 +399,22 @@ def _extract_schema_from_function(func: Callable) -> Dict[str, Any]:
 
 
 #: Runs a tool's handler, given as a no-argument callable, and returns what
-#: the caller should get. The agent passes one that applies its tool
-#: callbacks, so they run inside the call's durable record.
+#: the caller should get.
 _Around = Callable[[Callable[[], Awaitable[Any]]], Awaitable[Any]]
+
+
+@dataclass(frozen=True)
+class _AgentCallbacks:
+    """What an agent's tool callbacks make of one call, applied inside the
+    call's durable record, so a replay returns what they produced."""
+
+    #: Returns before_tool's answer, or runs the handler and gives its result
+    #: to after_tool.
+    around: _Around
+    #: before_tool answered for the call, or raised for it, so the handler
+    #: won't run: nobody is asked to approve the call, and no eval fault
+    #: stands in for the tool failing.
+    answered: bool = False
 
 
 class Tool:
@@ -500,18 +514,14 @@ class Tool:
         stable_key: Optional[str],
         tool_call_id: Optional[str] = None,
         iteration: Optional[int] = None,
-        _around: Optional[_Around] = None,
-        _answered: bool = False,
+        _callbacks: Optional[_AgentCallbacks] = None,
     ) -> Any:
         """Invoke using a provider/tool-call identity when one is available.
 
         Only the agent loop calls this, for a tool call the model proposed,
         so everything the call runs, nested calls and tasks included, is
-        marked as the model's. ``_around`` wraps running the handler with
-        the agent's tool callbacks, inside the call's durable record, so a
-        replay returns what the callbacks produced without running them.
-        ``_answered`` says the agent's ``before_tool`` answered for the call,
-        so the tool won't run and nobody is asked to approve it.
+        marked as the model's. ``_callbacks`` carries what the agent's tool
+        callbacks make of the call.
         """
         active = current_activation()
         parent = (
@@ -531,8 +541,7 @@ class Tool:
                 stable_key=stable_key,
                 tool_call_id=tool_call_id,
                 iteration=iteration,
-                around=_around,
-                answered=_answered,
+                callbacks=_callbacks,
             )
 
     async def _invoke_model_proposed(
@@ -543,12 +552,11 @@ class Tool:
         stable_key: Optional[str],
         tool_call_id: Optional[str],
         iteration: Optional[int],
-        around: Optional[_Around] = None,
-        answered: bool = False,
+        callbacks: Optional[_AgentCallbacks] = None,
     ) -> Any:
         # A call the agent's before_tool answered won't run, so there is
         # nothing for a person to approve.
-        confirmation = self.confirmation and not answered
+        confirmation = self.confirmation and not (callbacks is not None and callbacks.answered)
 
         def execute(requires_confirmation: bool = False) -> Awaitable[Any]:
             return self._invoke(
@@ -560,8 +568,7 @@ class Tool:
                 requires_confirmation=requires_confirmation,
                 # The agent hands this call's error to the model and goes on.
                 failure_is_result=True,
-                around=around,
-                answered=answered,
+                callbacks=callbacks,
             )
 
         try:
@@ -683,8 +690,7 @@ class Tool:
         iteration: Optional[int] = None,
         requires_confirmation: bool = False,
         failure_is_result: bool = False,
-        around: Optional[_Around] = None,
-        answered: bool = False,
+        callbacks: Optional[_AgentCallbacks] = None,
     ) -> Any:
         """
         Invoke the tool with given arguments.
@@ -715,8 +721,7 @@ class Tool:
                 iteration=iteration,
                 requires_confirmation=requires_confirmation,
                 failure_is_result=failure_is_result,
-                around=around,
-                answered=answered,
+                callbacks=callbacks,
             )
         if requires_confirmation:
             # The worker skipped its own confirmation because the platform
@@ -731,6 +736,7 @@ class Tool:
         # An eval's injected fault stands in for the tool failing, so a call
         # the agent's before_tool answered, which won't run the tool, neither
         # faults nor uses up a fault meant for a call that runs.
+        answered = callbacks is not None and callbacks.answered
         injected_fault = None if answered else _consume_eval_tool_fault(ctx, self.name)
         if injected_fault:
             raise RuntimeError(injected_fault)
@@ -772,8 +778,8 @@ class Tool:
                     },
                 ) as span:
                     # Handler is already async (validated in tool() decorator)
-                    if around is not None:
-                        result = await around(lambda: self.handler(ctx, **kwargs))
+                    if callbacks is not None:
+                        result = await callbacks.around(lambda: self.handler(ctx, **kwargs))
                     else:
                         result = await self.handler(ctx, **kwargs)
 
@@ -810,8 +816,7 @@ class Tool:
         iteration: Optional[int] = None,
         requires_confirmation: bool = False,
         failure_is_result: bool = False,
-        around: Optional[_Around] = None,
-        answered: bool = False,
+        callbacks: Optional[_AgentCallbacks] = None,
     ) -> Any:
         logical_key = (
             f"tool:{self.name}:{stable_key}"
@@ -849,8 +854,7 @@ class Tool:
                 stable_key=stable_key,
                 allow_activation=False,
                 allow_memo=False,
-                around=around,
-                answered=answered,
+                callbacks=callbacks,
             )
 
         retryable = self.recovery_policy in {
