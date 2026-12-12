@@ -695,6 +695,50 @@ async def test_a_before_tool_that_could_not_be_recorded_is_run_again_next_attemp
 
 
 @pytest.mark.asyncio
+async def test_a_call_two_levels_up_from_an_outage_fails_the_run_on_every_attempt(
+    hosted, monkeypatch
+):
+    """``act`` is safe to retry, but the call it makes, ``mid``, is not, and
+    an outage inside ``mid`` fails the run. A retried ``act`` replays ``mid``'s
+    failure, so ``act``'s own record must fail the run too: recorded as
+    ``act``'s ordinary error, a later attempt would hand it to the model."""
+
+    @tool(name="leaf")
+    async def leaf(ctx) -> str:
+        """Look something up."""
+        return "found"
+
+    @tool(name="mid", recovery_policy="unknown_outcome")
+    async def mid(ctx) -> str:
+        """Do the part that must not run twice."""
+        return await leaf.invoke_with_stable_key(ctx, {}, stable_key="leaf-1", tool_call_id="leaf-1")
+
+    @tool(name="act", recovery_policy="idempotent_retry")
+    async def act(ctx, x: str) -> str:
+        """Do one thing."""
+        hosted.counts["tool"] += 1
+        return await mid.invoke_with_stable_key(ctx, {}, stable_key="mid-1", tool_call_id="mid-1")
+
+    flushes = []
+
+    async def keep_pending_reads(run_id):
+        # While ``act`` first runs, ``mid`` begins, then ``leaf``.
+        if hosted.counts["tool"] == 1:
+            flushes.append(run_id)
+            if len(flushes) == 2:
+                raise AgentInstanceError("state unavailable", code="UNAVAILABLE", retryable=True)
+
+    monkeypatch.setattr("agnt5.state.keep_pending_reads", keep_pending_reads)
+    hosted.plan.reply = lambda n: calls_tool(n, "act") if n == 1 else GenerateResponse(text="done")
+    agent = hosted.build(tools=[act])
+
+    outcomes = [(await hosted.attempt(agent, n)).success for n in range(3)]
+
+    assert outcomes == [False, False, False]
+    assert hosted.counts == {"model": 1, "tool": 2}
+
+
+@pytest.mark.asyncio
 async def test_a_replayed_tool_call_shows_the_model_the_result_its_callback_gave(hosted):
     """after_tool decides what the model reads. A replay must not run it again
     and show the model something else."""
