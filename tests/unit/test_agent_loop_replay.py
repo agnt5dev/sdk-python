@@ -637,6 +637,7 @@ async def test_an_outage_inside_a_tool_call_that_must_not_rerun_fails_the_run_ag
 
     assert not again.success
     assert hosted.counts == {"model": 1, "tool": 1}
+    assert "AgentInstanceError: state unavailable" in again.error_message
 
 
 @pytest.mark.asyncio
@@ -850,6 +851,10 @@ async def test_a_replayed_run_fails_again_on_a_tool_that_could_not_pause(hosted)
     assert not first.success
     assert not second.success
     assert hosted.counts == {"model": 1, "tool": 1}
+    # The replay names the tool and the error it first failed with.
+    assert "act" in second.error_message
+    assert "ToolCannotPauseError: act needs a person" in second.error_message
+    assert "UNKNOWN_OUTCOME" not in second.error_message
 
 
 @pytest.mark.asyncio

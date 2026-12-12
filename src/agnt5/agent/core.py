@@ -335,8 +335,11 @@ def _fails_the_run(error: Exception) -> bool:
     asked to carry on.
     """
 
-    return isinstance(error, ActivationError) or bool(
-        getattr(error, "_agnt5_checkpoint_failure", False)
+    return (
+        isinstance(error, ActivationError)
+        or bool(getattr(error, "_agnt5_checkpoint_failure", False))
+        # A replay of a call whose error failed the run the first time.
+        or bool(getattr(error, "_agnt5_fails_run", False))
     )
 
 
