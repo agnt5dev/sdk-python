@@ -1538,6 +1538,19 @@ RUN_COST_CAP = "run_cost_cap"
 UNPRICED_MODEL = "unpriced_model"
 
 
+def _recorded_error_data(decision: ActivationDecision) -> dict[str, Any] | None:
+    """The error data a failed attempt recorded, as ``failure_error_data``
+    wrote it, or None when the record has none or it can't be read."""
+
+    if decision.error_data is None:
+        return None
+    try:
+        data = json.loads(decision.error_data)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def _recorded_run_failure(
     request: BeginActivationRequest, decision: ActivationDecision
 ) -> _RunFailedEarlierError:
@@ -1548,14 +1561,7 @@ def _recorded_run_failure(
     sees why, not an unknown outcome that looks like a lost worker.
     """
 
-    data: Any = None
-    if decision.error_data is not None:
-        try:
-            data = json.loads(decision.error_data)
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            data = None
-    if not isinstance(data, dict):
-        data = {}
+    data = _recorded_error_data(decision) or {}
     message = str(data.get("message") or "")
     error_type = str(data.get("type") or "")
     if message:
@@ -1635,13 +1641,8 @@ def _recorded_failure(decision: ActivationDecision, error_code: str) -> _Recorde
         or decision.error_code != error_code
     ):
         return None
-    data = None
-    if decision.error_data is not None:
-        try:
-            data = json.loads(decision.error_data)
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            data = None
-    if not isinstance(data, dict) or not isinstance(data.get("message"), str):
+    data = _recorded_error_data(decision)
+    if data is None or not isinstance(data.get("message"), str):
         # The call failed with its own error, but the record doesn't give it
         # back, so the run fails with an unknown outcome instead of replaying
         # it. Say so, or this looks like a worker lost mid-call.
