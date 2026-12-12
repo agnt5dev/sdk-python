@@ -334,9 +334,9 @@ def _billed_activation_usage(
     """A model call's record usage: what the provider billed, or no tokens when
     no provider was called, such as for a reply before_model gave."""
     return ActivationUsage(
-        tokens_in=billed.prompt_tokens if billed else 0,
-        tokens_out=billed.completion_tokens if billed else 0,
-        cached_tokens=(getattr(billed, "cached_tokens", 0) or 0) if billed else 0,
+        tokens_in=_usage_tokens(billed, "prompt_tokens"),
+        tokens_out=_usage_tokens(billed, "completion_tokens"),
+        cached_tokens=_usage_tokens(billed, "cached_tokens"),
         latency_ms=latency_ms,
         provider=provider,
         model=model,
@@ -533,9 +533,10 @@ class LMClient(LanguageModel):
             model_bounds=model_call_bounds(request, self._call_provider(request.model)),
         )
         admitted: ActivationDecision | None = None
-        # The provider's reply, once it answered. The provider bills the call
-        # even if the after-model callback then fails it.
-        billed: GenerateResponse | None = None
+        # What the provider billed, once it answered: none for a reply
+        # before_model gave. The provider bills the call even if the
+        # after-model callback then fails it.
+        billed: TokenUsage | None = None
         started = time.monotonic()
 
         def on_admitted(decision: ActivationDecision) -> None:
@@ -560,7 +561,7 @@ class LMClient(LanguageModel):
                         response = hook.override
                     else:
                         response = await self.generate(_within_reservation(request, admitted))
-                        billed = response
+                        billed = response.usage
                 finally:
                     _model_activation_execute.reset(execute_token)
                 # The callback runs while this call's activation is current,
@@ -568,9 +569,7 @@ class LMClient(LanguageModel):
                 # under this call, so a replay, which runs no callback, keys
                 # the run's later calls as the first attempt did.
                 if hook is not None and hook.after is not None:
-                    response = _keep_billed_usage(
-                        await hook.after(response), billed.usage if billed else None
-                    )
+                    response = _keep_billed_usage(await hook.after(response), billed)
                 return response
             finally:
                 _reset_current_activation(activation_token)
@@ -592,7 +591,7 @@ class LMClient(LanguageModel):
             # What the provider billed, not the usage of a reply a callback
             # gave or replaced.
             completion_usage=lambda response: _billed_activation_usage(
-                billed.usage if billed is not None else None,
+                billed,
                 latency_ms=0,
                 provider=self._call_provider(request.model),
                 model=request.model,
@@ -603,7 +602,7 @@ class LMClient(LanguageModel):
             # call the after-model callback failed.
             failure_usage=lambda error: _failed_call_usage(
                 getattr(error, "usage", None),
-                billed.usage if billed is not None else None,
+                billed,
                 provider=self._call_provider(request.model),
                 model=request.model,
             ),
@@ -1005,14 +1004,8 @@ class LMClient(LanguageModel):
                     # A reply the provider gave was billed, so the failure
                     # carries its usage for the run's cost cap.
                     failed_latency_ms = int((time.monotonic() - started) * 1000)
-                    failed_usage = (
-                        _failed_call_usage(
-                            terminal_response.usage,
-                            provider=self._call_provider(model),
-                            model=model,
-                        )
-                        if hook.override is None
-                        else None
+                    failed_usage = _failed_call_usage(
+                        billed_usage, provider=self._call_provider(model), model=model
                     )
                     await activation_client.fail(
                         activation_request,
