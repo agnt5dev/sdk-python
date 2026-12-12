@@ -1100,6 +1100,85 @@ class _RecordedError(AGNT5Error):
         self.error_type = error_type
 
 
+class _RunFailedEarlierError(ActivationError):
+    """A replay of work whose error failed the run on an earlier attempt.
+
+    The work isn't run again: the run fails again with this, which names the
+    work, the error it first failed with and the record that error was first
+    recorded in. It is the ``ActivationError`` (``UNKNOWN_OUTCOME``) such a
+    replay raised before, so code that catches errors catches the same ones,
+    with a message that says what happened instead of looking like a lost
+    worker.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        cause: str,
+        error_type: str,
+        stable_key: str,
+        activation_id: str,
+        attempt: int,
+    ) -> None:
+        AGNT5Error.__init__(self, message)
+        self.code = ActivationErrorCode.UNKNOWN_OUTCOME
+        # The first error, and the record it was first recorded in, so a
+        # replay of a call that this error failed in turn keeps them.
+        self.cause = cause
+        self.error_type = error_type
+        self.stable_key = stable_key
+        self.activation_id = activation_id
+        self.attempt = attempt
+
+
+def _failure_code(error: BaseException) -> str:
+    """The code a failed run or call reports for ``error``: its class name,
+    or for a replayed run failure the class of the error it first failed
+    with, so both attempts of one failure report the same code."""
+
+    if isinstance(error, _RunFailedEarlierError) and error.error_type:
+        return error.error_type
+    return type(error).__name__
+
+
+# Set on an error raised while recording durable state, whatever its type,
+# so the error keeps its type and identity for the caller.
+_CHECKPOINT_FAILURE = "_agnt5_checkpoint_failure"
+
+
+def _mark_checkpoint_failure(error: BaseException) -> None:
+    """Mark ``error`` as a failure to record durable state, not the work's own."""
+
+    setattr(error, _CHECKPOINT_FAILURE, True)
+
+
+def _is_checkpoint_failure(error: BaseException) -> bool:
+    return bool(getattr(error, _CHECKPOINT_FAILURE, False))
+
+
+def _fails_the_run(error: BaseException) -> bool:
+    """Whether an error ends the run, not just the call that raised it.
+
+    A tool's own error is a result its caller, usually the model, can act on.
+    These are not:
+
+    - an error from recording the call, since the call may have run or this
+      worker may no longer own the run;
+    - a tool that had to pause for a person and couldn't, since a caller told
+      it failed carries on as if the person had been asked;
+    - a replay of a call whose error failed the run the first time.
+
+    The agent and the activation client both decide with this, so a call's
+    record and the agent's handling can't disagree.
+    """
+
+    return (
+        isinstance(error, (ActivationError, ToolCannotPauseError, _RunFailedEarlierError))
+        or _is_checkpoint_failure(error)
+    )
+
+
 class NotImplementedError(AGNT5Error):
     """Raised when a feature is not yet implemented."""
 

@@ -44,6 +44,8 @@ async def call_workflow_function(
         except Exception as error:
             if attempt + 1 >= maximum or type(error).__name__ in {
                 "ActivationError",
+                # A replay of work that failed the run: it fails the same way.
+                "_RunFailedEarlierError",
                 "WaitingForUserInputException",
                 "DurableSleepSuspension",
                 "SuspensionRequestedException",

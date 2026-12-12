@@ -1,5 +1,6 @@
 """Tests for agent execution callbacks."""
 
+import json
 from typing import AsyncGenerator, Optional
 
 import pytest
@@ -161,6 +162,86 @@ async def test_after_model_replaces_response() -> None:
 
     assert result.output == "rewritten model"
     assert model.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_an_error_from_before_tool_that_fails_the_run_says_where_it_came_from() -> None:
+    """The error names only what failed to be recorded, so a note names the
+    tool call whose before_tool raised it, keeping its type."""
+    from agnt5.exceptions import ActivationError, ActivationErrorCode
+
+    model = MockLanguageModel(
+        [
+            GenerateResponse(
+                text="",
+                tool_calls=[{"id": "call-7", "name": "lookup", "arguments": '{"query": "x"}'}],
+            ),
+            GenerateResponse(text="done"),
+        ]
+    )
+
+    @tool
+    async def lookup(ctx: Context, query: str) -> str:
+        return f"real {query}"
+
+    def guard(callback_context):
+        raise ActivationError(ActivationErrorCode.DURABILITY_UNAVAILABLE, "nested call refused")
+
+    agent = Agent(
+        name="callback-agent",
+        model=model,
+        instructions="Use tools",
+        tools=[lookup],
+        before_tool_callback=guard,
+    )
+
+    with pytest.raises(ActivationError) as raised:
+        await agent.run("hello")
+
+    assert "raised by before_tool for tool 'lookup' (call call-7)" in raised.value.__notes__
+
+
+@pytest.mark.asyncio
+async def test_an_eval_fault_leaves_a_call_before_tool_answered_alone() -> None:
+    """The fault stands in for the tool failing. A call before_tool answered
+    doesn't run the tool, so the model gets the answer, and the fault is
+    left for the next call that runs."""
+    ran = []
+    search_call = lambda n: GenerateResponse(  # noqa: E731
+        text="", tool_calls=[{"id": f"call-{n}", "name": "search", "arguments": '{"query": "q"}'}]
+    )
+    model = MockLanguageModel([search_call(1), search_call(2), GenerateResponse(text="done")])
+
+    @tool
+    async def search(ctx: Context, query: str) -> str:
+        ran.append(query)
+        return f"found {query}"
+
+    answers = iter(["cached result", None])
+    agent = Agent(
+        name="callback-agent",
+        model=model,
+        instructions="Use tools",
+        tools=[search],
+        before_tool_callback=lambda ctx: next(answers),
+    )
+    ctx = Context(
+        run_id="eval-run",
+        correlation_id="eval-corr",
+        parent_correlation_id="eval-parent",
+        trace_metadata={
+            "agnt5_eval_role": "target",
+            "agnt5.eval.tool_faults": json.dumps(
+                [{"tool": "search", "error_code": "SIMULATED_TIMEOUT", "message": "timed out"}]
+            ),
+        },
+    )
+
+    await agent.run("hello", context=ctx)
+
+    assert "cached result" in repr(model.requests[1].messages)
+    assert "SIMULATED_TIMEOUT" in repr(model.requests[2].messages)
+    assert ran == []
 
 
 @pytest.mark.asyncio

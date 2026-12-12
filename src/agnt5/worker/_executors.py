@@ -17,7 +17,7 @@ from .._context_param import takes_context
 from .._ids import generate_cid
 from .._serialization import deserialize, serialize
 from .._telemetry import setup_module_logger
-from ..exceptions import _ApprovalPending
+from ..exceptions import _ApprovalPending, _failure_code
 from ..progress import discard_execution as discard_progress_execution
 from ._memory import record_worker_memory
 from ._utils import create_failed_response, format_error_message
@@ -527,7 +527,7 @@ class ExecutorMixin:
                         current_ctx, "parent_correlation_id", generate_cid()
                     ),
                     component_type=ComponentType.RUN,
-                    error_code=type(e).__name__,
+                    error_code=_failure_code(e),
                     error_message=error_msg,
                 )
                 logger.debug(
@@ -539,7 +539,7 @@ class ExecutorMixin:
                     request,
                     success=False,
                     error_message=error_msg,
-                    error_code=type(e).__name__,
+                    error_code=_failure_code(e),
                 )
                 if pull_response is not None:
                     return pull_response
@@ -696,9 +696,9 @@ class ExecutorMixin:
                 error_code = (
                     "TIMEOUT"
                     if isinstance(e, (asyncio.TimeoutError, TimeoutError))
-                    else type(e).__name__
+                    else _failure_code(e)
                 )
-                error_msg = f"{type(e).__name__}: {str(e)}"
+                error_msg = f"{_failure_code(e)}: {str(e)}"
 
                 # Emit function.failed (child of run)
                 from ..events import Failed
@@ -982,7 +982,7 @@ class ExecutorMixin:
                 # Calculate tool duration even on failure
                 end_time_ns = time.time_ns()
                 duration_ms = (end_time_ns - start_time_ns) // 1_000_000
-                error_msg = f"{type(e).__name__}: {str(e)}"
+                error_msg = f"{_failure_code(e)}: {str(e)}"
 
                 # Emit tool.failed (child of run)
                 tool_failed_event = Failed(
@@ -990,7 +990,7 @@ class ExecutorMixin:
                     correlation_id=tool_correlation_id,
                     parent_correlation_id=run_correlation_id,
                     component_type=ComponentType.TOOL,
-                    error_code=type(e).__name__,
+                    error_code=_failure_code(e),
                     error_message=error_msg,
                     duration_ms=duration_ms,
                 )
@@ -1006,7 +1006,7 @@ class ExecutorMixin:
                     correlation_id=run_correlation_id,
                     parent_correlation_id=run_parent_correlation_id,
                     component_type=ComponentType.RUN,
-                    error_code=type(e).__name__,
+                    error_code=_failure_code(e),
                     error_message=error_msg,
                 )
                 logger.debug(
@@ -1023,7 +1023,7 @@ class ExecutorMixin:
                     req,
                     success=False,
                     error_message=error_msg,
-                    error_code=type(e).__name__,
+                    error_code=_failure_code(e),
                 )
                 if pull_response is None:
                     await ctx.emit_async(run_failed_event)
@@ -1162,7 +1162,7 @@ class ExecutorMixin:
                 # Calculate entity duration even on failure
                 end_time_ns = time.time_ns()
                 duration_ms = (end_time_ns - start_time_ns) // 1_000_000
-                error_msg = f"{type(e).__name__}: {str(e)}"
+                error_msg = f"{_failure_code(e)}: {str(e)}"
 
                 # Emit entity.failed (child of run)
                 entity_failed_event = Failed(
@@ -1170,7 +1170,7 @@ class ExecutorMixin:
                     correlation_id=entity_correlation_id,
                     parent_correlation_id=run_correlation_id,
                     component_type=ComponentType.ENTITY,
-                    error_code=type(e).__name__,
+                    error_code=_failure_code(e),
                     error_message=error_msg,
                     duration_ms=duration_ms,
                 )
@@ -1186,7 +1186,7 @@ class ExecutorMixin:
                     correlation_id=run_correlation_id,
                     parent_correlation_id=ctx.parent_correlation_id,
                     component_type=ComponentType.RUN,
-                    error_code=type(e).__name__,
+                    error_code=_failure_code(e),
                     error_message=error_msg,
                 )
                 logger.debug(
@@ -1203,7 +1203,7 @@ class ExecutorMixin:
                     req,
                     success=False,
                     error_message=error_msg,
-                    error_code=type(e).__name__,
+                    error_code=_failure_code(e),
                 )
                 if pull_response is None:
                     await ctx.emit_async(run_failed_event)
@@ -1576,7 +1576,7 @@ class ExecutorMixin:
                 # Calculate agent duration even on failure
                 end_time_ns = time.time_ns()
                 duration_ms = (end_time_ns - start_time_ns) // 1_000_000
-                error_msg = f"{type(e).__name__}: {str(e)}"
+                error_msg = f"{_failure_code(e)}: {str(e)}"
 
                 # Emit agent.failed (child of run)
                 agent_failed_event = Failed(
@@ -1584,7 +1584,7 @@ class ExecutorMixin:
                     correlation_id=agent_correlation_id,
                     parent_correlation_id=run_correlation_id,
                     component_type=ComponentType.AGENT,
-                    error_code=type(e).__name__,
+                    error_code=_failure_code(e),
                     error_message=error_msg,
                     duration_ms=duration_ms,
                 )
@@ -1600,7 +1600,7 @@ class ExecutorMixin:
                     correlation_id=run_correlation_id,
                     parent_correlation_id=ctx.parent_correlation_id,
                     component_type=ComponentType.RUN,
-                    error_code=type(e).__name__,
+                    error_code=_failure_code(e),
                     error_message=error_msg,
                 )
                 logger.debug(
@@ -1617,7 +1617,7 @@ class ExecutorMixin:
                     req,
                     success=False,
                     error_message=error_msg,
-                    error_code=type(e).__name__,
+                    error_code=_failure_code(e),
                 )
                 if pull_response is None:
                     await ctx.emit_async(run_failed_event)
@@ -1727,7 +1727,7 @@ class ExecutorMixin:
                 # Calculate scorer duration even on failure
                 end_time_ns = time.time_ns()
                 duration_ms = (end_time_ns - start_time_ns) // 1_000_000
-                error_msg = f"{type(e).__name__}: {str(e)}"
+                error_msg = f"{_failure_code(e)}: {str(e)}"
 
                 # Emit scorer.failed (child of run)
                 scorer_failed_event = Failed(
@@ -1735,7 +1735,7 @@ class ExecutorMixin:
                     correlation_id=scorer_correlation_id,
                     parent_correlation_id=run_correlation_id,
                     component_type=ComponentType.SCORER,
-                    error_code=type(e).__name__,
+                    error_code=_failure_code(e),
                     error_message=error_msg,
                     duration_ms=duration_ms,
                 )
@@ -1751,7 +1751,7 @@ class ExecutorMixin:
                     correlation_id=run_correlation_id,
                     parent_correlation_id=ctx.parent_correlation_id,
                     component_type=ComponentType.RUN,
-                    error_code=type(e).__name__,
+                    error_code=_failure_code(e),
                     error_message=error_msg,
                 )
                 logger.debug(
@@ -1768,7 +1768,7 @@ class ExecutorMixin:
                     req,
                     success=False,
                     error_message=error_msg,
-                    error_code=type(e).__name__,
+                    error_code=_failure_code(e),
                 )
                 if pull_response is None:
                     await ctx.emit_async(run_failed_event)
@@ -2245,7 +2245,7 @@ class ExecutorMixin:
             )
 
         except Exception as e:
-            error_msg = f"{type(e).__name__}: {str(e)}"
+            error_msg = f"{_failure_code(e)}: {str(e)}"
             stack_trace = "".join(_traceback.format_exception(type(e), e, e.__traceback__))
             logger.error(f"Workflow execution failed: {error_msg}", exc_info=True)
 
@@ -2263,7 +2263,7 @@ class ExecutorMixin:
                     correlation_id=outer_run_correlation_id,
                     parent_correlation_id=None,  # Run events are top-level
                     component_type=ComponentType.RUN,
-                    error_code=type(e).__name__,
+                    error_code=_failure_code(e),
                     error_message=error_msg,
                 )
 
@@ -2276,7 +2276,7 @@ class ExecutorMixin:
                     request,
                     success=False,
                     error_message=error_msg,
-                    error_code=type(e).__name__,
+                    error_code=_failure_code(e),
                 )
                 if pull_response is None:
                     await ctx.emit_async(run_failed_event)
@@ -2284,7 +2284,7 @@ class ExecutorMixin:
 
             # Fallback: if no context, return synchronous error response
             metadata = {
-                "error_type": type(e).__name__,
+                "error_type": _failure_code(e),
                 "stack_trace": stack_trace,
                 "error": "true",
             }

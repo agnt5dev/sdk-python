@@ -45,15 +45,15 @@ from ..callbacks import (
 from ..context import Context, get_current_context, set_current_context
 from ..events import Event
 from ..exceptions import (
-    ActivationError,
     AgentInstanceError,
     ChildAgentDepthError,
     ConfigurationError,
     ExecutionError,
     MaxIterationsExceededError,
-    ToolCannotPauseError,
     WaitingForUserInputException,
     _ApprovalPending,
+    _fails_the_run,
+    _failure_code,
     _RecordedError,
 )
 from ..lm import (
@@ -77,7 +77,7 @@ from ..lm.events import (
 from ..lm.model_caps import rejects_sampling_params
 from ..lm.types import add_unique_citations, citations_from_dicts
 from ..state import is_durable_run
-from ..tool import Tool, ToolRegistry, require_agent_can_pause
+from ..tool import Tool, ToolRegistry, _AgentCallbacks, require_agent_can_pause
 from ..types import TriggerSpec
 from .agents_md import AgentsMdSource, load_agents_md, render_guidance
 from .context import AgentContext
@@ -324,20 +324,6 @@ def _runs_own_instance(ctx: Any, name: str) -> bool:
             root = root.parent_context
         run_agent = getattr(root, "_agent_name", None)
     return run_agent == name
-
-
-def _fails_the_run(error: Exception) -> bool:
-    """Whether a tool call's error ends the run instead of going to the model.
-
-    A tool's own error is a result the model can act on. An error from
-    recording the call is not: the call may have run, or this worker may no
-    longer own the run, so the model must not be told the tool failed and
-    asked to carry on.
-    """
-
-    return isinstance(error, ActivationError) or bool(
-        getattr(error, "_agnt5_checkpoint_failure", False)
-    )
 
 
 def _child_result(result: AgentResult) -> Dict[str, Any]:
@@ -1503,28 +1489,56 @@ class Agent:
     ) -> Any:
         """Run one tool call the model made, with the agent's tool callbacks.
 
-        The callbacks run inside the call's durable record: what the record
-        keeps is what the model reads, whether the tool ran or ``before_tool``
-        answered for it. A replay returns that without running the tool or
-        either callback again, so it can't show the model something else.
+        ``before_tool`` runs before the call begins, so arguments it changes
+        are the ones the person approves, the tool policy checks and the
+        call's record keeps. If it answers for the call, the record keeps
+        that answer instead of running the tool, recorded as safe to retry
+        since running it again only gives the answer again, and the worker
+        asks nobody to approve a call that won't run. ``after_tool`` runs inside the record.
+        A replay returns what the record kept without running the tool or
+        ``after_tool`` again, so it can't show the model something else.
+        ``before_tool`` runs again on replay, as it must to give the same
+        arguments, so it should change them, and decide whether to answer,
+        the same way each time.
         """
+        tool = callback_context.tool
+        if tool is None:
+            raise ValueError(f"Tool '{callback_context.tool_name}' not found")
         before = self.callbacks.before_tool
         after = self.callbacks.after_tool
 
-        if callback_context.tool is None:
-            if before is not None:
+        answered, answer = False, None
+        # An error before_tool raised is its answer too: the record keeps it,
+        # so a replay gives the model the same error.
+        refusal: Optional[Exception] = None
+        if before is not None:
+            try:
                 raw_result = await self._maybe_await_callback(before(callback_context))
-                has_value, value = self._callback_value(raw_result)
-                if has_value:
-                    return value
-            raise ValueError(f"Tool '{callback_context.tool_name}' not found")
+            except Exception as error:
+                # An error that fails the run, such as an outage in a durable
+                # call before_tool makes, is not before_tool's answer. It
+                # fails the run before the tool's call begins, so the next
+                # attempt runs before_tool again. Kept as the call's answer,
+                # it would fail every attempt, though the tool never ran.
+                if _fails_the_run(error):
+                    # The error names only what failed to be recorded, so say
+                    # which call's before_tool it came from. A note keeps its
+                    # type and identity, which decide how the run fails.
+                    error.add_note(
+                        f"raised by before_tool for tool '{callback_context.tool_name}'"
+                        f" (call {callback_context.tool_call_id or 'without an id'})"
+                    )
+                    raise
+                refusal = error
+            else:
+                answered, answer = self._callback_value(raw_result)
+
+        async def decision():
+            if refusal is not None:
+                raise refusal
+            return answer
 
         async def around(run_tool):
-            if before is not None:
-                raw_result = await self._maybe_await_callback(before(callback_context))
-                has_value, value = self._callback_value(raw_result)
-                if has_value:
-                    return value
             result = await run_tool()
             if after is not None:
                 raw_result = await self._maybe_await_callback(after(callback_context, result))
@@ -1533,16 +1547,23 @@ class Agent:
                     return value
             return result
 
+        if answered or refusal is not None:
+            callbacks: Optional[_AgentCallbacks] = _AgentCallbacks(decided=decision)
+        elif after is not None:
+            callbacks = _AgentCallbacks(around=around)
+        else:
+            callbacks = None
+
         # A durable tool, and any agent it hands off to, is shown under the
         # iteration that called it.
         with display_parent_scope(display_parent_correlation_id):
-            return await callback_context.tool.invoke_with_stable_key(
+            return await tool.invoke_with_stable_key(
                 callback_context.context,
                 callback_context.arguments,
                 stable_key=callback_context.tool_call_id or None,
                 tool_call_id=callback_context.tool_call_id or None,
                 iteration=callback_context.iteration,
-                _around=around if before is not None or after is not None else None,
+                _callbacks=callbacks,
             )
 
     async def _run_core(
@@ -2126,12 +2147,6 @@ class Agent:
                             except _ApprovalPending as pending:
                                 pending_approvals.extend(pending.request_ids)
 
-                            except ToolCannotPauseError:
-                                # The tool had to pause for a person and could not. Fail the
-                                # run: handed to the model as a tool error, the model carries
-                                # on as if the person had been asked.
-                                raise
-
                             except Exception as e:
                                 if _fails_the_run(e):
                                     raise
@@ -2273,7 +2288,7 @@ class Agent:
                     name=self.name,
                     correlation_id=agent_correlation_id,
                     parent_correlation_id=context._parent_correlation_id,
-                    error_code=type(e).__name__,
+                    error_code=_failure_code(e),
                     error_message=str(e),
                     iterations=iterations_started,
                     metadata={"name": self.name},
@@ -2693,7 +2708,7 @@ class Agent:
                 correlation_id=run_correlation_id,
                 parent_correlation_id="",
                 iterations=0,
-                error_code=type(e).__name__,
+                error_code=_failure_code(e),
                 error_message=str(e),
             )
             raise

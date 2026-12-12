@@ -26,8 +26,12 @@ from .exceptions import (
     ToolPolicyError,
     UnpricedModelError,
     _ApprovalPending,
+    _fails_the_run,
+    _is_checkpoint_failure,
+    _mark_checkpoint_failure,
     _ModelInputError,
     _RecordedError,
+    _RunFailedEarlierError,
 )
 
 DURABLE_ACTIVATION_V1 = "durable_activation_v1"
@@ -842,7 +846,7 @@ class ActivationClient:
             # The work never started, so this is not its failure. An agent
             # that took it for a tool's error would tell the model the tool
             # failed, and a later attempt would run the tool.
-            error._agnt5_checkpoint_failure = True
+            _mark_checkpoint_failure(error)
             raise
         decision = await self._transport.begin(request)
         if decision.activation_id != expected_id:
@@ -1049,6 +1053,11 @@ class ActivationClient:
                 if decision.kind is ActivationDecisionKind.APPROVAL_REQUIRED:
                     # The call never started: nothing to complete or fail.
                     raise _ApprovalPending((decision.request_id,), tool=request.display_name)
+                # Any call can record a failure that failed the run, such as
+                # an outage it won't retry: a replay fails the run again.
+                run_failure = _recorded_run_failure(request, decision)
+                if run_failure is not None:
+                    raise run_failure
                 if failure_is_result:
                     recorded = _recorded_failure(decision, failure_error_code)
                     if recorded is not None:
@@ -1072,16 +1081,21 @@ class ActivationClient:
                         "SuspensionRequestedException",
                     }:
                         raise
-                    # A tool that can't pause where it was called fails the same
-                    # way on every attempt, and a retry would run the model and
-                    # the earlier tools again to get there.
-                    # Content a model refused before any provider call fails
-                    # the same way on every attempt too.
+                    # A failure to record durable state, such as an outage
+                    # while a nested call begins, isn't the work's own error.
+                    checkpoint_failure = _is_checkpoint_failure(user_error)
                     retryable = (
                         failure_retryable
                         # The caller acts on this failure, so it must not be
-                        # replaced by a later attempt's outcome.
-                        and not failure_is_result
+                        # replaced by a later attempt's outcome. A checkpoint
+                        # failure fails the run instead, so nobody acted on
+                        # it, and the work's own policy decides.
+                        and (not failure_is_result or checkpoint_failure)
+                        # These fail the same way on every attempt: a tool
+                        # that can't pause where it was called, where a retry
+                        # would also run the model and the earlier tools
+                        # again to get there; content a model refused before
+                        # any provider call; a call a cost cap refused.
                         and not isinstance(
                             user_error,
                             (
@@ -1089,6 +1103,9 @@ class ActivationClient:
                                 _ModelInputError,
                                 RunCostCapError,
                                 UnpricedModelError,
+                                # A replay of work that failed the run fails
+                                # the same way on every attempt.
+                                _RunFailedEarlierError,
                             ),
                         )
                         and (max_attempts is None or decision.attempt < max_attempts)
@@ -1101,9 +1118,15 @@ class ActivationClient:
                     # An error that fails the run, not the call, is recorded
                     # under its own code: a replay then fails the run again,
                     # instead of handing it to the caller as the call's result.
-                    run_fatal = failure_is_result and (
-                        isinstance(user_error, ToolCannotPauseError)
-                        or bool(getattr(user_error, "_agnt5_checkpoint_failure", False))
+                    # Any call records an outage it won't retry, or a replay
+                    # of a run failure, this way: a caller that is retried
+                    # replays it as a run failure and settles, instead of
+                    # reading an unknown outcome that leaves its own record
+                    # open and runs it again on every attempt.
+                    run_fatal = (
+                        (checkpoint_failure and not retryable)
+                        or isinstance(user_error, _RunFailedEarlierError)
+                        or (failure_is_result and _fails_the_run(user_error))
                     )
                     failed_latency_ms = latency_ms()
                     usage = failure_usage(user_error) if failure_usage is not None else None
@@ -1467,6 +1490,18 @@ def _frame(value: bytes) -> bytes:
 def failure_error_data(error: BaseException) -> dict[str, Any]:
     """A failed activation's error data: the message and type, plus the
     fields of an error that names them, such as a refused file's media type."""
+    if isinstance(error, _RunFailedEarlierError):
+        # A replay of a call this error failed in turn: keep the first error
+        # and its record, not this replay of it.
+        return {
+            "message": error.cause,
+            "type": error.error_type,
+            "first_recorded_in": {
+                "stable_key": error.stable_key,
+                "activation_id": error.activation_id,
+                "attempt": error.attempt,
+            },
+        }
     data: dict[str, Any] = {"message": str(error), "type": type(error).__name__}
     if isinstance(error, _ModelInputError):
         data.update(error.error_data())
@@ -1527,6 +1562,73 @@ RUN_COST_CAP = "run_cost_cap"
 UNPRICED_MODEL = "unpriced_model"
 
 
+def _recorded_error_data(decision: ActivationDecision) -> dict[str, Any] | None:
+    """The error data a failed attempt recorded, as ``failure_error_data``
+    wrote it, or None when the record has none or it can't be read."""
+
+    if decision.error_data is None:
+        return None
+    try:
+        data = json.loads(decision.error_data)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _recorded_run_failure(
+    request: BeginActivationRequest, decision: ActivationDecision
+) -> _RunFailedEarlierError | None:
+    """The error for work whose earlier attempt failed the run, raised on
+    replay, if that is what this decision reports.
+
+    The work isn't run again. The error names it, the error it first failed
+    with and the record that error was first recorded in, so the run fails
+    the way it did the first time and on-call sees why, not an unknown
+    outcome that looks like a lost worker.
+    """
+
+    if (
+        decision.kind is not ActivationDecisionKind.UNKNOWN_OUTCOME
+        or decision.error_code != RUN_FATAL_ERROR_CODE
+    ):
+        return None
+    data = _recorded_error_data(decision) or {}
+    message = str(data.get("message") or "")
+    error_type = str(data.get("type") or "")
+    name = request.display_name or request.stable_key
+    if not message:
+        message = "an error that could not be read back"
+        logging.getLogger(__name__).warning(
+            "run %s: activation %s ('%s') recorded a failure that failed the run, but "
+            "its error could not be read back; the run fails again without it",
+            request.run_id,
+            decision.activation_id,
+            name,
+        )
+    cause = f"{error_type}: {message}" if error_type else message
+    first = data.get("first_recorded_in")
+    if not isinstance(first, dict):
+        first = {}
+    stable_key = str(first.get("stable_key") or request.stable_key)
+    activation_id = str(first.get("activation_id") or decision.activation_id)
+    try:
+        attempt = int(first.get("attempt") or decision.attempt)
+    except (TypeError, ValueError):
+        attempt = decision.attempt
+    # The tool's name alone doesn't say which of its calls failed, so name the
+    # record the error was first recorded in, for on-call to open.
+    return _RunFailedEarlierError(
+        f"'{name}' failed the run on an earlier attempt: {cause} "
+        f"(first recorded in call {stable_key}, activation {activation_id}, "
+        f"attempt {attempt})",
+        cause=message,
+        error_type=error_type,
+        stable_key=stable_key,
+        activation_id=activation_id,
+        attempt=attempt,
+    )
+
+
 def _cost_cap_refusal(decision: ActivationDecision) -> RunCostCapError | UnpricedModelError | None:
     """The error for a model call a run with a cost cap refused, or None.
 
@@ -1541,12 +1643,7 @@ def _cost_cap_refusal(decision: ActivationDecision) -> RunCostCapError | Unprice
         UNPRICED_MODEL,
     }:
         return None
-    try:
-        data = json.loads((decision.error_data or b"{}").decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        data = {}
-    if not isinstance(data, dict):
-        data = {}
+    data = _recorded_error_data(decision) or {}
 
     if decision.error_code == UNPRICED_MODEL:
         return UnpricedModelError(
@@ -1581,13 +1678,8 @@ def _recorded_failure(decision: ActivationDecision, error_code: str) -> _Recorde
         or decision.error_code != error_code
     ):
         return None
-    data = None
-    if decision.error_data is not None:
-        try:
-            data = json.loads(decision.error_data)
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            data = None
-    if not isinstance(data, dict) or not isinstance(data.get("message"), str):
+    data = _recorded_error_data(decision)
+    if data is None or not isinstance(data.get("message"), str):
         # The call failed with its own error, but the record doesn't give it
         # back, so the run fails with an unknown outcome instead of replaying
         # it. Say so, or this looks like a worker lost mid-call.

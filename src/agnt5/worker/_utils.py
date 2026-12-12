@@ -6,6 +6,7 @@ import traceback
 from typing import TYPE_CHECKING, Any
 
 from .._serialization import normalize_metadata
+from ..exceptions import _failure_code
 
 if TYPE_CHECKING:
     from .._core import PyExecuteComponentResponse
@@ -15,7 +16,7 @@ __all__ = ["create_failed_response", "format_error_message", "build_error_metada
 
 def format_error_message(exception: Exception) -> str:
     """Format exception into a consistent error message string."""
-    return f"{type(exception).__name__}: {exception!s}"
+    return f"{_failure_code(exception)}: {exception!s}"
 
 
 def build_error_metadata(exception: Exception) -> dict[str, str]:
@@ -25,7 +26,7 @@ def build_error_metadata(exception: Exception) -> dict[str, str]:
     )
 
     metadata: dict[str, Any] = {
-        "error_type": type(exception).__name__,
+        "error_type": _failure_code(exception),
         "stack_trace": stack_trace,
         "error": True,
     }
