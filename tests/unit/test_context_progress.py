@@ -60,7 +60,9 @@ def function_ctx(worker=None) -> FunctionContext:
 
 async def dispatch(coro):
     """Run a handler coroutine the way the worker runs a dispatch."""
-    return await Worker._track_invocation(SimpleNamespace(_inflight={}), "run_1", coro)
+    return await Worker._track_invocation(
+        SimpleNamespace(_inflight={}, _cancel_requested=set()), "run_1", coro
+    )
 
 
 async def settle(seconds: float = 0.0) -> None:

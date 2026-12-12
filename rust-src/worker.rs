@@ -166,6 +166,25 @@ policy = SpanPayloadPolicy(redact)
     }
 }
 
+/// A response for an attempt that ended without settling its run: the run
+/// was cancelled, or another attempt holds it.
+fn is_cancelled_response(event_type: &str) -> bool {
+    event_type == "run.cancelled"
+}
+
+#[cfg(test)]
+mod cancelled_response_tests {
+    use super::is_cancelled_response;
+
+    #[test]
+    fn only_a_cancelled_run_ends_without_a_function_error() {
+        assert!(is_cancelled_response("run.cancelled"));
+        for event_type in ["", "run.completed", "run.failed", "function.completed"] {
+            assert!(!is_cancelled_response(event_type));
+        }
+    }
+}
+
 fn span_payload_attribute_max_bytes() -> usize {
     match std::env::var("AGNT5_SPAN_ATTRIBUTE_VALUE_MAX_BYTES") {
         Ok(value) => value.parse::<usize>().unwrap_or(0),
@@ -1791,7 +1810,17 @@ impl PyWorker {
                                     span.set_attribute(attribute);
                                 }
 
-                                if py_response.success {
+                                if is_cancelled_response(&py_response.event_type) {
+                                    // The run was cancelled or another attempt
+                                    // holds it: its outcome is settled elsewhere,
+                                    // and the worker logged run.cancelled or
+                                    // run.superseded. Not a failure of the
+                                    // function, so the span carries no error.
+                                    span.set_attribute(opentelemetry::KeyValue::new(
+                                        "function.status",
+                                        "cancelled",
+                                    ));
+                                } else if py_response.success {
                                     span.set_attribute(opentelemetry::KeyValue::new(
                                         "function.status",
                                         "success",

@@ -363,6 +363,9 @@ class Worker(ExecutorMixin):
         # the event loop thread; read on the same thread via _on_cancel's
         # call_soon_threadsafe callback.
         self._inflight: dict[str, asyncio.Task] = {}
+        # Runs whose in-flight task was already cancelled. A repeated cancel
+        # must not cancel the task again while its cleanup is still running.
+        self._cancel_requested: set[str] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
 
         # Create entity state adapter with canonical project identity. The Rust
@@ -997,6 +1000,7 @@ class Worker(ExecutorMixin):
             task = asyncio.current_task()
             if task is not None:
                 self._inflight[run_id] = task
+                self._cancel_requested.discard(run_id)
             # ctx.progress reports of this dispatch share one reporter, which
             # closes when it ends; a retry of the run gets a new one.
             execution, execution_token = begin_progress_execution()
@@ -1019,6 +1023,7 @@ class Worker(ExecutorMixin):
                 end_progress_execution_scope(execution_token)
                 forget_instance_state(invocation_id)
                 self._inflight.pop(run_id, None)
+                self._cancel_requested.discard(run_id)
 
         return _tracked()
 
@@ -1034,8 +1039,10 @@ class Worker(ExecutorMixin):
 
         def _do_cancel() -> None:
             task = self._inflight.get(run_id)
-            if task is not None and not task.done():
-                task.cancel()
+            if task is None or task.done() or run_id in self._cancel_requested:
+                return
+            self._cancel_requested.add(run_id)
+            task.cancel()
 
         try:
             loop.call_soon_threadsafe(_do_cancel)

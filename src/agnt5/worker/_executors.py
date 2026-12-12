@@ -19,6 +19,7 @@ from .._serialization import deserialize, serialize
 from .._telemetry import setup_module_logger
 from ..exceptions import _ApprovalPending, _failure_code
 from ..progress import discard_execution as discard_progress_execution
+from ..state import forget_instance_state
 from ._memory import record_worker_memory
 from ._utils import create_failed_response, format_error_message
 
@@ -436,6 +437,93 @@ def _pull_terminal_response(
     )
 
 
+_RUN_CANCELLED = "run.cancelled"
+_RUN_SUPERSEDED = "run.superseded"
+
+
+def _lost_authority(error: BaseException) -> tuple[str, str] | None:
+    """Say whether ``error`` is the runtime taking this attempt's run away.
+
+    Returns the log line's event and reason, or None for an ordinary failure:
+
+    - ``run.cancelled`` / ``activation_cancelled`` when the runtime said the
+      activation was cancelled.
+    - ``run.superseded`` / ``stale_authority`` when it refused the attempt's
+      authority (``STALE_AUTHORITY``). The run was cancelled or another attempt
+      took over its lease, and the refusal doesn't say which, so it is not
+      called a cancel.
+
+    Causes, contexts and exception groups are searched, because a step, a
+    TaskGroup or the handler itself can wrap the refusal in its own error.
+    """
+    from ..exceptions import ActivationError, ActivationErrorCode
+
+    found: tuple[str, str] | None = None
+    seen: set[int] = set()
+    pending: list[BaseException | None] = [error]
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, ActivationError):
+            if current.code == ActivationErrorCode.CANCELLED:
+                return (_RUN_CANCELLED, "activation_cancelled")
+            if current.code == ActivationErrorCode.STALE_AUTHORITY:
+                found = (_RUN_SUPERSEDED, "stale_authority")
+        if isinstance(current, BaseExceptionGroup):
+            pending.extend(current.exceptions)
+        pending.extend((current.__cause__, current.__context__))
+    return found
+
+
+def _end_lost_attempt(
+    request: Any,
+    *,
+    event: str,
+    reason: str,
+    component_name: str,
+    component_type: str,
+    duration_ms: int | None = None,
+    error: Exception | None = None,
+) -> "PyExecuteComponentResponse | None":
+    """Log an attempt that no longer owns its run, and end it without a failure.
+
+    The run's outcome is settled elsewhere: it was cancelled, or another
+    attempt holds it. So the worker logs ``run.cancelled`` or
+    ``run.superseded``, never ``run.failed``, and drops any progress report
+    still waiting, which would land after the run's terminal.
+
+    A pull attempt answers ``run.cancelled``. sdk-core then releases the run
+    without a CompleteJob, which the lease fence would only refuse, and
+    retry. A push attempt gets None, and its caller reports as it did before.
+    """
+    from ..progress import current_execution
+
+    execution = current_execution()
+    if execution is not None:
+        discard_progress_execution(execution)
+    # Nor keep its reads of durable state: the dispatch would flush them, once
+    # this returns, against the authority the attempt lost, and that error
+    # would replace the answer below.
+    forget_instance_state(request.invocation_id)
+
+    line = (
+        f"{event} | run_id={request.invocation_id} component={component_name} "
+        f"type={component_type} trace_id={_trace_id_from_request(request)}"
+    )
+    if duration_ms is not None:
+        line += f" duration_ms={duration_ms}"
+    line += f" reason={reason}"
+    if error is not None:
+        line += f" error={format_error_message(error)}"
+    if event == _RUN_SUPERSEDED:
+        logger.warning(line)
+    else:
+        logger.info(line)
+    return _pull_terminal_response(request, success=False, event_type=_RUN_CANCELLED)
+
+
 class ExecutorMixin:
     """Mixin providing component execution methods for Worker.
 
@@ -512,10 +600,26 @@ class ExecutorMixin:
         except Exception as e:
             from ..events import ComponentType, Failed
 
+            lost = _lost_authority(e)
+            if lost is not None:
+                pull_response = _end_lost_attempt(
+                    request,
+                    event=lost[0],
+                    reason=lost[1],
+                    component_name=getattr(request, "component_name", "") or "",
+                    component_type=component_type.lower(),
+                    error=e,
+                )
+                if pull_response is not None:
+                    return pull_response
+
             error_msg = format_error_message(e)
             current_ctx = get_current_context()
             error_logger = current_ctx.logger if current_ctx else logger
-            error_logger.error(f"{component_type} execution failed: {error_msg}", exc_info=True)
+            if lost is None:
+                error_logger.error(
+                    f"{component_type} execution failed: {error_msg}", exc_info=True
+                )
 
             # Emit run.failed via event queue (not synchronous return)
             # This ensures proper event ordering: started -> failed
@@ -677,17 +781,18 @@ class ExecutorMixin:
                 # The user's finally/async-with cleanup has already run as the
                 # CancelledError propagated up. The gateway authored
                 # run.cancelled as the terminal event, so do NOT emit
-                # run.failed — stop cleanly with no response. A ctx.progress
-                # report still waiting would land after that terminal: drop it.
-                execution = getattr(ctx, "_progress_execution", None)
-                if execution is not None:
-                    discard_progress_execution(execution)
-                duration_ms = (time.time_ns() - start_time_ns) // 1_000_000
-                logger.info(
-                    f"run.cancelled | run_id={req.invocation_id} component={config.name} "
-                    f"type=function trace_id={trace_id} duration_ms={duration_ms}"
+                # run.failed. A pull attempt answers run.cancelled so sdk-core
+                # releases the run without a CompleteJob; a push attempt sends
+                # nothing. A ctx.progress report still waiting would land after
+                # that terminal: _end_lost_attempt drops it.
+                return _end_lost_attempt(
+                    req,
+                    event=_RUN_CANCELLED,
+                    reason="cancel_signal",
+                    component_name=config.name,
+                    component_type="function",
+                    duration_ms=(time.time_ns() - start_time_ns) // 1_000_000,
                 )
-                return None
 
             except Exception as e:
                 # Calculate function duration even on failure
@@ -699,6 +804,20 @@ class ExecutorMixin:
                     else _failure_code(e)
                 )
                 error_msg = f"{_failure_code(e)}: {str(e)}"
+
+                lost = _lost_authority(e)
+                if lost is not None:
+                    pull_response = _end_lost_attempt(
+                        req,
+                        event=lost[0],
+                        reason=lost[1],
+                        component_name=config.name,
+                        component_type="function",
+                        duration_ms=duration_ms,
+                        error=e,
+                    )
+                    if pull_response is not None:
+                        return pull_response
 
                 # Emit function.failed (child of run)
                 from ..events import Failed
@@ -723,10 +842,11 @@ class ExecutorMixin:
                     error_code=error_code,
                     error_message=error_msg,
                 )
-                logger.error(
-                    f"run.failed | run_id={req.invocation_id} component={config.name} "
-                    f"type=function trace_id={trace_id} duration_ms={duration_ms} error={error_msg}"
-                )
+                if lost is None:
+                    logger.error(
+                        f"run.failed | run_id={req.invocation_id} component={config.name} "
+                        f"type=function trace_id={trace_id} duration_ms={duration_ms} error={error_msg}"
+                    )
                 pull_response = _pull_terminal_response(
                     req,
                     success=False,
@@ -984,6 +1104,20 @@ class ExecutorMixin:
                 duration_ms = (end_time_ns - start_time_ns) // 1_000_000
                 error_msg = f"{_failure_code(e)}: {str(e)}"
 
+                lost = _lost_authority(e)
+                if lost is not None:
+                    pull_response = _end_lost_attempt(
+                        req,
+                        event=lost[0],
+                        reason=lost[1],
+                        component_name=tool.name,
+                        component_type="tool",
+                        duration_ms=duration_ms,
+                        error=e,
+                    )
+                    if pull_response is not None:
+                        return pull_response
+
                 # Emit tool.failed (child of run)
                 tool_failed_event = Failed(
                     name=tool.name,
@@ -1014,10 +1148,11 @@ class ExecutorMixin:
                     f"tool={tool.name}, correlation_id={run_correlation_id}"
                 )
 
-                logger.error(
-                    f"run.failed | run_id={req.invocation_id} component={tool.name} "
-                    f"type=tool trace_id={trace_id} duration_ms={duration_ms} error={error_msg}"
-                )
+                if lost is None:
+                    logger.error(
+                        f"run.failed | run_id={req.invocation_id} component={tool.name} "
+                        f"type=tool trace_id={trace_id} duration_ms={duration_ms} error={error_msg}"
+                    )
 
                 pull_response = _pull_terminal_response(
                     req,
@@ -1164,6 +1299,20 @@ class ExecutorMixin:
                 duration_ms = (end_time_ns - start_time_ns) // 1_000_000
                 error_msg = f"{_failure_code(e)}: {str(e)}"
 
+                lost = _lost_authority(e)
+                if lost is not None:
+                    pull_response = _end_lost_attempt(
+                        req,
+                        event=lost[0],
+                        reason=lost[1],
+                        component_name=entity_type.name,
+                        component_type="entity",
+                        duration_ms=duration_ms,
+                        error=e,
+                    )
+                    if pull_response is not None:
+                        return pull_response
+
                 # Emit entity.failed (child of run)
                 entity_failed_event = Failed(
                     name=entity_type.name,
@@ -1194,10 +1343,11 @@ class ExecutorMixin:
                     f"entity={entity_type.name}, correlation_id={run_correlation_id}"
                 )
 
-                logger.error(
-                    f"run.failed | run_id={req.invocation_id} component={entity_type.name} "
-                    f"type=entity trace_id={trace_id} duration_ms={duration_ms} error={error_msg}"
-                )
+                if lost is None:
+                    logger.error(
+                        f"run.failed | run_id={req.invocation_id} component={entity_type.name} "
+                        f"type=entity trace_id={trace_id} duration_ms={duration_ms} error={error_msg}"
+                    )
 
                 pull_response = _pull_terminal_response(
                     req,
@@ -1578,6 +1728,20 @@ class ExecutorMixin:
                 duration_ms = (end_time_ns - start_time_ns) // 1_000_000
                 error_msg = f"{_failure_code(e)}: {str(e)}"
 
+                lost = _lost_authority(e)
+                if lost is not None:
+                    pull_response = _end_lost_attempt(
+                        req,
+                        event=lost[0],
+                        reason=lost[1],
+                        component_name=agent.name,
+                        component_type="agent",
+                        duration_ms=duration_ms,
+                        error=e,
+                    )
+                    if pull_response is not None:
+                        return pull_response
+
                 # Emit agent.failed (child of run)
                 agent_failed_event = Failed(
                     name=agent.name,
@@ -1608,10 +1772,11 @@ class ExecutorMixin:
                     f"agent={agent.name}, correlation_id={run_correlation_id}"
                 )
 
-                logger.error(
-                    f"run.failed | run_id={req.invocation_id} component={agent.name} "
-                    f"type=agent trace_id={trace_id} duration_ms={duration_ms} error={error_msg}"
-                )
+                if lost is None:
+                    logger.error(
+                        f"run.failed | run_id={req.invocation_id} component={agent.name} "
+                        f"type=agent trace_id={trace_id} duration_ms={duration_ms} error={error_msg}"
+                    )
 
                 pull_response = _pull_terminal_response(
                     req,
@@ -1729,6 +1894,20 @@ class ExecutorMixin:
                 duration_ms = (end_time_ns - start_time_ns) // 1_000_000
                 error_msg = f"{_failure_code(e)}: {str(e)}"
 
+                lost = _lost_authority(e)
+                if lost is not None:
+                    pull_response = _end_lost_attempt(
+                        req,
+                        event=lost[0],
+                        reason=lost[1],
+                        component_name=config.name,
+                        component_type="scorer",
+                        duration_ms=duration_ms,
+                        error=e,
+                    )
+                    if pull_response is not None:
+                        return pull_response
+
                 # Emit scorer.failed (child of run)
                 scorer_failed_event = Failed(
                     name=config.name,
@@ -1759,10 +1938,11 @@ class ExecutorMixin:
                     f"scorer={config.name}, correlation_id={run_correlation_id}"
                 )
 
-                logger.error(
-                    f"run.failed | run_id={req.invocation_id} component={config.name} "
-                    f"type=scorer trace_id={trace_id} duration_ms={duration_ms} error={error_msg}"
-                )
+                if lost is None:
+                    logger.error(
+                        f"run.failed | run_id={req.invocation_id} component={config.name} "
+                        f"type=scorer trace_id={trace_id} duration_ms={duration_ms} error={error_msg}"
+                    )
 
                 pull_response = _pull_terminal_response(
                     req,
@@ -2064,19 +2244,46 @@ class ExecutorMixin:
                 # Re-raise to be handled in the outer exception handler
                 raise
 
+            except asyncio.CancelledError:
+                # Cooperative cancellation (the cancel hook cancelled this
+                # task). The run's terminal is written elsewhere, so end the
+                # attempt without a failure, as the function path does.
+                return _end_lost_attempt(
+                    request,
+                    event=_RUN_CANCELLED,
+                    reason="cancel_signal",
+                    component_name=config.name,
+                    component_type="workflow",
+                    duration_ms=(time.time_ns() - start_time_ns) // 1_000_000,
+                )
+
             except Exception as workflow_error:
                 # Calculate workflow duration on failure
                 end_time_ns = time.time_ns()
                 workflow_duration_ms = (end_time_ns - start_time_ns) // 1_000_000
                 error_msg = f"{type(workflow_error).__name__}: {str(workflow_error)}"
 
-                logger.error(
-                    f"run.failed | run_id={request.invocation_id} component={config.name} "
-                    f"type=workflow trace_id={wf_trace_id} duration_ms={workflow_duration_ms} error={error_msg}"
-                )
-                logger.error(
-                    f"Workflow failed after {workflow_duration_ms}ms: {error_msg}", exc_info=True
-                )
+                lost = _lost_authority(workflow_error)
+                if lost is not None:
+                    pull_response = _end_lost_attempt(
+                        request,
+                        event=lost[0],
+                        reason=lost[1],
+                        component_name=config.name,
+                        component_type="workflow",
+                        duration_ms=workflow_duration_ms,
+                        error=workflow_error,
+                    )
+                    if pull_response is not None:
+                        return pull_response
+                else:
+                    logger.error(
+                        f"run.failed | run_id={request.invocation_id} component={config.name} "
+                        f"type=workflow trace_id={wf_trace_id} duration_ms={workflow_duration_ms} error={error_msg}"
+                    )
+                    logger.error(
+                        f"Workflow failed after {workflow_duration_ms}ms: {error_msg}", exc_info=True
+                    )
 
                 # Emit workflow.failed (child of run)
                 workflow_failed_event = Failed(
@@ -2244,10 +2451,36 @@ class ExecutorMixin:
                 attempt=getattr(request, "attempt", 0),
             )
 
+        except asyncio.CancelledError:
+            # Cancelled before or after the handler ran, while the run was being
+            # set up or its result recorded.
+            return _end_lost_attempt(
+                request,
+                event=_RUN_CANCELLED,
+                reason="cancel_signal",
+                component_name=config.name,
+                component_type="workflow",
+                duration_ms=(time.time_ns() - start_time_ns) // 1_000_000,
+            )
+
         except Exception as e:
             error_msg = f"{_failure_code(e)}: {str(e)}"
             stack_trace = "".join(_traceback.format_exception(type(e), e, e.__traceback__))
-            logger.error(f"Workflow execution failed: {error_msg}", exc_info=True)
+            lost = _lost_authority(e)
+            if lost is not None:
+                pull_response = _end_lost_attempt(
+                    request,
+                    event=lost[0],
+                    reason=lost[1],
+                    component_name=config.name,
+                    component_type="workflow",
+                    duration_ms=(time.time_ns() - start_time_ns) // 1_000_000,
+                    error=e,
+                )
+                if pull_response is not None:
+                    return pull_response
+            else:
+                logger.error(f"Workflow execution failed: {error_msg}", exc_info=True)
 
             # If we have a context, emit events through the queue
             if ctx is not None:
@@ -2267,11 +2500,12 @@ class ExecutorMixin:
                     error_message=error_msg,
                 )
 
-                outer_trace_id = _trace_id_from_request(request)
-                logger.error(
-                    f"run.failed | run_id={request.invocation_id} component={config.name} "
-                    f"type=workflow trace_id={outer_trace_id} duration_ms={workflow_duration_ms} error={error_msg}"
-                )
+                if lost is None:
+                    outer_trace_id = _trace_id_from_request(request)
+                    logger.error(
+                        f"run.failed | run_id={request.invocation_id} component={config.name} "
+                        f"type=workflow trace_id={outer_trace_id} duration_ms={workflow_duration_ms} error={error_msg}"
+                    )
                 pull_response = _pull_terminal_response(
                     request,
                     success=False,
