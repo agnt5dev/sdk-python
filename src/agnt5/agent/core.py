@@ -50,7 +50,6 @@ from ..exceptions import (
     ConfigurationError,
     ExecutionError,
     MaxIterationsExceededError,
-    ToolCannotPauseError,
     WaitingForUserInputException,
     _ApprovalPending,
     _fails_the_run,
@@ -2147,12 +2146,6 @@ class Agent:
 
                             except _ApprovalPending as pending:
                                 pending_approvals.extend(pending.request_ids)
-
-                            except ToolCannotPauseError:
-                                # The tool had to pause for a person and could not. Fail the
-                                # run: handed to the model as a tool error, the model carries
-                                # on as if the person had been asked.
-                                raise
 
                             except Exception as e:
                                 if _fails_the_run(e):

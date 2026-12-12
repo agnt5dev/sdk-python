@@ -1081,11 +1081,6 @@ class ActivationClient:
                         "SuspensionRequestedException",
                     }:
                         raise
-                    # A tool that can't pause where it was called fails the same
-                    # way on every attempt, and a retry would run the model and
-                    # the earlier tools again to get there.
-                    # Content a model refused before any provider call fails
-                    # the same way on every attempt too.
                     # A failure to record durable state, such as an outage
                     # while a nested call begins, isn't the work's own error.
                     checkpoint_failure = _is_checkpoint_failure(user_error)
@@ -1096,6 +1091,11 @@ class ActivationClient:
                         # failure fails the run instead, so nobody acted on
                         # it, and the work's own policy decides.
                         and (not failure_is_result or checkpoint_failure)
+                        # These fail the same way on every attempt: a tool
+                        # that can't pause where it was called, where a retry
+                        # would also run the model and the earlier tools
+                        # again to get there; content a model refused before
+                        # any provider call; a call a cost cap refused.
                         and not isinstance(
                             user_error,
                             (
@@ -1643,12 +1643,7 @@ def _cost_cap_refusal(decision: ActivationDecision) -> RunCostCapError | Unprice
         UNPRICED_MODEL,
     }:
         return None
-    try:
-        data = json.loads((decision.error_data or b"{}").decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        data = {}
-    if not isinstance(data, dict):
-        data = {}
+    data = _recorded_error_data(decision) or {}
 
     if decision.error_code == UNPRICED_MODEL:
         return UnpricedModelError(
