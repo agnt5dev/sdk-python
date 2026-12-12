@@ -19,6 +19,7 @@ from .._serialization import deserialize, serialize
 from .._telemetry import setup_module_logger
 from ..exceptions import _ApprovalPending, _failure_code
 from ..progress import discard_execution as discard_progress_execution
+from ..state import forget_instance_state
 from ._memory import record_worker_memory
 from ._utils import create_failed_response, format_error_message
 
@@ -502,6 +503,10 @@ def _end_lost_attempt(
     execution = current_execution()
     if execution is not None:
         discard_progress_execution(execution)
+    # Nor keep its reads of durable state: the dispatch would flush them, once
+    # this returns, against the authority the attempt lost, and that error
+    # would replace the answer below.
+    forget_instance_state(request.invocation_id)
 
     line = (
         f"{event} | run_id={request.invocation_id} component={component_name} "

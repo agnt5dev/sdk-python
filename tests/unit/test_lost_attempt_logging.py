@@ -244,3 +244,38 @@ async def test_a_repeated_cancel_cancels_the_run_once():
     await asyncio.sleep(0)
 
     assert len(cancels) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_attempt_keeps_none_of_its_pending_reads(run_lines, emitted):
+    """The attempt no longer owns its run, so the tracker must not flush its
+    reads against the revoked authority: that raises outside the executor and
+    the run.cancelled answer never reaches sdk-core."""
+    from agnt5 import state
+
+    flushes = []
+
+    class Session:
+        async def flush(self):
+            flushes.append(1)
+            raise _stale_authority()
+
+    session = Session()
+    state._sessions["run-lost"] = session
+    entered = asyncio.Event()
+
+    async def handler(ctx):
+        entered.set()
+        await asyncio.Event().wait()
+
+    worker = SimpleNamespace(_inflight={}, _cancel_requested=set())
+    task = asyncio.create_task(
+        worker_core.Worker._track_invocation(worker, "run-lost", _run_workflow(handler, "pull"))
+    )
+    await entered.wait()
+    task.cancel()
+    response = await task
+
+    assert flushes == []
+    assert response is not None and response.event_type == "run.cancelled"
+    _assert_no_failure(run_lines, emitted)
