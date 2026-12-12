@@ -7,6 +7,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- A run whose attempt no longer owns it is no longer logged as `run.failed`. When a run is cancelled, or another attempt takes over its lease, the runtime refuses the attempt's next durable call with `STALE_AUTHORITY`. The worker now logs that attempt as `run.superseded`, a warning, since the refusal doesn't say whether the run was cancelled or its lease moved, and logs `run.cancelled` when the runtime says the activation was cancelled or the run's task is cancelled. Each line carries a `reason`: `stale_authority`, `activation_cancelled` or `cancel_signal`. The attempt then stops. A pull attempt, the default, sends no completion for the run, so the worker no longer sends, and retries, a `CompleteJob` that the lease fence refuses. A workflow whose task is cancelled now logs `run.cancelled` instead of ending with an unhandled `CancelledError`, as functions already did, and a cancel repeated for the same run no longer cancels its task again while its cleanup runs. A push attempt still reports its failure to the runtime as before; only its log line changes. Any other error fails the run as before.
+
 ## [0.18.3] - 2026-12-12
 
 ### Upgrade
