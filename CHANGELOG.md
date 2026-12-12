@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.18.2] - 2026-12-12
+
 ### Upgrade
 
 - An agent that uses all its `max_iterations` while the model is still calling tools now fails with `MaxIterationsExceededError`, as it does in the TypeScript and Go SDKs. It used to return the last message as its output, usually a tool's raw result, as if it were the agent's answer. Catch `MaxIterationsExceededError` (an `ExecutionError`), or raise `max_iterations`, where a run needs more rounds of tool calls. An app that read `result.tool_calls` after such a run gets the error instead.
@@ -25,6 +27,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Changed
 
 - A durable model call now tells the runtime the most it can cost: its provider and model, the output-token limit it sends (your `max_tokens`, else the limit the SDK sends that model by default, else none), and the UTF-8 size of the messages, system prompt and tool schemas it sends. On a run with a cost cap, the runtime reserves that before the call runs, and the call then sends the provider the output limit the runtime reserved. A run without a cap, or a runtime without cost caps, runs the call as before.
+- Requires `agnt5-sdk-core` 0.6.1, for model call bounds and spend receipts, the runtime's timer limits as typed errors, and the `resume_state_by_reference_v1` capability, which the worker now advertises.
 - A durable model call that fails after its provider reported usage now sends that usage with the failure, so the run's spend counts what the provider billed. That covers a stream that breaks after its final usage arrived, and a provider error that carries usage. A failure with no reported usage sends none, as before.
 - An agent's registration includes the largest output one of its calls can ask for, its `max_tokens` or else the SDK's default for its model, so the runtime can set the agent's default run cost cap. It isn't an argument, and nothing changes for an agent's code.
 - A timer is due at least a minute after it is set: the runtime moves a shorter delay up to a minute, and the returned `Timer.due_at` shows the moved time. The built-in `schedule_followup` tool's `due_in_seconds` now reports when the timer is due, not the delay asked for.
@@ -51,7 +54,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - A hosted agent run that handed off to another agent names that agent as `handoff_to` in its result. The key was always missing.
 - A failed read of an agent's session history at the start of a run raises the read's own error and is retried on the next attempt. It raised `ActivationError` `INVALID_ARGUMENT` instead and left the read open.
 - A workflow that asks with `wait_for_user`, sleeps with `ctx.sleep`, then asks again no longer asks the first question again once the second is answered. The run resumed from the sleep lost the first answer, so the next pause didn't save it.
-- A workflow whose earlier steps returned more than about 175 KB in total no longer fails when it pauses at `wait_for_user` or sleeps, on a runtime that offers resume state by reference: the pause and the sleep leave out the step results the runtime already keeps, and the resumed run replays them from the runtime without running the steps again. This does nothing yet: it takes effect once an `agnt5-sdk-core` release passes the runtime's offer through to the SDK. Until then, and on a runtime without the offer, a pause saves what it does today.
+- A workflow whose earlier steps returned more than about 175 KB in total no longer fails when it pauses at `wait_for_user` or sleeps, on a runtime that offers resume state by reference: the pause and the sleep leave out the step results the runtime already keeps, and the resumed run replays them from the runtime without running the steps again. On a runtime without the offer, a pause saves what it does today.
 
 ## [0.18.1] - 2026-12-11
 
