@@ -360,6 +360,31 @@ async def test_a_call_before_tool_answered_asks_nobody_to_approve_it():
 
 
 @pytest.mark.asyncio
+async def test_a_call_before_tool_refused_asks_nobody_to_approve_it():
+    """The tool won't run, so there is nothing to approve, and the model
+    reads before_tool's error."""
+    probe, published = _record_publication()
+    model = ToolCallingModel("record_publication", '{"title": "Q3 report"}')
+
+    def refuse(callback_context):
+        raise RuntimeError("publishing is frozen")
+
+    agent = Agent(
+        name="publisher",
+        model=model,
+        instructions="Publish.",
+        tools=[probe],
+        before_tool_callback=refuse,
+    )
+
+    result = await agent.run("Publish it", context=_workflow_ctx())
+
+    assert result.output == "done"
+    assert published == []
+    assert "publishing is frozen" in model.shown_to_model()
+
+
+@pytest.mark.asyncio
 async def test_agent_in_the_workflow_body_still_pauses_for_ask_user():
     ctx = _workflow_ctx()
     model = ToolCallingModel("ask_user", '{"question": "Which focus?"}')

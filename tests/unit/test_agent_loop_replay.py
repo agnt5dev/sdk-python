@@ -842,17 +842,23 @@ def recorded_model_usage(hosted):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streams", [True, False], ids=["stream", "generate"])
+@pytest.mark.parametrize(
+    "own_usage",
+    [None, TokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2)],
+    ids=["without usage", "with its own usage"],
+)
 async def test_a_reply_after_model_replaced_records_what_the_provider_billed(
-    hosted, monkeypatch, streams
+    hosted, monkeypatch, streams, own_usage
 ):
     """A callback that rewrites the reply usually builds one without usage.
-    The provider still billed the call, so the record and the reply the
-    agent gets keep the provider's usage."""
+    The provider still billed the call, so the record counts the provider's
+    usage, and the reply the agent gets, which a replay hands back, carries
+    it unless the callback gave the reply usage of its own."""
     if not streams:
         take_generate_path(monkeypatch)
 
     def rewrite(ctx, request, response):
-        return GenerateResponse(text="rewritten")
+        return GenerateResponse(text="rewritten", usage=own_usage)
 
     hosted.plan.reply = lambda n: GenerateResponse(text="draft", usage=BILLED)
     agent = hosted.build(after_model_callback=rewrite)
@@ -862,6 +868,9 @@ async def test_a_reply_after_model_replaced_records_what_the_provider_billed(
     assert result.success, result.error_message
     assert deserialize(result.output_data)["output"] == "rewritten"
     assert recorded_model_usage(hosted) == (7, 3)
+    [model_call] = [c for c in hosted.transport.completions if c["key"].startswith("model:")]
+    reply_usage = deserialize(model_call["output"])["usage"]
+    assert reply_usage["prompt_tokens"] == (own_usage or BILLED).prompt_tokens
 
 
 @pytest.mark.asyncio
