@@ -644,6 +644,57 @@ async def test_an_outage_inside_a_tool_call_that_must_not_rerun_fails_the_run_ag
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["outage in its own call", "activation error"])
+async def test_a_before_tool_that_could_not_be_recorded_is_run_again_next_attempt(
+    hosted, monkeypatch, failure
+):
+    """An error from recording before_tool's work is not its answer for the
+    call: the tool never began, so the next attempt runs before_tool again
+    and the run recovers."""
+
+    @tool(name="lookup")
+    async def lookup(ctx) -> str:
+        """Look something up."""
+        return "found"
+
+    guarding = []
+
+    async def guard(callback_context):
+        guarding.append(1)
+        if failure == "activation error":
+            if len(guarding) == 1:
+                raise ActivationError(
+                    ActivationErrorCode.DURABILITY_UNAVAILABLE, "nested call refused"
+                )
+            return None
+        await lookup.invoke_with_stable_key(
+            callback_context.context, {}, stable_key="guard-1", tool_call_id="guard-1"
+        )
+
+    async def keep_pending_reads(run_id):
+        # Only before_tool's own call begins while before_tool runs.
+        if len(guarding) == 1:
+            guarding.append("outage")
+            raise AgentInstanceError("state unavailable", code="UNAVAILABLE", retryable=True)
+
+    if failure == "outage in its own call":
+        monkeypatch.setattr("agnt5.state.keep_pending_reads", keep_pending_reads)
+    hosted.plan.reply = lambda n: calls_tool(n, "act") if n == 1 else GenerateResponse(text="done")
+    hosted.plan.tool = lambda n: "ok"
+    agent = hosted.build(before_tool_callback=guard)
+
+    failed = await hosted.attempt(agent, 0)
+    assert not failed.success
+    assert hosted.counts["tool"] == 0
+    hosted.transport.expire_lease()
+
+    recovered = await hosted.attempt(agent, 1)
+    assert recovered.success, recovered.error_message
+    assert hosted.counts["tool"] == 1
+    assert tool_messages(hosted.model_inputs[-1]) == ['"ok"']
+
+
+@pytest.mark.asyncio
 async def test_a_replayed_tool_call_shows_the_model_the_result_its_callback_gave(hosted):
     """after_tool decides what the model reads. A replay must not run it again
     and show the model something else."""

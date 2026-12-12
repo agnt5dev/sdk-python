@@ -1528,6 +1528,13 @@ class Agent:
             try:
                 raw_result = await self._maybe_await_callback(before(callback_context))
             except Exception as error:
+                # An error that fails the run, such as an outage in a durable
+                # call before_tool makes, is not before_tool's answer. It
+                # fails the run before the tool's call begins, so the next
+                # attempt runs before_tool again. Kept as the call's answer,
+                # it would fail every attempt, though the tool never ran.
+                if isinstance(error, ToolCannotPauseError) or _fails_the_run(error):
+                    raise
                 refusal = error
             else:
                 answered, answer = self._callback_value(raw_result)
