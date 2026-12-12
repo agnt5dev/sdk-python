@@ -1648,13 +1648,6 @@ impl PyWorker {
                 // This makes the OTel context available when the span is entered
                 execution_span.set_parent(cx.clone());
 
-                // Debug: Check if the OpenTelemetry span has trace_id
-                let otel_span = cx.span();
-                tracing::info!(
-                    "Created execution span with OTel trace_id: {:?}",
-                    otel_span.span_context().trace_id()
-                );
-
                 // Track execution start time for duration metrics
                 let execution_start = std::time::Instant::now();
 
