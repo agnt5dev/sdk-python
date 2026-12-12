@@ -408,15 +408,16 @@ class _AgentCallbacks:
     """What an agent's tool callbacks make of one call, applied inside the
     call's durable record, so a replay returns what they produced."""
 
-    #: Returns before_tool's answer, or runs the handler and gives its result
-    #: to after_tool.
-    around: _Around
-    #: before_tool answered for the call, or raised for it, so the handler
-    #: won't run: the worker asks nobody to approve the call, and no eval
-    #: fault stands in for the tool failing. The platform's tool policy, if
-    #: it decides the run's approvals, still holds the call by the tool's
-    #: registered confirmation; the handler doesn't run either way.
-    answered: bool = False
+    #: Runs the handler and gives its result to after_tool.
+    around: Optional[_Around] = None
+    #: Set when before_tool answered for the call, or raised for it: returns
+    #: that answer or raises that error, and the handler doesn't run. So the
+    #: call takes none of the steps that stand in for running the tool: the
+    #: worker asks nobody to approve it, and no eval fault or cached result
+    #: replaces the answer. The platform's tool policy, if it decides the
+    #: run's approvals, still holds the call by the tool's registered
+    #: confirmation; the handler doesn't run either way.
+    decided: Optional[Callable[[], Awaitable[Any]]] = None
 
 
 class Tool:
@@ -558,7 +559,9 @@ class Tool:
     ) -> Any:
         # A call the agent's before_tool answered won't run, so there is
         # nothing for a person to approve.
-        confirmation = self.confirmation and not (callbacks is not None and callbacks.answered)
+        confirmation = self.confirmation and not (
+            callbacks is not None and callbacks.decided is not None
+        )
 
         def execute(requires_confirmation: bool = False) -> Awaitable[Any]:
             return self._invoke(
@@ -735,11 +738,13 @@ class Tool:
                 tool_name=self.name,
             )
 
-        # An eval's injected fault stands in for the tool failing, so a call
-        # the agent's before_tool answered, which won't run the tool, neither
-        # faults nor uses up a fault meant for a call that runs.
-        answered = callbacks is not None and callbacks.answered
-        injected_fault = None if answered else _consume_eval_tool_fault(ctx, self.name)
+        if callbacks is not None and callbacks.decided is not None:
+            # The agent's before_tool decided the call, so the tool doesn't
+            # run, and nothing that stands in for running it, such as an
+            # eval's injected fault or a cached result, replaces the answer.
+            return await callbacks.decided()
+
+        injected_fault = _consume_eval_tool_fault(ctx, self.name)
         if injected_fault:
             raise RuntimeError(injected_fault)
 
@@ -780,7 +785,7 @@ class Tool:
                     },
                 ) as span:
                     # Handler is already async (validated in tool() decorator)
-                    if callbacks is not None:
+                    if callbacks is not None and callbacks.around is not None:
                         result = await callbacks.around(lambda: self.handler(ctx, **kwargs))
                     else:
                         result = await self.handler(ctx, **kwargs)
@@ -831,7 +836,7 @@ class Tool:
         # record is written doesn't fail the run for good.
         recovery_policy = (
             ActivationRecoveryPolicy.IDEMPOTENT_RETRY
-            if callbacks is not None and callbacks.answered
+            if callbacks is not None and callbacks.decided is not None
             else self.recovery_policy
         )
         request = activation_request_from_context(

@@ -1534,13 +1534,12 @@ class Agent:
             else:
                 answered, answer = self._callback_value(raw_result)
 
-        decided = answered or refusal is not None
-
-        async def around(run_tool):
+        async def decision():
             if refusal is not None:
                 raise refusal
-            if answered:
-                return answer
+            return answer
+
+        async def around(run_tool):
             result = await run_tool()
             if after is not None:
                 raw_result = await self._maybe_await_callback(after(callback_context, result))
@@ -1548,6 +1547,13 @@ class Agent:
                 if has_value:
                     return value
             return result
+
+        if answered or refusal is not None:
+            callbacks: Optional[_AgentCallbacks] = _AgentCallbacks(decided=decision)
+        elif after is not None:
+            callbacks = _AgentCallbacks(around=around)
+        else:
+            callbacks = None
 
         # A durable tool, and any agent it hands off to, is shown under the
         # iteration that called it.
@@ -1558,11 +1564,7 @@ class Agent:
                 stable_key=callback_context.tool_call_id or None,
                 tool_call_id=callback_context.tool_call_id or None,
                 iteration=callback_context.iteration,
-                _callbacks=(
-                    _AgentCallbacks(around, answered=decided)
-                    if decided or after is not None
-                    else None
-                ),
+                _callbacks=callbacks,
             )
 
     async def _run_core(
