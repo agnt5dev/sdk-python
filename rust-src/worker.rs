@@ -1439,23 +1439,6 @@ impl PyWorker {
         runtime_message: RuntimeMessage,
         tx: agnt5_sdk_core::flume::Sender<ServiceMessage>,
     ) -> Result<Option<ServiceMessage>, agnt5_sdk_core::error::SdkError> {
-        // Get the Python handler by cloning it properly
-        let handler = {
-            let handler_guard = handler_arc.lock().map_err(|e| {
-                let err_msg = format!("Failed to lock message handler: {}", e);
-                log::error!("{}", err_msg);
-                agnt5_sdk_core::error::SdkError::Other(anyhow::anyhow!(err_msg))
-            })?;
-
-            if let Some(handler) = handler_guard.as_ref() {
-                Python::attach(|py| handler.clone_ref(py))
-            } else {
-                log::error!("No message handler set");
-                return Err(agnt5_sdk_core::error::SdkError::Other(anyhow::anyhow!(
-                    "No message handler set"
-                )));
-            }
-        };
 
         // Handle the message based on type
         match runtime_message.message_data {
@@ -1663,28 +1646,42 @@ impl PyWorker {
                 //
                 // Use async move block and instrument it with the span to propagate trace context
                 let result = async move {
-                    // Get TaskLocals with the shared event loop
-                    let task_locals: TaskLocals = Python::attach(|_py| -> Result<_, agnt5_sdk_core::error::SdkError> {
-                        let guard = event_loop_locals_arc.lock().map_err(|e| {
-                            let err_msg = format!("Failed to lock event loop locals: {}", e);
-                            log::error!("{}", err_msg);
-                            agnt5_sdk_core::error::SdkError::Other(anyhow::anyhow!(err_msg))
-                        })?;
-
-                        Ok(guard.as_ref().ok_or_else(|| {
-                            let err_msg = "Event loop not initialized. Call set_event_loop() first.";
-                            log::error!("{}", err_msg);
-                            agnt5_sdk_core::error::SdkError::Other(anyhow::anyhow!(err_msg))
-                        })?.clone())
-                    })?;
-
-                    // Call Python handler and execute on shared event loop
+                    // Call Python handler and execute on shared event loop. One
+                    // GIL hand-off takes the handler, the event loop's locals and
+                    // starts the run: each hand-off from a Tokio thread costs a
+                    // GIL acquisition, which convoys under load.
                     let rust_future = Python::attach(|py| -> Result<_, agnt5_sdk_core::error::SdkError> {
                         let to_sdk_error = |what: &str, e: PyErr| {
                             let err_msg = format!("{}: {}", what, e);
                             log::error!("{}", err_msg);
                             agnt5_sdk_core::error::SdkError::Other(anyhow::anyhow!(err_msg))
                         };
+                        let lock_error = |what: &str| {
+                            let err_msg = format!("Failed to lock {}", what);
+                            log::error!("{}", err_msg);
+                            agnt5_sdk_core::error::SdkError::Other(anyhow::anyhow!(err_msg))
+                        };
+                        let handler = handler_arc
+                            .lock()
+                            .map_err(|_| lock_error("message handler"))?
+                            .as_ref()
+                            .map(|handler| handler.clone_ref(py))
+                            .ok_or_else(|| {
+                                log::error!("No message handler set");
+                                agnt5_sdk_core::error::SdkError::Other(anyhow::anyhow!(
+                                    "No message handler set"
+                                ))
+                            })?;
+                        let task_locals: TaskLocals = event_loop_locals_arc
+                            .lock()
+                            .map_err(|_| lock_error("event loop locals"))?
+                            .as_ref()
+                            .ok_or_else(|| {
+                                let err_msg = "Event loop not initialized. Call set_event_loop() first.";
+                                log::error!("{}", err_msg);
+                                agnt5_sdk_core::error::SdkError::Other(anyhow::anyhow!(err_msg))
+                            })?
+                            .clone();
 
                         // Inside this instrumented block the python_component_execution span
                         // is current. Hand its trace headers to the run so LLM spans become
@@ -1729,7 +1726,7 @@ impl PyWorker {
                             return Ok(futures::future::Either::Left(std::future::ready(Ok(py_result.unbind()))));
                         }
 
-                        let locals = task_locals.clone().with_context(run_context);
+                        let locals = task_locals.with_context(run_context);
                         let future = into_future_with_locals(&locals, py_result)
                             .map_err(|e| to_sdk_error("Failed to convert Python awaitable to Rust Future", e))?;
                         Ok(futures::future::Either::Right(future))
@@ -1757,34 +1754,39 @@ impl PyWorker {
                             return Ok(None);
                         }
 
-                        // Try to extract as list first (legacy streaming case - kept for backward compatibility)
-                        if let Ok(py_list) = py_result.extract::<Vec<PyExecuteComponentResponse>>()
-                        {
-                            // Send each response via tx
-                            for py_response in py_list.into_iter() {
-                                // Convert to Rust types
-                                let rust_response: DispatchComponentResponse = py_response.into();
+                        // A list is the legacy streaming case, kept for backward
+                        // compatibility. Check the type rather than trying the list
+                        // conversion first: nearly every run returns one response,
+                        // and a failed conversion builds a Python exception.
+                        if !py_result.is_instance_of::<PyExecuteComponentResponse>() {
+                            if let Ok(py_list) = py_result.extract::<Vec<PyExecuteComponentResponse>>()
+                            {
+                                // Send each response via tx
+                                for py_response in py_list.into_iter() {
+                                    // Convert to Rust types
+                                    let rust_response: DispatchComponentResponse = py_response.into();
 
-                                // Create ServiceMessage
-                                let service_message = ServiceMessage {
-                                            worker_id: worker_id.clone(),
-                                            metadata: std::collections::HashMap::new(),
-                                            message_type: Some(
-                                                agnt5_sdk_core::pb::service_message::MessageType::FunctionResponse(rust_response)
-                                            ),
-                                        };
+                                    // Create ServiceMessage
+                                    let service_message = ServiceMessage {
+                                                worker_id: worker_id.clone(),
+                                                metadata: std::collections::HashMap::new(),
+                                                message_type: Some(
+                                                    agnt5_sdk_core::pb::service_message::MessageType::FunctionResponse(rust_response)
+                                                ),
+                                            };
 
-                                // Send via channel (blocking send)
-                                if let Err(e) = tx_clone.send(service_message) {
-                                    log::error!("Failed to send streaming chunk: {}", e);
-                                    return Err(agnt5_sdk_core::error::SdkError::Other(
-                                        anyhow::anyhow!("Failed to send streaming chunk: {}", e),
-                                    ));
+                                    // Send via channel (blocking send)
+                                    if let Err(e) = tx_clone.send(service_message) {
+                                        log::error!("Failed to send streaming chunk: {}", e);
+                                        return Err(agnt5_sdk_core::error::SdkError::Other(
+                                            anyhow::anyhow!("Failed to send streaming chunk: {}", e),
+                                        ));
+                                    }
                                 }
-                            }
 
-                            // Return None to indicate we handled sending ourselves
-                            return Ok(None);
+                                // Return None to indicate we handled sending ourselves
+                                return Ok(None);
+                            }
                         }
 
                         // Not a list, try single response (non-streaming case)
