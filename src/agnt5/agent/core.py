@@ -45,7 +45,6 @@ from ..callbacks import (
 from ..context import Context, get_current_context, set_current_context
 from ..events import Event
 from ..exceptions import (
-    ActivationError,
     AgentInstanceError,
     ChildAgentDepthError,
     ConfigurationError,
@@ -54,6 +53,7 @@ from ..exceptions import (
     ToolCannotPauseError,
     WaitingForUserInputException,
     _ApprovalPending,
+    _fails_the_run,
     _RecordedError,
 )
 from ..lm import (
@@ -324,23 +324,6 @@ def _runs_own_instance(ctx: Any, name: str) -> bool:
             root = root.parent_context
         run_agent = getattr(root, "_agent_name", None)
     return run_agent == name
-
-
-def _fails_the_run(error: Exception) -> bool:
-    """Whether a tool call's error ends the run instead of going to the model.
-
-    A tool's own error is a result the model can act on. An error from
-    recording the call is not: the call may have run, or this worker may no
-    longer own the run, so the model must not be told the tool failed and
-    asked to carry on.
-    """
-
-    return (
-        isinstance(error, ActivationError)
-        or bool(getattr(error, "_agnt5_checkpoint_failure", False))
-        # A replay of a call whose error failed the run the first time.
-        or bool(getattr(error, "_agnt5_fails_run", False))
-    )
 
 
 def _child_result(result: AgentResult) -> Dict[str, Any]:
@@ -1533,7 +1516,7 @@ class Agent:
                 # fails the run before the tool's call begins, so the next
                 # attempt runs before_tool again. Kept as the call's answer,
                 # it would fail every attempt, though the tool never ran.
-                if isinstance(error, ToolCannotPauseError) or _fails_the_run(error):
+                if _fails_the_run(error):
                     raise
                 refusal = error
             else:

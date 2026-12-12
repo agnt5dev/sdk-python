@@ -21,14 +21,17 @@ from .exceptions import (
     ActivationErrorCode,
     ApprovalExpiredError,
     ApprovalRejectedError,
-    ExecutionError,
     RunCostCapError,
     ToolCannotPauseError,
     ToolPolicyError,
     UnpricedModelError,
     _ApprovalPending,
+    _fails_the_run,
+    _is_checkpoint_failure,
+    _mark_checkpoint_failure,
     _ModelInputError,
     _RecordedError,
+    _RunFailedEarlierError,
 )
 
 DURABLE_ACTIVATION_V1 = "durable_activation_v1"
@@ -843,7 +846,7 @@ class ActivationClient:
             # The work never started, so this is not its failure. An agent
             # that took it for a tool's error would tell the model the tool
             # failed, and a later attempt would run the tool.
-            error._agnt5_checkpoint_failure = True
+            _mark_checkpoint_failure(error)
             raise
         decision = await self._transport.begin(request)
         if decision.activation_id != expected_id:
@@ -1085,9 +1088,7 @@ class ActivationClient:
                     # the same way on every attempt too.
                     # A failure to record durable state, such as an outage
                     # while a nested call begins, isn't the work's own error.
-                    checkpoint_failure = bool(
-                        getattr(user_error, "_agnt5_checkpoint_failure", False)
-                    )
+                    checkpoint_failure = _is_checkpoint_failure(user_error)
                     retryable = (
                         failure_retryable
                         # The caller acts on this failure, so it must not be
@@ -1114,11 +1115,7 @@ class ActivationClient:
                     # An error that fails the run, not the call, is recorded
                     # under its own code: a replay then fails the run again,
                     # instead of handing it to the caller as the call's result.
-                    run_fatal = failure_is_result and (
-                        isinstance(user_error, ToolCannotPauseError)
-                        or checkpoint_failure
-                        or bool(getattr(user_error, "_agnt5_fails_run", False))
-                    )
+                    run_fatal = failure_is_result and _fails_the_run(user_error)
                     failed_latency_ms = latency_ms()
                     usage = failure_usage(user_error) if failure_usage is not None else None
                     if usage is not None:
@@ -1541,7 +1538,9 @@ RUN_COST_CAP = "run_cost_cap"
 UNPRICED_MODEL = "unpriced_model"
 
 
-def _recorded_run_failure(request: BeginActivationRequest, decision: ActivationDecision) -> ExecutionError:
+def _recorded_run_failure(
+    request: BeginActivationRequest, decision: ActivationDecision
+) -> _RunFailedEarlierError:
     """The error for work whose earlier attempt failed the run, raised on replay.
 
     The work isn't run again. The error names it and the error it first
@@ -1571,17 +1570,15 @@ def _recorded_run_failure(request: BeginActivationRequest, decision: ActivationD
     name = request.display_name or request.stable_key
     # The tool's name alone doesn't say which of its calls failed, so name the
     # call's record too, for on-call to open.
-    error = ExecutionError(
+    # An agent fails the run with it, as it did with the first error.
+    return _RunFailedEarlierError(
         f"'{name}' failed the run on an earlier attempt: {cause} "
         f"(call {request.stable_key}, activation {decision.activation_id}, "
-        f"attempt {decision.attempt})"
+        f"attempt {decision.attempt})",
+        error_type=error_type,
+        activation_id=decision.activation_id,
+        attempt=decision.attempt,
     )
-    error.error_type = error_type
-    error.activation_id = decision.activation_id
-    error.attempt = decision.attempt
-    # An agent fails the run with it, as it did with the first error.
-    error._agnt5_fails_run = True
-    return error
 
 
 def _cost_cap_refusal(decision: ActivationDecision) -> RunCostCapError | UnpricedModelError | None:

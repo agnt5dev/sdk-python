@@ -37,6 +37,7 @@ from typing import Any, ClassVar, Optional, Union
 from edwh_uuid7 import uuid7
 
 from agnt5._serialization import serialize
+from agnt5.exceptions import _mark_checkpoint_failure
 
 logger = logging.getLogger(__name__)
 
@@ -788,7 +789,7 @@ class EventEmitter:
         except Exception as error:
             # Tool error recovery must not treat failed persistence as a user
             # tool failure. Preserve the original exception type and identity.
-            setattr(error, "_agnt5_checkpoint_failure", True)
+            _mark_checkpoint_failure(error)
             raise
         return envelope
 
