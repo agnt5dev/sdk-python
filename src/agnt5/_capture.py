@@ -119,14 +119,19 @@ class SpanPayloadPolicy:
             raise TypeError("span_payload_redactor must be callable")
         self._redactor = redactor
 
+    @staticmethod
+    def captures() -> bool:
+        """Whether capture, as configured now, can record any payload."""
+        return bool(
+            _span_byte_limit()
+            and os.getenv("AGNT5_CAPTURE", "").strip().lower() not in _OFF_VALUES
+            and content_capture_mode() != "metadata-only"
+        )
+
     def capture(self, value: Any) -> tuple[str, bool] | None:
-        limit = _span_byte_limit()
-        if (
-            not limit
-            or os.getenv("AGNT5_CAPTURE", "").strip().lower() in _OFF_VALUES
-            or content_capture_mode() == "metadata-only"
-        ):
+        if not self.captures():
             return None
+        limit = _span_byte_limit()
         try:
             copied = _copy_payload(value)
             if self._redactor is not None:

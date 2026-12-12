@@ -205,6 +205,12 @@ fn span_payload_attributes(
     if max_bytes == 0 {
         return attributes;
     }
+    // A worker that captures no payloads installs no policy. Check that
+    // before taking the GIL and copying the payload into Python, which every
+    // run otherwise did twice for nothing.
+    if capture.lock().map_or(true, |policy| policy.is_none()) {
+        return attributes;
+    }
     let preview = Python::attach(|py| -> Option<(String, bool)> {
         let callback = capture.lock().ok()?.as_ref()?.clone_ref(py);
         callback

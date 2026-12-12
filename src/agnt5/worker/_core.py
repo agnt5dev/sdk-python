@@ -343,7 +343,11 @@ class Worker(ExecutorMixin):
             max_concurrency=max_concurrency,
         )
         self._rust_worker = self._PyWorker(self._rust_config)
-        self._rust_worker.set_span_payload_capture(self._span_payload_policy.capture)
+        # Capture is configured by the environment, which a worker reads once,
+        # here. A worker that captures nothing installs no policy, so its runs
+        # never call into Python for span payloads.
+        if self._span_payload_policy.captures():
+            self._rust_worker.set_span_payload_capture(self._span_payload_policy.capture)
         self._activation_client = None
         if self._PyActivationClient is not None:
             from ..activation import ActivationClient, NativeActivationTransport
