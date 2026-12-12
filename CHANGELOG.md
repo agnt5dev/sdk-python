@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.18.3] - 2026-12-12
+
 ### Upgrade
 
 - An agent's `before_tool` runs before the tool call begins, on every attempt of the run and every replay, not once per recorded call as in 0.18.2. Make anything it does besides changing the arguments or answering, such as writing an audit entry or sending a notification, safe to repeat. It must change the arguments, and decide whether to answer, the same way each time: a durable run whose `before_tool` answers or raises for a call on one attempt and not on a later one fails with `NON_DETERMINISTIC_REPLAY`.
