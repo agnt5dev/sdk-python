@@ -1241,7 +1241,15 @@ class Worker(ExecutorMixin):
             self._install_span_payload_capture()
             self._rust_worker.initialize()
 
-            await self._rust_worker.run()
+            # sdk-core grows the worker's slots past its base only while the
+            # event loop keeps up, so tell it how late the loop runs.
+            from ._lag import report_event_loop_lag
+
+            lag_probe = loop.create_task(report_event_loop_lag(self._rust_worker.report_runtime_lag))
+            try:
+                await self._rust_worker.run()
+            finally:
+                lag_probe.cancel()
 
         except asyncio.CancelledError:
             pass

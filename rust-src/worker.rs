@@ -7,6 +7,7 @@ use agnt5_sdk_core::pb::{
     DispatchComponentRequest, DispatchComponentResponse, RuntimeMessage, ServiceMessage,
 };
 use agnt5_sdk_core::worker::{Worker, WorkerConfig};
+use agnt5_sdk_core::RuntimeLagReporter;
 use anyhow;
 use opentelemetry::global;
 use opentelemetry::trace::{Span, TraceContextExt};
@@ -354,6 +355,10 @@ pub struct PyWorker {
     event_loop_locals: Arc<Mutex<Option<TaskLocals>>>,
     // Entity state manager for database persistence
     entity_state_manager: Arc<AsyncMutex<Option<Arc<EntityStateManager>>>>,
+    /// Takes the event loop's lag to sdk-core, which grows the worker's slots
+    /// past its base only while the loop keeps up. Set when the worker is
+    /// initialized.
+    lag_reporter: Arc<std::sync::OnceLock<RuntimeLagReporter>>,
 }
 
 #[pymethods]
@@ -372,7 +377,18 @@ impl PyWorker {
             service_metadata: Arc::new(Mutex::new(HashMap::new())),
             event_loop_locals: Arc::new(Mutex::new(None)),
             entity_state_manager: Arc::new(AsyncMutex::new(None)),
+            lag_reporter: Arc::new(std::sync::OnceLock::new()),
         })
+    }
+
+    /// Report how late the event loop ran a callback it had scheduled, in
+    /// seconds. sdk-core adds slots above the worker's base limit only while
+    /// this stays low. Before the worker is initialized it does nothing.
+    fn report_runtime_lag(&self, seconds: f64) {
+        if let Some(reporter) = self.lag_reporter.get() {
+            let seconds = if seconds.is_finite() { seconds.max(0.0) } else { 0.0 };
+            reporter.report(std::time::Duration::from_secs_f64(seconds));
+        }
     }
 
     fn set_span_payload_capture(&self, capture: Py<PyAny>) -> PyResult<()> {
@@ -1241,6 +1257,7 @@ impl PyWorker {
         // This replaces separate span and log export queues with a single unified queue
         set_journal_queue(worker.journal_queue());
         log::debug!("Global unified journal event queue configured");
+        let _ = self.lag_reporter.set(worker.runtime_lag_reporter());
 
         let mut worker_guard = self.worker.lock().map_err(|e| {
             let err_msg = format!("Failed to lock worker: {}", e);
