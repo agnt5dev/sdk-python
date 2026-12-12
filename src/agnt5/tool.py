@@ -412,8 +412,10 @@ class _AgentCallbacks:
     #: to after_tool.
     around: _Around
     #: before_tool answered for the call, or raised for it, so the handler
-    #: won't run: nobody is asked to approve the call, and no eval fault
-    #: stands in for the tool failing.
+    #: won't run: the worker asks nobody to approve the call, and no eval
+    #: fault stands in for the tool failing. The platform's tool policy, if
+    #: it decides the run's approvals, still holds the call by the tool's
+    #: registered confirmation; the handler doesn't run either way.
     answered: bool = False
 
 
