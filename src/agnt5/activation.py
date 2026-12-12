@@ -1053,10 +1053,12 @@ class ActivationClient:
                 if decision.kind is ActivationDecisionKind.APPROVAL_REQUIRED:
                     # The call never started: nothing to complete or fail.
                     raise _ApprovalPending((decision.request_id,), tool=request.display_name)
+                # Any call can record a failure that failed the run, such as
+                # an outage it won't retry: a replay fails the run again.
+                run_failure = _recorded_run_failure(request, decision)
+                if run_failure is not None:
+                    raise run_failure
                 if failure_is_result:
-                    run_failure = _recorded_run_failure(request, decision)
-                    if run_failure is not None:
-                        raise run_failure
                     recorded = _recorded_failure(decision, failure_error_code)
                     if recorded is not None:
                         raise recorded
@@ -1101,6 +1103,9 @@ class ActivationClient:
                                 _ModelInputError,
                                 RunCostCapError,
                                 UnpricedModelError,
+                                # A replay of work that failed the run fails
+                                # the same way on every attempt.
+                                _RunFailedEarlierError,
                             ),
                         )
                         and (max_attempts is None or decision.attempt < max_attempts)
@@ -1113,7 +1118,16 @@ class ActivationClient:
                     # An error that fails the run, not the call, is recorded
                     # under its own code: a replay then fails the run again,
                     # instead of handing it to the caller as the call's result.
-                    run_fatal = failure_is_result and _fails_the_run(user_error)
+                    # Any call records an outage it won't retry, or a replay
+                    # of a run failure, this way: a caller that is retried
+                    # replays it as a run failure and settles, instead of
+                    # reading an unknown outcome that leaves its own record
+                    # open and runs it again on every attempt.
+                    run_fatal = (
+                        (checkpoint_failure and not retryable)
+                        or isinstance(user_error, _RunFailedEarlierError)
+                        or (failure_is_result and _fails_the_run(user_error))
+                    )
                     failed_latency_ms = latency_ms()
                     usage = failure_usage(user_error) if failure_usage is not None else None
                     if usage is not None:

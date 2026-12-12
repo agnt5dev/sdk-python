@@ -695,8 +695,9 @@ async def test_a_before_tool_that_could_not_be_recorded_is_run_again_next_attemp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("calls_mid", ["as the model's", "directly", "through a retried call"])
 async def test_a_call_two_levels_up_from_an_outage_fails_the_run_on_every_attempt(
-    hosted, monkeypatch
+    hosted, monkeypatch, calls_mid
 ):
     """``act`` is safe to retry, but the call it makes, ``mid``, is not, and
     an outage inside ``mid`` fails the run. A retried ``act`` replays ``mid``'s
@@ -713,33 +714,50 @@ async def test_a_call_two_levels_up_from_an_outage_fails_the_run_on_every_attemp
         """Do the part that must not run twice."""
         return await leaf.invoke_with_stable_key(ctx, {}, stable_key="leaf-1", tool_call_id="leaf-1")
 
+    @tool(name="wrap", recovery_policy="idempotent_retry")
+    async def wrap(ctx) -> str:
+        """Prepare, then do the part that must not run twice."""
+        return await mid(ctx)
+
     @tool(name="act", recovery_policy="idempotent_retry")
     async def act(ctx, x: str) -> str:
         """Do one thing."""
         hosted.counts["tool"] += 1
+        if calls_mid == "directly":
+            return await mid(ctx)
+        if calls_mid == "through a retried call":
+            return await wrap(ctx)
         return await mid.invoke_with_stable_key(ctx, {}, stable_key="mid-1", tool_call_id="mid-1")
 
     flushes = []
 
     async def keep_pending_reads(run_id):
-        # While ``act`` first runs, ``mid`` begins, then ``leaf``.
+        # While ``act`` first runs, ``wrap`` (if called) begins, then ``mid``,
+        # then ``leaf``.
         if hosted.counts["tool"] == 1:
             flushes.append(run_id)
-            if len(flushes) == 2:
+            if len(flushes) == (3 if calls_mid == "through a retried call" else 2):
                 raise AgentInstanceError("state unavailable", code="UNAVAILABLE", retryable=True)
 
     monkeypatch.setattr("agnt5.state.keep_pending_reads", keep_pending_reads)
     hosted.plan.reply = lambda n: calls_tool(n, "act") if n == 1 else GenerateResponse(text="done")
     agent = hosted.build(tools=[act])
 
-    results = [await hosted.attempt(agent, n) for n in range(3)]
+    results = []
+    for n in range(4):
+        results.append(await hosted.attempt(agent, n))
+        # A record left open is found lost once its lease runs out.
+        hosted.transport.expire_lease()
 
-    assert [r.success for r in results] == [False, False, False]
+    assert [r.success for r in results] == [False] * 4
+    # ``act`` runs again once, for the outage, then its record settles.
     assert hosted.counts == {"model": 1, "tool": 2}
+    [act_state] = [s for s in hosted.transport.activations.values() if s["key"].startswith("tool:act:")]
+    assert act_state["status"] != "ACTIVE"
     # Each replay names the outage and the record it was first recorded in,
     # not the replay of it in the call above.
     [mid_record] = [
-        aid for aid, state in hosted.transport.activations.items() if state["key"] == "tool:mid:mid-1"
+        aid for aid, state in hosted.transport.activations.items() if state["key"].startswith("tool:mid:")
     ]
     for replayed in results[1:]:
         assert "_RunFailedEarlierError" not in replayed.error_message
