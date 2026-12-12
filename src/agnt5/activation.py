@@ -1563,8 +1563,22 @@ def _recorded_run_failure(request: BeginActivationRequest, decision: ActivationD
         cause = f"{error_type}: {message}" if error_type else message
     else:
         cause = "an error that could not be read back"
+        logging.getLogger(__name__).warning(
+            "activation %s recorded a failure that failed the run, but its error could "
+            "not be read back; the run fails again without it",
+            decision.activation_id,
+        )
     name = request.display_name or request.stable_key
-    error = ExecutionError(f"'{name}' failed the run on an earlier attempt: {cause}")
+    # The tool's name alone doesn't say which of its calls failed, so name the
+    # call's record too, for on-call to open.
+    error = ExecutionError(
+        f"'{name}' failed the run on an earlier attempt: {cause} "
+        f"(call {request.stable_key}, activation {decision.activation_id}, "
+        f"attempt {decision.attempt})"
+    )
+    error.error_type = error_type
+    error.activation_id = decision.activation_id
+    error.attempt = decision.attempt
     # An agent fails the run with it, as it did with the first error.
     error._agnt5_fails_run = True
     return error

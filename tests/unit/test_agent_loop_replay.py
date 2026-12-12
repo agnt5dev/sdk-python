@@ -1000,9 +1000,16 @@ async def test_a_replayed_run_fails_again_on_a_tool_that_could_not_pause(hosted)
     assert not first.success
     assert not second.success
     assert hosted.counts == {"model": 1, "tool": 1}
-    # The replay names the tool and the error it first failed with.
-    assert "act" in second.error_message
-    assert "ToolCannotPauseError: act needs a person" in second.error_message
+    # The replay names the tool, the error it first failed with, and the
+    # call's record.
+    assert (
+        "'act' failed the run on an earlier attempt: ToolCannotPauseError: act needs a person"
+        in second.error_message
+    )
+    [record] = [
+        aid for aid, state in hosted.transport.activations.items() if state["key"] == "tool:act:call-1"
+    ]
+    assert f"(call tool:act:call-1, activation {record}, attempt 1)" in second.error_message
     assert "UNKNOWN_OUTCOME" not in second.error_message
 
 

@@ -395,3 +395,43 @@ async def test_native_transport_forwards_display_fields_and_failure_latency():
             latency_ms=17,
         )
     assert native.fail_args[-1] == 17
+
+
+def test_a_replayed_run_failure_whose_error_cannot_be_read_names_its_record(caplog):
+    """The run still fails again, and the warning and the error point
+    on-call at the record whose error data is bad."""
+    from agnt5.activation import RUN_FATAL_ERROR_CODE, _recorded_run_failure
+
+    decision = ActivationDecision(
+        kind=ActivationDecisionKind.UNKNOWN_OUTCOME,
+        activation_id="actv1_bad",
+        attempt=2,
+        accepted_journal_offset=1,
+        error_code=RUN_FATAL_ERROR_CODE,
+        error_data=b"not json",
+    )
+
+    with caplog.at_level("WARNING", logger="agnt5.activation"):
+        error = _recorded_run_failure(activation_request(), decision)
+
+    assert "an error that could not be read back" in str(error)
+    assert "activation actv1_bad, attempt 2" in str(error)
+    assert (error.activation_id, error.attempt, error.error_type) == ("actv1_bad", 2, "")
+    assert "actv1_bad" in caplog.text
+
+
+def test_a_replayed_run_failure_keeps_the_type_it_first_failed_with():
+    from agnt5.activation import RUN_FATAL_ERROR_CODE, _recorded_run_failure
+
+    decision = ActivationDecision(
+        kind=ActivationDecisionKind.UNKNOWN_OUTCOME,
+        activation_id="actv1_ok",
+        attempt=1,
+        accepted_journal_offset=1,
+        error_code=RUN_FATAL_ERROR_CODE,
+        error_data=json.dumps({"message": "needs a person", "type": "ToolCannotPauseError"}).encode(),
+    )
+
+    error = _recorded_run_failure(activation_request(), decision)
+
+    assert error.error_type == "ToolCannotPauseError"
