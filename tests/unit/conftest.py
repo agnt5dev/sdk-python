@@ -30,6 +30,10 @@ class FakePyWorker:
     def set_span_payload_capture(self, capture):
         self.span_payload_capture = capture
 
+    def report_runtime_lag(self, seconds: float) -> None:
+        self.lag_reports = getattr(self, "lag_reports", [])
+        self.lag_reports.append(seconds)
+
 
 class FakePyActivationClient:
     def __init__(self, endpoint: str | None = None, worker: FakePyWorker | None = None) -> None:
