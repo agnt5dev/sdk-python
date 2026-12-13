@@ -358,7 +358,7 @@ pub struct PyWorker {
     /// Takes the event loop's lag to sdk-core, which grows the worker's slots
     /// past its base only while the loop keeps up. Set when the worker is
     /// initialized.
-    lag_reporter: Arc<std::sync::OnceLock<RuntimeLagReporter>>,
+    lag_reporter: std::sync::Mutex<Option<RuntimeLagReporter>>,
 }
 
 #[pymethods]
@@ -377,17 +377,20 @@ impl PyWorker {
             service_metadata: Arc::new(Mutex::new(HashMap::new())),
             event_loop_locals: Arc::new(Mutex::new(None)),
             entity_state_manager: Arc::new(AsyncMutex::new(None)),
-            lag_reporter: Arc::new(std::sync::OnceLock::new()),
+            lag_reporter: std::sync::Mutex::new(None),
         })
     }
 
-    /// Report how late the event loop ran a callback it had scheduled, in
-    /// seconds. sdk-core adds slots above the worker's base limit only while
-    /// this stays low. Before the worker is initialized it does nothing.
+    /// Report how far behind the worker runs, in seconds. sdk-core adds
+    /// slots above the worker's base limit only while this stays low. Before
+    /// the worker is initialized it does nothing.
     fn report_runtime_lag(&self, seconds: f64) {
-        if let Some(reporter) = self.lag_reporter.get() {
-            let seconds = if seconds.is_finite() { seconds.max(0.0) } else { 0.0 };
-            reporter.report(std::time::Duration::from_secs_f64(seconds));
+        let reporter = match self.lag_reporter.lock() {
+            Ok(reporter) => reporter.clone(),
+            Err(_) => None,
+        };
+        if let Some(reporter) = reporter {
+            reporter.report(lag_duration(seconds));
         }
     }
 
@@ -1257,7 +1260,11 @@ impl PyWorker {
         // This replaces separate span and log export queues with a single unified queue
         set_journal_queue(worker.journal_queue());
         log::debug!("Global unified journal event queue configured");
-        let _ = self.lag_reporter.set(worker.runtime_lag_reporter());
+        // Each initialize() builds a new core worker, so a worker run again
+        // reports to the core worker that is running now.
+        if let Ok(mut reporter) = self.lag_reporter.lock() {
+            *reporter = Some(worker.runtime_lag_reporter());
+        }
 
         let mut worker_guard = self.worker.lock().map_err(|e| {
             let err_msg = format!("Failed to lock worker: {}", e);
@@ -2005,5 +2012,30 @@ impl PyWorker {
                 Ok(None)
             }
         }
+    }
+}
+
+/// A reported lag as a `Duration`. Anything not a number reads as no lag;
+/// a huge or infinite delay reads as an hour, far past any limit, so it
+/// never panics converting.
+fn lag_duration(seconds: f64) -> std::time::Duration {
+    if seconds.is_nan() {
+        return std::time::Duration::ZERO;
+    }
+    std::time::Duration::from_secs_f64(seconds.clamp(0.0, 3600.0))
+}
+
+#[cfg(test)]
+mod lag_duration_tests {
+    use super::lag_duration;
+    use std::time::Duration;
+
+    #[test]
+    fn a_reported_lag_converts_without_panicking() {
+        assert_eq!(lag_duration(0.05), Duration::from_millis(50));
+        assert_eq!(lag_duration(-1.0), Duration::ZERO);
+        assert_eq!(lag_duration(f64::NAN), Duration::ZERO);
+        assert_eq!(lag_duration(f64::INFINITY), Duration::from_secs(3600));
+        assert_eq!(lag_duration(1e30), Duration::from_secs(3600));
     }
 }
