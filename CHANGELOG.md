@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.18.4] - 2026-12-12
+
 ### Changed
 
 - The worker's journal flusher, from sdk-core 0.6.2, sleeps until an event is queued instead of waking every 50 ms, so an idle worker no longer drains an empty queue twenty times a second. The first event after a quiet spell goes out at once, and a finished run's completion no longer waits for the next tick.
