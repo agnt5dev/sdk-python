@@ -343,7 +343,6 @@ class Worker(ExecutorMixin):
             max_concurrency=max_concurrency,
         )
         self._rust_worker = self._PyWorker(self._rust_config)
-        self._rust_worker.set_span_payload_capture(self._span_payload_policy.capture)
         self._activation_client = None
         if self._PyActivationClient is not None:
             from ..activation import ActivationClient, NativeActivationTransport
@@ -1189,6 +1188,17 @@ class Worker(ExecutorMixin):
             )
         return self._activation_client
 
+
+    def _install_span_payload_capture(self) -> None:
+        """Give the native layer the span payload policy, if it can record anything.
+
+        The environment that configures capture is read here, as the worker
+        starts, so a setting made after `Worker()` but before `run()` counts.
+        A worker that captures nothing installs no policy, so its runs never
+        call into Python for span payloads.
+        """
+        if self._span_payload_policy.enabled():
+            self._rust_worker.set_span_payload_capture(self._span_payload_policy.capture)
     async def run(self) -> None:
         """Run the worker (register and start message loop).
 
@@ -1228,6 +1238,7 @@ class Worker(ExecutorMixin):
             # Cooperative cancellation: Rust calls this with a run_id when a
             # CancelExecution arrives, and we cancel the matching asyncio.Task.
             self._rust_worker.set_cancel_handler(self._on_cancel)
+            self._install_span_payload_capture()
             self._rust_worker.initialize()
 
             await self._rust_worker.run()
