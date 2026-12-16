@@ -10,6 +10,7 @@ Tests cover:
 
 import asyncio
 import importlib
+import json
 
 import pytest
 
@@ -1033,6 +1034,102 @@ class TestEvalContext:
 
         assert request.get_tool_call_names() == ["search"]
         assert request.tool_trajectory_matches(["search"], mode="exact") is True
+
+    @staticmethod
+    def _platform_context():
+        """The fields a scorer reads from what the platform sends for a run."""
+
+        def step(index, kind, **fields):
+            empty = {"tool_name": "", "span_id": "", "arguments_ref": "", "error_code": "", "tokens": 0}
+            return {"index": index, "kind": kind, "status": "completed", **empty, **fields}
+
+        return {
+            "schema_version": "agnt5.eval.trace_eval_context.v1",
+            "execution_steps": [
+                step(1, "workflow_step", name="resolve_ticket_0"),
+                step(2, "llm_call", name="openai/gpt-6-luna", tokens=204),
+                step(
+                    3,
+                    "tool_call",
+                    tool_name="lookup_order",
+                    span_id="span-1",
+                    run_id="run-1",
+                    started_at=1797445225464,
+                    ended_at=1797445225471,
+                    duration_ms=7,
+                ),
+                step(4, "tool_call", tool_name="issue_refund", status="failed", error_code="TIMEOUT"),
+                step(5, "tool_call"),
+            ],
+            "features": {"tool_call_count": 2, "total_tokens": 777},
+        }
+
+    def test_scorer_request_reads_trace_eval_context(self):
+        """A deployed scorer gets no trace, only trace_eval_context."""
+        from agnt5.eval.types import ScorerRequest
+
+        request = ScorerRequest(output="result", trace_eval_context=self._platform_context())
+
+        assert request.get_tool_call_names() == ["lookup_order", "issue_refund"]
+        assert request.tool_trajectory_matches(["lookup_order", "issue_refund"], mode="exact") is True
+        assert request.get_total_tokens() == 777
+
+        lookup, refund = request.get_tool_calls()
+        assert (lookup.span_id, lookup.status) == ("span-1", "completed")
+        assert (lookup.started_at, lookup.ended_at) == (1797445225464, 1797445225471)
+        assert lookup.timestamp_ns == 1797445225464000000
+        assert lookup.metadata == {"run_id": "run-1", "duration_ms": 7}
+        assert lookup.arguments is None
+        assert (refund.status, refund.started_at, refund.span_id) == ("failed", None, None)
+        assert refund.metadata == {"error_code": "TIMEOUT"}
+
+    def test_scorer_request_prefers_trace_over_context(self):
+        """Trace events carry arguments, so they win when both are present."""
+        from agnt5.eval.types import ScorerRequest, TraceEvent
+
+        def event(event_type, data):
+            return TraceEvent(event_type=event_type, event_id=event_type, correlation_id="c", data=data)
+
+        request = ScorerRequest(
+            output="result",
+            trace=[
+                event("tool.call.completed", {"tool_name": "search", "arguments": {"q": "x"}}),
+                event("lm.completed", {"total_tokens": 5}),
+            ],
+            trace_eval_context=self._platform_context(),
+        )
+
+        assert [(c.name, c.arguments) for c in request.get_tool_calls()] == [("search", {"q": "x"})]
+        assert request.get_total_tokens() == 5
+
+    @pytest.mark.parametrize(
+        "context",
+        [
+            None,
+            {},
+            [],
+            "text",
+            {"execution_steps": None, "features": None},
+            {"execution_steps": [None, "x", {"kind": "tool_call"}], "features": {"total_tokens": "many"}},
+        ],
+    )
+    def test_scorer_request_tolerates_missing_or_malformed_context(self, context):
+        from agnt5.eval.types import ScorerRequest
+
+        request = ScorerRequest(output="result", trace_eval_context=context)
+        assert request.get_tool_calls() == []
+        assert request.get_total_tokens() == 0
+
+    def test_agent_judge_evidence_lists_context_tool_calls_once(self):
+        """The judge already gets trace_eval_context; a second list reads as repeats."""
+        from agnt5.eval.types import ScorerRequest
+        from agnt5.scorer import _agent_judge_evidence
+
+        request = ScorerRequest(output="result", trace_eval_context=self._platform_context())
+        evidence, sources = _agent_judge_evidence(request, {})
+
+        assert sources == ["trace_eval_context"]
+        assert json.dumps(evidence).count("lookup_order") == 1
 
 
 class TestLlmJudgeHelpers:

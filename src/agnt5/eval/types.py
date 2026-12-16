@@ -142,7 +142,9 @@ class ScorerRequest:
         trace: Execution trace events (optional, for glassbox testing)
         config: Scorer-specific configuration (optional)
         peer_scores: Scores already produced for this item by earlier scorers
-        trace_eval_context: Normalized trace-eval context artifact, when available
+        trace_eval_context: Normalized trace-eval context artifact, when available.
+            The platform sends this, not trace, to a deployed scorer. It names each
+            tool call but leaves out the call's arguments and result.
     """
 
     output: Any
@@ -181,17 +183,24 @@ class ScorerRequest:
         return [e for e in self.trace if e.event_type == event_type]
 
     def get_total_tokens(self) -> int:
-        """Calculate total token usage from trace.
+        """Calculate total token usage from trace, or from trace_eval_context.
 
         Returns:
             Sum of total_tokens from all LLM calls
         """
         lm_calls = self.get_trace_events("lm.completed")
-        return sum(e.data.get("total_tokens", 0) for e in lm_calls)
+        if lm_calls:
+            return sum(e.data.get("total_tokens", 0) for e in lm_calls)
+        return _total_tokens_from_context(self.trace_eval_context)
 
     def get_tool_calls(self) -> List[ToolCall]:
-        """Extract typed tool calls from request journal events."""
-        return extract_tool_calls(self.trace or [])
+        """Extract typed tool calls from trace, or from trace_eval_context.
+
+        Calls read from trace_eval_context have no arguments: the platform
+        leaves them out of what it sends a scorer.
+        """
+        calls = extract_tool_calls(self.trace or [])
+        return calls or _tool_calls_from_context(self.trace_eval_context)
 
     def get_tool_call_names(self) -> List[str]:
         """Return tool names in observed call order."""
@@ -200,6 +209,19 @@ class ScorerRequest:
     def tool_trajectory_matches(self, expected: List[str], mode: str = "exact") -> bool:
         """Compare observed tool-call order to an expected trajectory."""
         return tool_trajectory_matches(self.get_tool_call_names(), expected, mode=mode)
+
+
+_CONTEXT_TOOL_CALL_METADATA = (
+    "run_id",
+    "arguments_ref",
+    "arguments_hash",
+    "result_ref",
+    "result_hash",
+    "duration_ms",
+    "error_code",
+    "error_class",
+    "error_safe",
+)
 
 
 def extract_tool_calls(events: List[TraceEvent]) -> List[ToolCall]:
@@ -224,6 +246,42 @@ def extract_tool_calls(events: List[TraceEvent]) -> List[ToolCall]:
         if "tool" in event.event_type:
             add(_tool_call_from_event(event), event.event_id)
     return calls
+
+
+def _tool_calls_from_context(context: Any) -> List[ToolCall]:
+    """Read the tool calls of a trace-eval context, in the order they ran."""
+    steps = context.get("execution_steps") if isinstance(context, dict) else None
+    calls: List[ToolCall] = []
+    for step in steps if isinstance(steps, list) else []:
+        if not isinstance(step, dict) or step.get("kind") != "tool_call":
+            continue
+        name = _string_or_none(step.get("tool_name"))
+        if name is None:
+            continue
+        # An unset step field is "" or 0, not missing.
+        started_at = _int_or_none(step.get("started_at")) or None
+        metadata = {
+            key: step[key] for key in _CONTEXT_TOOL_CALL_METADATA if step.get(key) not in (None, "")
+        }
+        calls.append(
+            ToolCall(
+                name=name,
+                span_id=_string_or_none(step.get("span_id")),
+                timestamp_ns=started_at * 1_000_000 if started_at else None,
+                started_at=started_at,
+                ended_at=_int_or_none(step.get("ended_at")) or None,
+                status=_string_or_none(step.get("status")),
+                metadata=metadata,
+            )
+        )
+    return calls
+
+
+def _total_tokens_from_context(context: Any) -> int:
+    features = context.get("features") if isinstance(context, dict) else None
+    if not isinstance(features, dict):
+        return 0
+    return _int_or_none(features.get("total_tokens")) or 0
 
 
 def tool_call_names(calls: List[ToolCall]) -> List[str]:

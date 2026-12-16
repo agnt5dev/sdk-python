@@ -28,7 +28,7 @@ from typing import Any, Callable, Dict, List, Optional, TypeVar
 
 from ._context_param import takes_context
 from .context import Context
-from .eval.types import ScorerRequest, ScorerResult
+from .eval.types import ScorerRequest, ScorerResult, extract_tool_calls
 
 T = TypeVar("T")
 
@@ -453,7 +453,9 @@ def _agent_judge_evidence(request: ScorerRequest, config: Dict[str, Any]) -> tup
         evidence["trace"] = _to_jsonable(request.trace)
 
     if _config_bool(config, "include_tool_calls", True):
-        tool_calls = request.get_tool_calls()
+        # From the trace only: trace_eval_context, added above, already lists its
+        # calls, and listing them again would read as duplicate calls.
+        tool_calls = extract_tool_calls(request.trace or [])
         if tool_calls:
             evidence["tool_calls"] = _to_jsonable(tool_calls)
 
