@@ -11,6 +11,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - A pull worker can take more runs at once than `AGNT5_MAX_CONCURRENCY` while it keeps up, which suits agent runs that mostly wait on model and tool calls. The worker measures, four times a second, how late its event loop wakes and how long a task waits for a thread in the default executor, where sync handlers run, and reports the larger delay to sdk-core. sdk-core then raises the limit a few slots at a time, and only while the worker is using the slots it has, up to `AGNT5_CONCURRENCY_CEILING` (at most 100, and never past `AGNT5_MAX_SLOTS`). When the delay reaches `AGNT5_RUNTIME_LAG_LIMIT_MS` (default 50), or reports stop, the limit falls back to `AGNT5_MAX_CONCURRENCY`. Growth is off unless `AGNT5_CONCURRENCY_CEILING` is set, and a `max_concurrency` passed to `Worker` stays a hard limit.
 
+### Fixed
+
+- `ScorerRequest.get_tool_calls()`, `get_tool_call_names()`, `tool_trajectory_matches()` and `get_total_tokens()` now work in a deployed scorer. They read only `request.trace`, which the platform doesn't send, so a scorer saw no tool calls and zero tokens. They now fall back to `request.trace_eval_context`, which it does send. Calls read from there have a name, status and timing, but no arguments, which the platform leaves out.
+
 ## [0.18.4] - 2026-12-12
 
 ### Changed
