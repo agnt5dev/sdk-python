@@ -7,6 +7,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- `ScorerInput(trace=...)` reads `TraceEvent` objects, such as those in `ScorerRequest.trace`. It read only dicts and left out everything else without an error, so `trace_scorer` checked an empty trace and passed limits the run had broken. A trace event that is neither a `TraceEvent` nor a dict now raises `TypeError`. A check that passed only because its events were left out can now fail.
+
 ## [0.18.5] - 2026-12-17
 
 ### Added
