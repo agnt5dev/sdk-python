@@ -272,12 +272,42 @@ AGENT_JUDGE_SYSTEM_PROMPT = (
 )
 
 
+_MODEL_PROVIDER_ALIASES = {"gemini": "google", "hf": "huggingface"}
+
+
+def _canonical_model_provider(provider: str) -> str:
+    provider = provider.strip().lower()
+    return _MODEL_PROVIDER_ALIASES.get(provider, provider)
+
+
+def _is_whole_model_id(provider: str, name: str) -> bool:
+    """Whether ``provider/name`` is itself one of the provider's model IDs.
+
+    Groq has ``groq/compound``. OpenRouter has ``openrouter/auto``, while its
+    other models are all ``vendor/model``.
+    """
+    if provider == "groq":
+        return name.startswith("compound")
+    return provider == "openrouter" and "/" not in name
+
+
 def _judge_model(config: Dict[str, Any]) -> str:
-    provider = str(config.get("provider") or "openai")
-    model = str(config.get("model") or "gpt-4o-mini")
-    if "/" in model and "provider" not in config:
-        return model
-    return f"{provider}/{model}"
+    """A judge's model as ``provider/model``, naming the provider once.
+
+    ``config["model"]`` may already start with its provider, with or without
+    ``config["provider"]`` set. With no provider in either, it's an OpenAI
+    model; a prefix that isn't a provider stays part of the model's name.
+    """
+    from .lm import SUPPORTED_MODEL_PROVIDERS
+
+    provider = _canonical_model_provider(str(config.get("provider") or ""))
+    model = str(config.get("model") or "gpt-4o-mini").strip()
+    prefix, slash, name = model.partition("/")
+    prefix, name = _canonical_model_provider(prefix), name.strip()
+    if slash and name and prefix in SUPPORTED_MODEL_PROVIDERS:
+        if not provider or (prefix == provider and not _is_whole_model_id(provider, name)):
+            return f"{prefix}/{name}"
+    return f"{provider or 'openai'}/{model}"
 
 
 def _judge_temperature(config: Dict[str, Any]) -> float:
@@ -648,12 +678,9 @@ def register_builtin_scorer_handlers() -> None:
             from .eval.types import ScorerResult
 
             config = request.config or {}
-            provider = config.get("provider", "openai")
-            model = config.get("model", "gpt-4o-mini")
-
             llm_config = LLMJudgeConfig(
                 criteria=config.get("criteria", ""),
-                model=f"{provider}/{model}",
+                model=_judge_model(config),
                 prompt_template=config.get("prompt_template"),
                 system_prompt=config.get("system_prompt"),
                 temperature=config.get("temperature", 0.0),
