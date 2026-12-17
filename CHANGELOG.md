@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.18.5] - 2026-12-17
+
 ### Added
 
 - A worker in a project whose model keys AGNT5 holds calls its model through AGNT5's credential broker, from sdk-core 0.7.0. When `AGNT5_MODEL_KEYS=broker` and `AGNT5_CREDENTIAL_BROKER_URL` are set and the provider's key variable is not, the provider sends the worker's credentials token to the broker in place of a key. Agent code doesn't change, and a key in the environment still wins.
