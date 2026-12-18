@@ -7,6 +7,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.18.6] - 2026-12-18
+
+### Changed
+
+- Update the native worker to SDK Core 0.7.2. It reports the local source fingerprint at run start when launched by `agnt5 dev`. Empty traces fail glassbox scoring, and Google models also accept the `gemini/` prefix.
+
 ### Fixed
 
 - `ScorerInput(trace=...)` reads `TraceEvent` objects, such as those in `ScorerRequest.trace`. It read only dicts and left out everything else without an error, so `trace_scorer` checked an empty trace and passed limits the run had broken. A trace event that is neither a `TraceEvent` nor a dict now raises `TypeError`. A check that passed only because its events were left out can now fail.
