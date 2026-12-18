@@ -11,7 +11,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
-- Update the native worker to SDK Core 0.7.2. It reports the local source fingerprint at run start when launched by `agnt5 dev`. Empty traces fail glassbox scoring, and Google models also accept the `gemini/` prefix.
+- Update the native worker to SDK Core 0.7.1. Empty traces fail glassbox scoring, and Google models also accept the `gemini/` prefix.
 
 ### Fixed
 
