@@ -295,8 +295,9 @@ def _judge_model(config: Dict[str, Any]) -> str:
     """A judge's model as ``provider/model``, naming the provider once.
 
     ``config["model"]`` may already start with its provider, with or without
-    ``config["provider"]`` set. With no provider in either, it's an OpenAI
-    model; a prefix that isn't a provider stays part of the model's name.
+    ``config["provider"]`` set. With no provider in either, a ``claude-`` model
+    is Anthropic's and any other is OpenAI's, as the platform reads a judge's
+    config; a prefix that isn't a provider stays part of the model's name.
     """
     from .lm import SUPPORTED_MODEL_PROVIDERS
 
@@ -307,7 +308,9 @@ def _judge_model(config: Dict[str, Any]) -> str:
     if slash and name and prefix in SUPPORTED_MODEL_PROVIDERS:
         if not provider or (prefix == provider and not _is_whole_model_id(provider, name)):
             return f"{prefix}/{name}"
-    return f"{provider or 'openai'}/{model}"
+    if not provider:
+        provider = "anthropic" if model.lower().startswith("claude-") else "openai"
+    return f"{provider}/{model}"
 
 
 def _judge_temperature(config: Dict[str, Any]) -> float:

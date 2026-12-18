@@ -25,6 +25,10 @@ llm_judge_module = import_module("agnt5.eval.llm_judge")
         ({"model": "gpt-5-mini"}, "openai/gpt-5-mini"),
         ({"provider": None, "model": "gpt-5-mini"}, "openai/gpt-5-mini"),
         ({}, "openai/gpt-4o-mini"),
+        # With no provider, Claude is the one name that isn't OpenAI's.
+        ({"model": "claude-sonnet-5"}, "anthropic/claude-sonnet-5"),
+        ({"provider": "", "model": "Claude-Sonnet-5"}, "anthropic/Claude-Sonnet-5"),
+        ({"provider": "bedrock", "model": "claude-sonnet-5"}, "bedrock/claude-sonnet-5"),
         # The provider's own name for a model can hold another vendor's.
         ({"provider": "groq", "model": "openai/gpt-oss-120b"}, "groq/openai/gpt-oss-120b"),
         ({"provider": "groq", "model": "groq/openai/gpt-oss-120b"}, "groq/openai/gpt-oss-120b"),
