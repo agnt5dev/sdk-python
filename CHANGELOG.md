@@ -9,6 +9,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- `ScorerInput(trace=...)` reads `TraceEvent` objects, such as those in `ScorerRequest.trace`. It read only dicts and left out everything else without an error, so `trace_scorer` checked an empty trace and passed limits the run had broken. A trace event that is neither a `TraceEvent` nor a dict now raises `TypeError`. A check that passed only because its events were left out can now fail.
+
 - A built-in LLM judge (`llm_judge`, `agent_judge`, `correctness`, `faithfulness`, `goal_success`) no longer names the provider twice when its `model` already starts with it. `{"model": "openai/gpt-5-mini"}`, with or without `"provider": "openai"`, was requested as `openai/openai/gpt-5-mini`, which the provider refuses. An empty `provider` now counts as not set for `llm_judge` too, instead of giving `None/…`. With no provider, a `claude-` model is now requested from Anthropic instead of OpenAI.
 
 ## [0.18.5] - 2026-12-17

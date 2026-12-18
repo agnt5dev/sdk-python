@@ -208,19 +208,9 @@ impl PyScorerInput {
         let expected_val = expected.map(|e| py_to_value(py, e)).transpose()?;
         let input_val = input.map(|i| py_to_value(py, i)).transpose()?;
 
-        let trace_events = trace.map(|t| {
-            t.iter()
-                .filter_map(|item| {
-                    // Try to extract as dict and convert to TraceEvent
-                    #[allow(deprecated)]
-                    if let Ok(dict) = item.downcast::<PyDict>() {
-                        parse_trace_event(py, dict).ok()
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        });
+        let trace_events = trace
+            .map(|t| t.iter().map(|item| to_trace_event(py, &item)).collect())
+            .transpose()?;
 
         Ok(PyScorerInput {
             inner: RustScorerInput {
@@ -259,6 +249,25 @@ impl PyScorerInput {
     fn __repr__(&self) -> String {
         format!("ScorerInput(output={:?})", self.inner.output)
     }
+}
+
+/// Read one trace event: a `TraceEvent`, through its `to_dict()`, or a dict.
+/// Anything else is an error. Skipping it would leave a shorter trace, which
+/// passes limits the real one breaks.
+#[allow(deprecated)]
+fn to_trace_event(py: Python<'_>, item: &Bound<'_, PyAny>) -> PyResult<RustTraceEvent> {
+    if let Ok(dict) = item.downcast::<PyDict>() {
+        return parse_trace_event(py, dict);
+    }
+    if item.hasattr("to_dict")? {
+        if let Ok(dict) = item.call_method0("to_dict")?.downcast::<PyDict>() {
+            return parse_trace_event(py, dict);
+        }
+    }
+    Err(pyo3::exceptions::PyTypeError::new_err(format!(
+        "trace events must be TraceEvent objects or dicts, not {}",
+        item.get_type().name()?
+    )))
 }
 
 /// Parse a Python dict into a TraceEvent
