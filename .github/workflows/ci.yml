@@ -91,7 +91,9 @@ jobs:
         # project. Without it, `uv run` first builds the package through the
         # maturin build backend (a second full Rust build, ~6 minutes) before
         # maturin develop builds it again.
-        run: uv run --no-sync maturin develop --locked
+        # bridge-probe exposes the helper the unit tests use to check the
+        # native step write bridge; the published wheels leave it out.
+        run: uv run --no-sync maturin develop --locked --features bridge-probe
 
       - name: Lint
         run: uv run --no-sync ruff check src
