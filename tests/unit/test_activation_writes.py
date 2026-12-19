@@ -2,9 +2,11 @@
 
 import asyncio
 import base64
+import contextvars
 import hashlib
 import json
 import logging
+import os
 from dataclasses import replace
 
 import pytest
@@ -403,14 +405,19 @@ async def test_a_decided_wait_raises_what_a_begin_would():
         lambda write, _index: decided(write, ActivationDecisionKind.WAIT, attempt=1)
     )
     context, _ = workflow_context(transport)
+    runs = 0
 
     async def load():
+        nonlocal runs
+        runs += 1
         return 1
 
     with pytest.raises(ActivationError) as caught:
         await context.step("load", load)
     assert caught.value.code is ActivationErrorCode.CONTENDED
     assert transport.kinds() == ["write"]
+    # The body ran once, before the write; the answer doesn't run it again.
+    assert runs == 1
 
 
 # --- REFUSED, RETRY and NOT_ATTEMPTED -------------------------------------
@@ -426,8 +433,11 @@ async def test_a_refused_write_raises_the_runtimes_error():
         )
     )
     context, _ = workflow_context(transport)
+    runs = 0
 
     async def load():
+        nonlocal runs
+        runs += 1
         return 1
 
     with pytest.raises(ActivationError) as caught:
@@ -435,6 +445,7 @@ async def test_a_refused_write_raises_the_runtimes_error():
     assert caught.value.code is ActivationErrorCode.STALE_AUTHORITY
     assert "the lease is gone" in str(caught.value)
     assert transport.kinds() == ["write"]
+    assert runs == 1
 
 
 @pytest.mark.asyncio
@@ -586,7 +597,99 @@ async def test_a_decided_execute_for_another_attempt_runs_the_body_again():
 
 
 @pytest.mark.asyncio
-async def test_writes_turn_off_with_one_warning_and_come_back_for_a_new_session(caplog):
+@pytest.mark.parametrize(
+    "answer, admitted_attempt",
+    [
+        (
+            lambda write, index: unsupported(maybe_written=True)(write, index)
+            if index == 0
+            else None,
+            2,
+        ),
+        (
+            lambda write, index: decided(write, ActivationDecisionKind.EXECUTE, attempt=3)
+            if index == 0
+            else None,
+            3,
+        ),
+    ],
+    ids=["unsupported-maybe-written", "decided-execute"],
+)
+async def test_a_step_run_again_as_the_admitted_attempt_leaves_no_activation_behind(
+    answer, admitted_attempt
+):
+    # The body runs once under the write's attempt and again under the one
+    # the begin admits: the second admission replaces the first, so the step
+    # isn't the current activation once it ends.
+    transport = WritesTransport(
+        answer, begin_answer=lambda _request, decision: replace(decision, attempt=admitted_attempt)
+    )
+    context, _ = workflow_context(transport)
+    seen = []
+
+    async def load():
+        seen.append(context.activation.attempt)
+        return 1
+
+    async def save():
+        seen.append(context.activation.activation_id)
+        return 2
+
+    assert activation_module.current_activation() is None
+    assert await context.step("load", load) == 1
+    assert seen == [1, admitted_attempt]
+    assert activation_module.current_activation() is None
+    assert context.activation is None
+    assert context._step_event_stack == []
+    assert await context.step("save", save) == 2
+    assert seen[-1] == step_id("step:save:1")
+    assert context._step_event_stack == []
+
+
+@pytest.mark.asyncio
+async def test_a_step_after_one_run_again_has_the_identity_a_classic_run_gives_it():
+    from agnt5.step import step
+
+    @step
+    async def load() -> int:
+        return 1
+
+    @step
+    async def save() -> int:
+        return 2
+
+    async def identities(transport, writes=True):
+        context, _ = workflow_context(transport, writes=writes)
+        await context.step(load)
+        await context.step(save)
+        return [
+            (request.stable_key, request.parent_activation_id)
+            for request in (
+                call.request if kind == "write" else call
+                for kind, call in transport.calls
+                if kind in ("write", "begin")
+            )
+        ]
+
+    async def isolated(coroutine):
+        # Each run gets its own context, as each invocation does.
+        return await asyncio.get_running_loop().create_task(
+            coroutine, context=contextvars.Context()
+        )
+
+    rerun = WritesTransport(
+        lambda write, index: unsupported(maybe_written=True)(write, index) if index == 0 else None,
+        begin_answer=lambda _request, decision: replace(decision, attempt=2),
+    )
+    after_rerun = await isolated(identities(rerun))
+    classic = await isolated(identities(WritesTransport(), writes=False))
+    save_after_rerun = [identity for identity in after_rerun if "save" in identity[0]]
+    save_classic = [identity for identity in classic if "save" in identity[0]]
+    assert save_after_rerun[-1] == save_classic[-1]
+
+
+@pytest.mark.asyncio
+async def test_writes_turn_off_for_the_session_and_come_back_for_a_new_one(caplog):
     transport = WritesTransport(
         lambda write, _index: unsupported()(write, _index)
         if write.request.worker_session_id == "session-1"
@@ -597,16 +700,14 @@ async def test_writes_turn_off_with_one_warning_and_come_back_for_a_new_session(
     async def load():
         return 1
 
-    with caplog.at_level(logging.WARNING, logger="agnt5.activation"):
+    with caplog.at_level(logging.INFO, logger="agnt5.activation"):
         first, _ = workflow_context(transport, client=client)
         assert await first.step("load", load) == 1
         second, _ = workflow_context(transport, client=client, run_id="run-2")
         assert await second.step("load", load) == 1
-    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
-    assert len(warnings) == 1
-    message = warnings[0].getMessage()
-    for part in ("UNSUPPORTED", "no WriteActivations", "session-1", "run-1"):
-        assert part in message, part
+    # sdk-core's write queue warns once when it turns the session's writes
+    # off; Python adds no second warning of its own.
+    assert [r for r in caplog.records if r.name == "agnt5.activation"] == []
     assert client.writes_off_for("session-1")
     assert transport.kinds() == ["write", "begin", "complete", "begin", "complete"]
 
@@ -619,23 +720,36 @@ async def test_writes_turn_off_with_one_warning_and_come_back_for_a_new_session(
 
 
 @pytest.mark.asyncio
-async def test_a_decided_write_is_logged_at_info(caplog):
+@pytest.mark.parametrize("late", [False, True], ids=["outcome-write", "late-begin"])
+async def test_a_decided_write_is_logged_by_sdk_core_alone(monkeypatch, caplog, late):
+    # sdk-core's write queue logs every DECIDED answer at info, the late
+    # begin's and the outcome's, so Python doesn't log it a second time.
+    if late:
+        monkeypatch.setattr(activation_module, "_LATE_BEGIN_SECONDS", 0)
     transport = WritesTransport(
-        lambda write, _index: decided(
+        lambda write, index: decided(
             write, ActivationDecisionKind.REPLAY, replay_output=b'"recorded"'
         )
+        if index == 0
+        else None,
+        begin_answer=lambda _request, decision: replace(
+            decision,
+            kind=ActivationDecisionKind.REPLAY,
+            fence_token=b"",
+            replay_output=b'"recorded"',
+        ),
     )
     context, _ = workflow_context(transport)
 
     async def load():
+        if late:
+            await asyncio.wait_for(transport.wrote.wait(), 5)
         return "ours"
 
-    with caplog.at_level(logging.INFO, logger="agnt5.activation"):
+    with caplog.at_level(logging.DEBUG, logger="agnt5.activation"):
         assert await context.step("load", load) == "recorded"
-    [record] = [record for record in caplog.records if "already recorded" in record.getMessage()]
-    assert record.levelno == logging.INFO
-    assert "step:load:0" in record.getMessage()
-    assert "REPLAY" in record.getMessage()
+    assert transport.kinds() == (["write", "begin"] if late else ["write"])
+    assert [r for r in caplog.records if r.levelno >= logging.INFO] == []
 
 
 @pytest.mark.asyncio
@@ -700,6 +814,75 @@ async def test_model_calls_and_other_kinds_keep_the_classic_calls():
 
 async def _value(value):
     return value
+
+
+# --- The work's error survives a failure to record it ---------------------
+
+
+class FailUnreachable(WritesTransport):
+    async def fail(self, **request):
+        self.calls.append(("fail", request))
+        raise RuntimeError("fail rpc down")
+
+
+@pytest.mark.asyncio
+async def test_a_classic_failure_that_cannot_be_recorded_keeps_the_works_error():
+    # Every step on a runtime without step writes takes this path.
+    transport = FailUnreachable()
+    context, _ = workflow_context(transport, writes=False)
+    error = ValueError("user error")
+
+    async def load():
+        raise error
+
+    with pytest.raises(RuntimeError, match="fail rpc down") as caught:
+        await context.step("load", load)
+    assert caught.value.__context__ is error
+    assert transport.kinds() == ["begin", "fail"]
+
+
+@pytest.mark.asyncio
+async def test_a_recording_error_with_its_own_context_chains_the_works_error_last():
+    class FailWrapped(WritesTransport):
+        async def fail(self, **request):
+            try:
+                raise ConnectionError("reset")
+            except ConnectionError:
+                raise RuntimeError("fail rpc down")
+
+    client = ActivationClient(FailWrapped())
+    error = ValueError("user error")
+
+    async def body():
+        raise error
+
+    with pytest.raises(RuntimeError) as caught:
+        await client.run(
+            step_request(),
+            body,
+            encode_output=lambda value: b"1",
+            decode_output=lambda value: value,
+            latency_ms=lambda: 0,
+        )
+    assert isinstance(caught.value.__context__, ConnectionError)
+    assert caught.value.__context__.__context__ is error
+
+
+@pytest.mark.asyncio
+async def test_a_failed_step_whose_write_cannot_be_sent_keeps_the_works_error():
+    transport = WritesTransport(
+        lambda write, _index: ActivationError(ActivationErrorCode.UNKNOWN_OUTCOME, "lost")
+    )
+    context, _ = workflow_context(transport)
+    error = ValueError("user error")
+
+    async def load():
+        raise error
+
+    with pytest.raises(ActivationError) as caught:
+        await context.step("load", load)
+    assert caught.value.code is ActivationErrorCode.UNKNOWN_OUTCOME
+    assert caught.value.__context__ is error
 
 
 # --- One identity, one body ------------------------------------------------
@@ -781,7 +964,10 @@ async def test_a_long_step_writes_its_start_then_its_outcome(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_short_step_sends_no_late_begin():
+async def test_a_short_step_sends_no_late_begin(monkeypatch):
+    # A threshold the test outlasts: the late begin of a step that ended
+    # first must be dropped, not merely not due yet.
+    monkeypatch.setattr(activation_module, "_LATE_BEGIN_SECONDS", 0.05)
     transport = WritesTransport()
     context, _ = workflow_context(transport)
 
@@ -789,8 +975,9 @@ async def test_a_short_step_sends_no_late_begin():
         return 3
 
     assert await context.step("load", load) == 3
-    await asyncio.sleep(0)
-    assert len(transport.writes()) == 1
+    await asyncio.sleep(0.2)
+    [write] = transport.writes()
+    assert write.completed is not None
 
 
 @pytest.mark.asyncio
@@ -814,6 +1001,118 @@ async def test_a_started_step_is_settled_under_its_fence_when_writes_turn_off(mo
     complete = transport.calls[2][1]
     assert complete["fence_token"] == b"late-fence"
     assert complete["attempt"] == 1
+
+
+def _landed_then_unsupported(write, index):
+    # The outcome's write: sdk-core resent it after a send that got no answer
+    # (and may have landed), then the runtime answered UNSUPPORTED.
+    if index == 1:
+        return unsupported(maybe_written=True)(write, index)
+    return None
+
+
+@pytest.mark.asyncio
+async def test_a_started_step_whose_outcome_may_have_landed_replays_through_a_begin(
+    monkeypatch,
+):
+    # The runtime settles a step a second time only for an exact resend of
+    # what it recorded, latency included. A completion recomputed here would
+    # differ and be refused, so the classic begin decides, and replays it.
+    monkeypatch.setattr(activation_module, "_LATE_BEGIN_SECONDS", 0)
+    transport = WritesTransport(
+        _landed_then_unsupported,
+        begin_answer=lambda _request, decision: replace(
+            decision,
+            kind=ActivationDecisionKind.REPLAY,
+            fence_token=b"",
+            replay_output=b"3",
+        ),
+    )
+    context, entity = workflow_context(transport)
+    runs = 0
+
+    async def load():
+        nonlocal runs
+        runs += 1
+        await asyncio.wait_for(transport.wrote.wait(), 5)
+        return 3
+
+    assert await context.step("load", load) == 3
+    assert runs == 1
+    assert transport.kinds() == ["write", "write", "begin"]
+    assert entity.get_completed_step("step:load:0") == 3
+    assert context.activation is None
+
+
+@pytest.mark.asyncio
+async def test_a_started_step_whose_outcome_did_not_land_completes_under_the_begins_fence(
+    monkeypatch,
+):
+    # The begin answers EXECUTE for the attempt that ran: nothing settled it,
+    # so the body's outcome is recorded without running it again.
+    monkeypatch.setattr(activation_module, "_LATE_BEGIN_SECONDS", 0)
+    transport = WritesTransport(_landed_then_unsupported)
+    context, _ = workflow_context(transport)
+    runs = 0
+
+    async def load():
+        nonlocal runs
+        runs += 1
+        await asyncio.wait_for(transport.wrote.wait(), 5)
+        return 3
+
+    assert await context.step("load", load) == 3
+    assert runs == 1
+    assert transport.kinds() == ["write", "write", "begin", "complete"]
+    complete = transport.calls[3][1]
+    assert complete["fence_token"] == b"begin-fence"
+    assert complete["attempt"] == 1
+    assert json.loads(complete["output"]) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_late_begin_answered_decided_turns_writes_off_at_once(monkeypatch):
+    # The worker no longer knows what the run has recorded from the moment
+    # the late begin is answered, so a step that starts while the first one
+    # still runs uses the classic calls, not only steps after it ends.
+    monkeypatch.setattr(activation_module, "_LATE_BEGIN_SECONDS", 0)
+    transport = WritesTransport(
+        lambda write, index: decided(write, ActivationDecisionKind.EXECUTE, attempt=1)
+        if index == 0
+        else None
+    )
+    context, _ = workflow_context(transport)
+    load_may_end = asyncio.Event()
+
+    async def load():
+        await asyncio.wait_for(load_may_end.wait(), 5)
+        return 1
+
+    async def save():
+        return 2
+
+    async def save_while_load_runs():
+        await asyncio.wait_for(transport.wrote.wait(), 5)
+        await asyncio.sleep(0)
+        try:
+            return await context.step("save", save)
+        finally:
+            load_may_end.set()
+
+    assert await asyncio.gather(context.step("load", load), save_while_load_runs()) == [1, 2]
+    calls = [
+        (kind, call.request.stable_key if kind == "write" else getattr(call, "stable_key", None))
+        for kind, call in transport.calls
+    ]
+    # load's late begin, then save with the classic calls while load runs,
+    # then load's own classic settlement.
+    assert calls == [
+        ("write", "step:load:0"),
+        ("begin", "step:save:1"),
+        ("complete", None),
+        ("begin", "step:load:0"),
+        ("complete", None),
+    ]
 
 
 @pytest.mark.asyncio
@@ -1142,15 +1441,29 @@ async def test_the_native_transport_reads_maybe_written():
     assert result.maybe_written is True
 
 
+def _bridge_probe():
+    """The native bridge's argument mapping, from the extension's
+    ``bridge-probe`` build. CI builds it; the published wheels leave it out,
+    so a local build without it skips these tests."""
+
+    describe = getattr(_core, "_describe_activation_write", None)
+    if describe is None:
+        if os.environ.get("CI"):
+            pytest.fail("CI must build the extension with --features bridge-probe")
+        pytest.skip("the extension was built without the bridge-probe feature")
+    return describe
+
+
 class DescribingNative:
     """The compiled bridge's own conversion behind ``write_activation``: it
     records the fields of the write it would send."""
 
     def __init__(self):
         self.described = []
+        self._describe = _bridge_probe()
 
     async def write_activation(self, *args, **kwargs):
-        self.described.append(json.loads(_core._describe_activation_write(*args, **kwargs)))
+        self.described.append(json.loads(self._describe(*args, **kwargs)))
         return NativeWriteResult()
 
 
@@ -1286,9 +1599,10 @@ async def test_a_failed_write_and_a_late_begin_cross_the_native_bridge_whole():
 
 
 def test_the_native_bridge_refuses_a_write_with_two_outcomes():
+    describe = _bridge_probe()
     usage = (0, 0, 0.0, 0, "", "", 0)
     with pytest.raises(RuntimeError, match="one outcome"):
-        _core._describe_activation_write(
+        describe(
             "p",
             "r",
             "",

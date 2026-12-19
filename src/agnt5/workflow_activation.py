@@ -461,6 +461,10 @@ async def run_durable_step(
         nonlocal activation_token, activation_cid
         if decision.kind is not ActivationDecisionKind.EXECUTE:
             return
+        # A written step that falls back can run again as the attempt the
+        # runtime admits: that admission replaces the one it ran under, or
+        # the step would stay the current activation after it ends.
+        release()
         activation_cid = decision.activation_id
         activation_token = _set_current_activation(decision)
         context._step_event_stack.append(decision.activation_id)

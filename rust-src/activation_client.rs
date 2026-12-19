@@ -232,8 +232,8 @@ pub struct PyActivationWriteResult {
     #[pyo3(get)]
     pub message: String,
     /// On `UNSUPPORTED`: an earlier send of this write got `RETRY`, no
-    /// answer or a timeout, so it may have been written. It changes only what
-    /// an error or a warning says: the classic begin decides either way.
+    /// answer or a timeout, so it may have been written. Python then lets the
+    /// classic begin settle the step, which replays a landed write.
     #[pyo3(get)]
     pub maybe_written: bool,
 }
@@ -687,6 +687,7 @@ fn activation_write_from_args(
     Ok((scope, write))
 }
 
+#[cfg(feature = "bridge-probe")]
 fn payload_bytes(payload: &Option<ActivationPayload>) -> Option<&[u8]> {
     match payload.as_ref()?.value.as_ref()? {
         activation_payload::Value::InlineData(data) => Some(data),
@@ -694,6 +695,7 @@ fn payload_bytes(payload: &Option<ActivationPayload>) -> Option<&[u8]> {
     }
 }
 
+#[cfg(feature = "bridge-probe")]
 fn usage_json(usage: &Option<ActivationUsage>) -> serde_json::Value {
     match usage {
         Some(usage) => serde_json::json!({
@@ -709,6 +711,7 @@ fn usage_json(usage: &Option<ActivationUsage>) -> serde_json::Value {
     }
 }
 
+#[cfg(feature = "bridge-probe")]
 fn evidence_json(evidence: &[ActivationEvidence]) -> serde_json::Value {
     evidence
         .iter()
@@ -725,7 +728,11 @@ fn evidence_json(evidence: &[ActivationEvidence]) -> serde_json::Value {
 /// The fields of the write `write_activation` would send for these
 /// arguments, as JSON, without sending it. Python's tests use it to check
 /// that the bridge maps every argument to its field: CI builds this module,
-/// but the crate's own Rust tests can't link against libpython there.
+/// but the crate's own Rust tests can't link against libpython there, and
+/// the real call needs a runtime that takes step writes. Built only with the
+/// `bridge-probe` feature, which CI's test build turns on and the published
+/// wheels leave off.
+#[cfg(feature = "bridge-probe")]
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (
@@ -1234,6 +1241,7 @@ pub fn register_activation_client(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyActivationCompletionReceipt>()?;
     m.add_class::<PyActivationFailureReceipt>()?;
     m.add_class::<PyActivationWriteResult>()?;
+    #[cfg(feature = "bridge-probe")]
     m.add_function(wrap_pyfunction!(_describe_activation_write, m)?)?;
     Ok(())
 }

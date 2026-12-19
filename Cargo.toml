@@ -52,6 +52,10 @@ default = ["wasm-sandbox", "libsql-memory", "durable-activation-v1"]
 libsql-memory = ["agnt5-sdk-core/libsql-memory"]
 wasm-sandbox = ["agnt5-sdk-core/wasm-sandbox"]
 durable-activation-v1 = []
+# Exposes `_core._describe_activation_write`, which Python's tests use to
+# check the native write bridge's argument mapping. Test builds only: the
+# published wheels leave it off.
+bridge-probe = []
 
 [build-dependencies]
 pyo3-build-config = "0.27"
