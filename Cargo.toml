@@ -20,7 +20,7 @@ tokio = { version = "1.48.0", features = ["full"] }
 # Shared AGNT5 runtime foundation
 # Pinned to a commit of agnt5dev/sdk-core#90 (WriteActivations and the shared
 # step write queue). Moves to a tagged sdk-core release before merge.
-agnt5-sdk-core = { git = "https://github.com/agnt5dev/sdk-core.git", rev = "2e5194a57cccbbb079f9cd7637ac87d52075d85d" }
+agnt5-sdk-core = { git = "https://github.com/agnt5dev/sdk-core.git", rev = "1b24b840156f3232d437480c590fd711a3c4dae0" }
 
 # Base64 decoding and JSON handling
 base64 = "0.22"
