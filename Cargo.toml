@@ -18,9 +18,9 @@ pyo3-async-runtimes = { version = "0.27.0", features = ["tokio-runtime"] }
 tokio = { version = "1.48.0", features = ["full"] }
 
 # Shared AGNT5 runtime foundation
-# Pinned to the head of agnt5dev/sdk-core#90 (WriteActivations and the shared
-# step write queue) until it merges and ships in a release.
-agnt5-sdk-core = { git = "https://github.com/agnt5dev/sdk-core.git", rev = "56aa6248ca736c9913b2938664cd10e27233fb05" }
+# Pinned to a commit of agnt5dev/sdk-core#90 (WriteActivations and the shared
+# step write queue). Moves to a tagged sdk-core release before merge.
+agnt5-sdk-core = { git = "https://github.com/agnt5dev/sdk-core.git", rev = "2e5194a57cccbbb079f9cd7637ac87d52075d85d" }
 
 # Base64 decoding and JSON handling
 base64 = "0.22"

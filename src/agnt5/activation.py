@@ -64,10 +64,6 @@ _SUSPEND_QUIET_SECONDS = 0.2
 # How long a written step runs before its start is recorded on its own, so a
 # long step shows as running and a crash from then on spends an attempt.
 _LATE_BEGIN_SECONDS = 1.0
-# The write queue resends RETRY and NOT_ATTEMPTED itself; these bound a
-# transport that hands them back.
-_WRITE_RESEND_ATTEMPTS = 5
-_WRITE_RESEND_BACKOFF_SECONDS = 0.025
 
 
 class ActivationOrigin(str, Enum):
@@ -344,10 +340,13 @@ class ActivationWriteOutcome(str, Enum):
     # The runtime refused the write and wrote nothing.
     REFUSED = "REFUSED"
     # An earlier write of the same run wasn't written, so this one wasn't tried.
+    # sdk-core's queue sends it again; it never reaches Python.
     NOT_ATTEMPTED = "NOT_ATTEMPTED"
-    # The outcome is unknown: send the same write again.
+    # The outcome is unknown. sdk-core's queue sends the same write again
+    # until it settles, or fails it as an unknown outcome.
     RETRY = "RETRY"
-    # The runtime doesn't take step writes. Nothing was written.
+    # The runtime doesn't take step writes: record the step with the classic
+    # calls. ``maybe_written`` says whether an earlier send may have landed.
     UNSUPPORTED = "UNSUPPORTED"
     UNSPECIFIED = "UNSPECIFIED"
 
@@ -403,6 +402,10 @@ class ActivationWriteResult:
     # On REFUSED: the ActivationErrorCode value the runtime gave.
     error_code: str = ""
     message: str = ""
+    # On UNSUPPORTED: an earlier send got RETRY, no answer or a timeout, so it
+    # may have been written. It changes only what is logged: the classic
+    # begin decides the step either way.
+    maybe_written: bool = False
 
 
 def uses_activation_writes(metadata: dict[str, str] | None) -> bool:
@@ -779,6 +782,7 @@ class NativeActivationTransport:
             ),
             error_code=response.error_code,
             message=response.message,
+            maybe_written=bool(getattr(response, "maybe_written", False)),
         )
 
     async def begin(self, request: BeginActivationRequest) -> ActivationDecision:
@@ -1017,13 +1021,14 @@ class _Retry:
 class _Fallback:
     """A written step the classic calls take over.
 
-    ``ran`` is what the body produced, recorded under the attempt a begin
-    admits instead of running it again; ``decision`` is acted on in place of
-    a begin.
+    ``ran`` is what the body produced as attempt ``ran_attempt``. It is
+    recorded instead of running the body again only when the begin admits
+    that same attempt; ``decision`` is acted on in place of a begin.
     """
 
     ran: _BodyOutcome | None
     decision: ActivationDecision | None
+    ran_attempt: int = 0
 
 
 class _WrittenStep:
@@ -1053,9 +1058,14 @@ class _WrittenStep:
         # under this attempt.
         self.started: ActivationWriteResult | None = None
         # A classic begin taken because a child needed the step active and
-        # the runtime took no write.
+        # the late begin didn't make it so.
         self.admitted: ActivationDecision | None = None
-        self._unsupported = False
+        # The late begin was sent and didn't record the start: the step goes
+        # to the classic calls. ``stops_writes`` says the answer (DECIDED or
+        # UNSUPPORTED) also ends step writes for the invocation; a refusal or
+        # an error affects this step only.
+        self.not_started = False
+        self.stops_writes = False
         self._now = asyncio.Event()
         self._sending = False
         self._begin_lock = asyncio.Lock()
@@ -1072,11 +1082,11 @@ class _WrittenStep:
                 ActivationWrite(self.request, self.attempt, self.started_at_ms)
             )
         except Exception as error:
-            # The outcome's write still decides the step; this only loses the
-            # early "running" record.
+            # The classic begin decides the step instead.
             logging.getLogger(__name__).debug(
                 "late begin of activation %s was not recorded: %s", self.activation_id, error
             )
+            self.not_started = True
             return
         if (
             result.outcome in (ActivationWriteOutcome.WRITTEN, ActivationWriteOutcome.REPLAYED)
@@ -1084,25 +1094,35 @@ class _WrittenStep:
             and result.attempt == self.attempt
         ):
             self.started = result
+            return
+        self.not_started = True
+        if result.outcome is ActivationWriteOutcome.DECIDED:
+            # The step had a recorded state this worker didn't know about.
+            self.client._log_decided(self.request, self.attempt, result)
+            self.stops_writes = True
         elif result.outcome is ActivationWriteOutcome.UNSUPPORTED:
-            self._unsupported = True
+            self.stops_writes = True
 
     async def record_start_now(self) -> None:
         """Record the step as started before a child begins under it.
 
         The runtime starts a child only under an active parent, so the late
-        begin goes now and is waited for. If the runtime takes no writes, the
-        step is begun the classic way instead.
+        begin goes now and is waited for. If it didn't record the start
+        (UNSUPPORTED, DECIDED, REFUSED or an error), the step is begun the
+        classic way before the child. A classic begin that doesn't answer
+        EXECUTE isn't kept: the child's begin goes ahead and the runtime
+        decides it, and the step's own outcome gets the same decision later.
         """
 
         self._now.set()
         await asyncio.wait([self._task])
-        if self.started is not None or not self._unsupported:
+        if self.started is not None:
             return
         async with self._begin_lock:
             if self.admitted is not None:
                 return
-            self.step_writes.stop()
+            if self.stops_writes:
+                self.step_writes.stop()
             decision = await self.client.begin(self.request)
             if decision.kind is ActivationDecisionKind.EXECUTE:
                 self.admitted = decision
@@ -1126,9 +1146,11 @@ class ActivationClient:
 
     def __init__(self, transport: ActivationTransport) -> None:
         self._transport = transport
-        # The runtime said it doesn't take step writes; every step uses the
-        # classic calls from then on.
-        self._writes_unsupported = False
+        # Worker sessions the runtime said don't take step writes, with what
+        # it said. Their steps use the classic calls. A session that
+        # registers again gets a new id, so step writes come back on once the
+        # runtime offers them to it.
+        self._writes_off: dict[str, str] = {}
         self._in_flight: dict[str, int] = {}
         self._settled_waiters: dict[str, set[asyncio.Future[None]]] = {}
         self._pausing: dict[str, list[_ActivationFrame]] = {}
@@ -1477,8 +1499,10 @@ class ActivationClient:
         )
         with self.track(request.run_id):
             # A body that already ran under a write the runtime didn't take,
-            # recorded with the classic calls instead of running again.
+            # recorded with the classic calls instead of running again, and
+            # the attempt it ran as.
             ran: _BodyOutcome | None = None
+            ran_attempt = 0
             # A decision to act on instead of beginning the step.
             pending: ActivationDecision | None = None
             # on_admitted was already called for this step.
@@ -1493,6 +1517,7 @@ class ActivationClient:
                         continue
                     if isinstance(written, _Fallback):
                         ran, pending, admitted = written.ran, written.decision, True
+                        ran_attempt = written.ran_attempt
                 decision = pending if pending is not None else await self.begin(request)
                 pending = None
                 if decision.kind is ActivationDecisionKind.REPLAY:
@@ -1525,6 +1550,13 @@ class ActivationClient:
                         raise recorded
                 if decision.kind is not ActivationDecisionKind.EXECUTE:
                     raise _decision_error(decision)
+                if ran is not None and decision.attempt != ran_attempt:
+                    # The runtime admits another attempt than the one the body
+                    # ran as, so an earlier send may have recorded that one
+                    # (a failure left to retry, say). The body runs again as
+                    # the admitted attempt, an ordinary retry.
+                    ran = None
+                    admitted = False
                 if on_admitted is not None and not admitted:
                     on_admitted(decision)
                 admitted = False
@@ -1581,15 +1613,49 @@ class ActivationClient:
             step_writes is not None
             and step_writes.active
             and self.writes_available
+            and request.worker_session_id not in self._writes_off
             and step_write_eligible(request)
         )
 
     @property
     def writes_available(self) -> bool:
-        """Whether the transport can write steps and the runtime hasn't
-        said it doesn't take them."""
+        """Whether the transport can write steps."""
 
-        return not self._writes_unsupported and hasattr(self._transport, "write")
+        return hasattr(self._transport, "write")
+
+    def writes_off_for(self, worker_session_id: str) -> bool:
+        """Whether the runtime said this worker session's steps can't be
+        written."""
+
+        return worker_session_id in self._writes_off
+
+    def _turn_writes_off(
+        self, request: BeginActivationRequest, result: ActivationWriteResult
+    ) -> None:
+        session = request.worker_session_id
+        if session in self._writes_off:
+            return
+        self._writes_off[session] = result.message
+        logging.getLogger(__name__).warning(
+            "the runtime does not take step writes (trigger UNSUPPORTED: %s); worker session %s "
+            "records steps with BeginActivation and CompleteActivation, first on run %s%s",
+            result.message or "no message",
+            session,
+            request.run_id,
+            "; the step's write may have been recorded" if result.maybe_written else "",
+        )
+
+    def _log_decided(
+        self, request: BeginActivationRequest, attempt: int, result: ActivationWriteResult
+    ) -> None:
+        logging.getLogger(__name__).info(
+            "step write of %s on run %s (attempt %d) found the step already recorded (%s); "
+            "the invocation uses the classic calls",
+            request.stable_key,
+            request.run_id,
+            attempt,
+            result.decision.kind.value if result.decision is not None else "no decision",
+        )
 
     async def _execute(
         self, request: BeginActivationRequest, execute: Callable[[], Awaitable[Any]]
@@ -1692,14 +1758,18 @@ class ActivationClient:
         )
 
     async def _submit_write(self, write: ActivationWrite) -> ActivationWriteResult:
-        """Send one write until the runtime decides it."""
+        """Send one write. sdk-core's queue resends it until the runtime
+        decides it, so what comes back is the runtime's answer."""
 
         transport_write = getattr(self._transport, "write", None)
-        if transport_write is None or self._writes_unsupported:
+        if transport_write is None:
             return ActivationWriteResult(
                 outcome=ActivationWriteOutcome.UNSUPPORTED,
                 message="the activation transport does not write steps",
             )
+        off = self._writes_off.get(write.request.worker_session_id)
+        if off is not None:
+            return ActivationWriteResult(outcome=ActivationWriteOutcome.UNSUPPORTED, message=off)
         # Reads of durable state that no change carried reach the journal
         # before the step's records do, as they do before a begin.
         from .state import keep_pending_reads
@@ -1709,26 +1779,10 @@ class ActivationClient:
         except Exception as error:
             _mark_checkpoint_failure(error)
             raise
-        result = ActivationWriteResult(outcome=ActivationWriteOutcome.UNSPECIFIED)
-        for resend in range(_WRITE_RESEND_ATTEMPTS):
-            if resend:
-                await asyncio.sleep(min(1.0, _WRITE_RESEND_BACKOFF_SECONDS * 2 ** (resend - 1)))
-            result = await transport_write(write)
-            if result.outcome is ActivationWriteOutcome.UNSUPPORTED:
-                # Nothing was written, and no later write will be either.
-                self._writes_unsupported = True
-                return result
-            if result.outcome not in (
-                ActivationWriteOutcome.RETRY,
-                ActivationWriteOutcome.NOT_ATTEMPTED,
-            ):
-                return result
-        raise ActivationError(
-            ActivationErrorCode.UNKNOWN_OUTCOME,
-            f"runtime did not record the step write: {result.message or result.outcome.value}",
-            activation_id=result.activation_id,
-            attempt=write.attempt,
-        )
+        result = await transport_write(write)
+        if result.outcome is ActivationWriteOutcome.UNSUPPORTED:
+            self._turn_writes_off(write.request, result)
+        return result
 
     async def _run_written(
         self,
@@ -1757,7 +1811,9 @@ class ActivationClient:
         attempt, claimed, running = step_writes.claim(expected_id)
         if not claimed:
             if running:
-                # What a begin answers while the same step runs: WAIT.
+                # A begin for a step active under this worker answers EXECUTE
+                # with the same fence, which would run the body twice at once,
+                # so this second run is refused as contended instead.
                 raise ActivationError(
                     ActivationErrorCode.CONTENDED,
                     f"activation is already executing in attempt {attempt}",
@@ -1789,9 +1845,16 @@ class ActivationClient:
             await step.stop(wait=True)
 
             if step.admitted is not None:
-                # A child needed the step active and the runtime took no
-                # write, so the step was begun the classic way mid-run.
-                return _Fallback(outcome, step.admitted)
+                # A child needed the step active and the late begin didn't
+                # record its start, so the step was begun the classic way
+                # mid-run.
+                return _Fallback(outcome, step.admitted, attempt)
+            if step.not_started:
+                # The late begin was answered without recording the start:
+                # the classic begin decides this step.
+                if step.stops_writes:
+                    step_writes.stop()
+                return _Fallback(outcome, None, attempt)
             failure: ActivationWriteFailure | None = None
             if outcome.error is not None:
                 failure = self._failure(spec, outcome.error, attempt)
@@ -1809,8 +1872,8 @@ class ActivationClient:
                 step_writes.stop()
                 if step.started is not None:
                     # The late begin made the step active under this attempt,
-                    # so a begin would answer WAIT: settle it under that
-                    # start's fence instead.
+                    # so a begin would answer EXECUTE with that start's fence:
+                    # settle it under that fence without asking.
                     return _Fallback(
                         outcome,
                         ActivationDecision(
@@ -1820,8 +1883,11 @@ class ActivationClient:
                             accepted_journal_offset=step.started.accepted_journal_offset,
                             fence_token=step.started.fence_token,
                         ),
+                        attempt,
                     )
-                return _Fallback(outcome, None)
+                # The classic begin decides; the guard in run() reuses the
+                # body's outcome only for the attempt that ran.
+                return _Fallback(outcome, None, attempt)
             if written.outcome in (
                 ActivationWriteOutcome.WRITTEN,
                 ActivationWriteOutcome.REPLAYED,
@@ -1871,6 +1937,7 @@ class ActivationClient:
                 # The step had a recorded state this worker didn't know about,
                 # so it no longer knows what the run has recorded.
                 step_writes.stop()
+                self._log_decided(request, attempt, written)
                 decision = written.decision
                 if decision is None or decision.activation_id != expected_id:
                     raise ActivationError(
@@ -1881,8 +1948,9 @@ class ActivationClient:
                     )
                 if decision.kind is ActivationDecisionKind.EXECUTE:
                     # Nothing is recorded for the attempt that ran: begin the
-                    # step and record what the body already produced.
-                    return _Fallback(outcome, None)
+                    # step, and record what the body already produced if the
+                    # begin admits that attempt.
+                    return _Fallback(outcome, None, attempt)
                 # REPLAY returns what was recorded; anything else raises what
                 # a begin's answer would.
                 return _Fallback(None, decision)

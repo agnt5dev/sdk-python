@@ -203,9 +203,9 @@ pub struct PyActivationFailureReceipt {
 }
 
 /// What became of one step write. `outcome` is the runtime's answer
-/// (`WRITTEN`, `REPLAYED`, `DECIDED`, `REFUSED`, `NOT_ATTEMPTED`, `RETRY`), or
-/// `UNSUPPORTED` when the runtime doesn't take step writes and nothing was
-/// written.
+/// (`WRITTEN`, `REPLAYED`, `DECIDED` or `REFUSED`), or `UNSUPPORTED` when the
+/// runtime doesn't take step writes and the step goes to the classic calls.
+/// sdk-core's queue resends `RETRY` and `NOT_ATTEMPTED` itself.
 #[pyclass]
 #[derive(Clone)]
 pub struct PyActivationWriteResult {
@@ -231,6 +231,11 @@ pub struct PyActivationWriteResult {
     pub error_code: String,
     #[pyo3(get)]
     pub message: String,
+    /// On `UNSUPPORTED`: an earlier send of this write got `RETRY`, no
+    /// answer or a timeout, so it may have been written. It changes only what
+    /// an error or a warning says: the classic begin decides either way.
+    #[pyo3(get)]
+    pub maybe_written: bool,
 }
 
 impl PyActivationClient {
@@ -530,13 +535,17 @@ fn write_result_to_python(result: ActivationWriteResult) -> PyResult<PyActivatio
         decision,
         error_code,
         message,
+        maybe_written: false,
     })
 }
 
 fn write_reply_to_python(reply: ActivationWriteReply) -> PyResult<PyActivationWriteResult> {
     match reply {
         ActivationWriteReply::Result(result) => write_result_to_python(*result),
-        ActivationWriteReply::Unsupported(message) => Ok(PyActivationWriteResult {
+        ActivationWriteReply::Unsupported {
+            message,
+            maybe_written,
+        } => Ok(PyActivationWriteResult {
             outcome: "UNSUPPORTED".to_string(),
             activation_id: String::new(),
             attempt: 0,
@@ -546,6 +555,7 @@ fn write_reply_to_python(reply: ActivationWriteReply) -> PyResult<PyActivationWr
             decision: None,
             error_code: String::new(),
             message,
+            maybe_written,
         }),
     }
 }
@@ -611,6 +621,225 @@ fn write_outcome(
             })
         },
     )
+}
+
+/// The run and the write `write_activation` sends, from its arguments in the
+/// order Python passes them. Kept apart from the call so a test can check
+/// that every argument lands in its field.
+#[allow(clippy::too_many_arguments)]
+fn activation_write_from_args(
+    project_id: String,
+    run_id: String,
+    parent_activation_id: String,
+    kind: i32,
+    stable_key: String,
+    input_digest: Vec<u8>,
+    definition_digest: Vec<u8>,
+    recovery_policy: i32,
+    worker_session_id: String,
+    run_authority: Vec<u8>,
+    lease_authority: Vec<u8>,
+    display_name: String,
+    input_data: Vec<u8>,
+    display_parent_correlation_id: String,
+    attempt: u32,
+    started_at_ms: i64,
+    completed: Option<PyWriteCompletion>,
+    failed: Option<PyWriteFailure>,
+) -> PyResult<(RunWriteScope, ActivationWrite)> {
+    if completed.is_some() && failed.is_some() {
+        return Err(bridge_error(
+            "INVALID_ARGUMENT",
+            "a step write carries one outcome, not both",
+            "",
+            attempt,
+        ));
+    }
+    let scope = RunWriteScope {
+        worker_session_id: worker_session_id.clone(),
+        project_id: project_id.clone(),
+        run_id: run_id.clone(),
+        run_authority: run_authority.clone(),
+        lease_authority: lease_authority.clone(),
+    };
+    let write = ActivationWrite {
+        begin: Some(BeginActivationRequest {
+            project_id,
+            run_id,
+            parent_activation_id,
+            kind,
+            stable_key,
+            input_digest,
+            definition_digest,
+            recovery_policy,
+            worker_session_id,
+            run_authority,
+            lease_authority,
+            display_name,
+            input_data,
+            display_parent_correlation_id,
+            ..Default::default()
+        }),
+        attempt,
+        started_at_ms,
+        outcome: write_outcome(completed, failed),
+    };
+    Ok((scope, write))
+}
+
+fn payload_bytes(payload: &Option<ActivationPayload>) -> Option<&[u8]> {
+    match payload.as_ref()?.value.as_ref()? {
+        activation_payload::Value::InlineData(data) => Some(data),
+        _ => None,
+    }
+}
+
+fn usage_json(usage: &Option<ActivationUsage>) -> serde_json::Value {
+    match usage {
+        Some(usage) => serde_json::json!({
+            "tokens_in": usage.tokens_in,
+            "tokens_out": usage.tokens_out,
+            "cost_usd": usage.cost_usd,
+            "latency_ms": usage.latency_ms,
+            "provider": usage.provider,
+            "model": usage.model,
+            "cached_tokens": usage.cached_tokens,
+        }),
+        None => serde_json::Value::Null,
+    }
+}
+
+fn evidence_json(evidence: &[ActivationEvidence]) -> serde_json::Value {
+    evidence
+        .iter()
+        .map(|item| {
+            serde_json::json!({
+                "evidence_type": item.evidence_type,
+                "payload": payload_bytes(&item.payload),
+                "sha256": item.sha256,
+            })
+        })
+        .collect()
+}
+
+/// The fields of the write `write_activation` would send for these
+/// arguments, as JSON, without sending it. Python's tests use it to check
+/// that the bridge maps every argument to its field: CI builds this module,
+/// but the crate's own Rust tests can't link against libpython there.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (
+    project_id,
+    run_id,
+    parent_activation_id,
+    kind,
+    stable_key,
+    input_digest,
+    definition_digest,
+    recovery_policy,
+    worker_session_id,
+    run_authority,
+    lease_authority,
+    display_name,
+    input_data,
+    display_parent_correlation_id,
+    attempt,
+    started_at_ms,
+    completed = None,
+    failed = None,
+))]
+fn _describe_activation_write(
+    project_id: String,
+    run_id: String,
+    parent_activation_id: String,
+    kind: i32,
+    stable_key: String,
+    input_digest: Vec<u8>,
+    definition_digest: Vec<u8>,
+    recovery_policy: i32,
+    worker_session_id: String,
+    run_authority: Vec<u8>,
+    lease_authority: Vec<u8>,
+    display_name: String,
+    input_data: Vec<u8>,
+    display_parent_correlation_id: String,
+    attempt: u32,
+    started_at_ms: i64,
+    completed: Option<PyWriteCompletion>,
+    failed: Option<PyWriteFailure>,
+) -> PyResult<String> {
+    let (scope, write) = activation_write_from_args(
+        project_id,
+        run_id,
+        parent_activation_id,
+        kind,
+        stable_key,
+        input_digest,
+        definition_digest,
+        recovery_policy,
+        worker_session_id,
+        run_authority,
+        lease_authority,
+        display_name,
+        input_data,
+        display_parent_correlation_id,
+        attempt,
+        started_at_ms,
+        completed,
+        failed,
+    )?;
+    let begin = write.begin.unwrap_or_default();
+    let outcome = match write.outcome {
+        Some(activation_write::Outcome::Completed(completed)) => serde_json::json!({
+            "completed": {
+                "output": payload_bytes(&completed.output),
+                "output_digest": completed.output_digest,
+                "usage": usage_json(&completed.usage),
+                "evidence": evidence_json(&completed.evidence),
+            }
+        }),
+        Some(activation_write::Outcome::Failed(failed)) => serde_json::json!({
+            "failed": {
+                "error_code": failed.error_code,
+                "error_data": payload_bytes(&failed.error_data),
+                "retryable": failed.retryable,
+                "latency_ms": failed.latency_ms,
+                "evidence": evidence_json(&failed.evidence),
+                "usage": usage_json(&failed.usage),
+                "external_outcome_certainty": failed.external_outcome_certainty,
+            }
+        }),
+        None => serde_json::Value::Null,
+    };
+    Ok(serde_json::json!({
+        "scope": {
+            "worker_session_id": scope.worker_session_id,
+            "project_id": scope.project_id,
+            "run_id": scope.run_id,
+            "run_authority": scope.run_authority,
+            "lease_authority": scope.lease_authority,
+        },
+        "begin": {
+            "project_id": begin.project_id,
+            "run_id": begin.run_id,
+            "parent_activation_id": begin.parent_activation_id,
+            "kind": begin.kind,
+            "stable_key": begin.stable_key,
+            "input_digest": begin.input_digest,
+            "definition_digest": begin.definition_digest,
+            "recovery_policy": begin.recovery_policy,
+            "worker_session_id": begin.worker_session_id,
+            "run_authority": begin.run_authority,
+            "lease_authority": begin.lease_authority,
+            "display_name": begin.display_name,
+            "input_data": begin.input_data,
+            "display_parent_correlation_id": begin.display_parent_correlation_id,
+        },
+        "attempt": write.attempt,
+        "started_at_ms": write.started_at_ms,
+        "outcome": outcome,
+    })
+    .to_string())
 }
 
 #[pymethods]
@@ -921,51 +1150,34 @@ impl PyActivationClient {
         completed: Option<PyWriteCompletion>,
         failed: Option<PyWriteFailure>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        if completed.is_some() && failed.is_some() {
-            return Err(bridge_error(
-                "INVALID_ARGUMENT",
-                "a step write carries one outcome, not both",
-                "",
-                attempt,
-            ));
-        }
+        let (scope, write) = activation_write_from_args(
+            project_id,
+            run_id,
+            parent_activation_id,
+            kind,
+            stable_key,
+            input_digest,
+            definition_digest,
+            recovery_policy,
+            worker_session_id,
+            run_authority,
+            lease_authority,
+            display_name,
+            input_data,
+            display_parent_correlation_id,
+            attempt,
+            started_at_ms,
+            completed,
+            failed,
+        )?;
         let writes = self.writes.clone();
         let endpoint = self.endpoint.clone();
         let worker = self.worker.clone();
         future_into_py(
             py,
             reconnect_after_panic(self.writes.clone(), async move {
-                Self::flush_worker_events(worker, &run_id).await?;
+                Self::flush_worker_events(worker, &scope.run_id).await?;
                 let queue = Self::connected_write_queue(writes, endpoint).await?;
-                let scope = RunWriteScope {
-                    worker_session_id: worker_session_id.clone(),
-                    project_id: project_id.clone(),
-                    run_id: run_id.clone(),
-                    run_authority: run_authority.clone(),
-                    lease_authority: lease_authority.clone(),
-                };
-                let write = ActivationWrite {
-                    begin: Some(BeginActivationRequest {
-                        project_id,
-                        run_id,
-                        parent_activation_id,
-                        kind,
-                        stable_key,
-                        input_digest,
-                        definition_digest,
-                        recovery_policy,
-                        worker_session_id,
-                        run_authority,
-                        lease_authority,
-                        display_name,
-                        input_data,
-                        display_parent_correlation_id,
-                        ..Default::default()
-                    }),
-                    attempt,
-                    started_at_ms,
-                    outcome: write_outcome(completed, failed),
-                };
                 let reply = queue.submit(scope, write).await.map_err(activation_error)?;
                 write_reply_to_python(reply)
             }),
@@ -1022,6 +1234,7 @@ pub fn register_activation_client(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyActivationCompletionReceipt>()?;
     m.add_class::<PyActivationFailureReceipt>()?;
     m.add_class::<PyActivationWriteResult>()?;
+    m.add_function(wrap_pyfunction!(_describe_activation_write, m)?)?;
     Ok(())
 }
 
@@ -1300,13 +1513,22 @@ mod tests {
 
     #[test]
     fn an_unsupported_write_reaches_python_as_its_own_outcome() {
-        let result = write_reply_to_python(ActivationWriteReply::Unsupported(
-            "no WriteActivations".to_string(),
-        ))
+        let result = write_reply_to_python(ActivationWriteReply::Unsupported {
+            message: "no WriteActivations".to_string(),
+            maybe_written: false,
+        })
         .expect("UNSUPPORTED");
         assert_eq!(result.outcome, "UNSUPPORTED");
         assert_eq!(result.message, "no WriteActivations");
+        assert!(!result.maybe_written);
         assert!(result.decision.is_none());
+
+        let landed = write_reply_to_python(ActivationWriteReply::Unsupported {
+            message: "no WriteActivations".to_string(),
+            maybe_written: true,
+        })
+        .expect("UNSUPPORTED");
+        assert!(landed.maybe_written, "an earlier send may have landed");
     }
 
     #[test]

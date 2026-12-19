@@ -4,22 +4,26 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 from dataclasses import replace
 
 import pytest
 
+from agnt5 import _core
 from agnt5 import activation as activation_module
 from agnt5.activation import (
     ActivationClient,
     ActivationCompletionReceipt,
     ActivationDecision,
     ActivationDecisionKind,
+    ActivationEvidence,
     ActivationFailureReceipt,
     ActivationKind,
     ActivationRecoveryPolicy,
     ActivationUsage,
     ActivationWrite,
     ActivationWriteCompletion,
+    ActivationWriteFailure,
     ActivationWriteOutcome,
     ActivationWriteResult,
     BeginActivationRequest,
@@ -49,11 +53,6 @@ def clear_function_registry():
     FunctionRegistry.clear()
 
 
-@pytest.fixture(autouse=True)
-def fast_resends(monkeypatch):
-    monkeypatch.setattr(activation_module, "_WRITE_RESEND_BACKOFF_SECONDS", 0)
-
-
 def step_id(key, run_id="run-1", parent=""):
     return activation_id("project-1", run_id, parent, ActivationKind.STEP, key)
 
@@ -62,9 +61,14 @@ class WritesTransport:
     """A runtime that takes step writes. ``answer`` decides each write;
     by default every write is WRITTEN, as for a step with nothing recorded."""
 
-    def __init__(self, answer=None):
+    def __init__(self, answer=None, begin_answer=None):
         self.calls = []
         self.answer = answer or (lambda write, index: None)
+        # Decides each begin from the default EXECUTE answer; None keeps it.
+        self.begin_answer = begin_answer or (lambda request, decision: None)
+        # Set when a write arrives, so a test can wait for one in place of a
+        # clock.
+        self.wrote = asyncio.Event()
 
     def kinds(self):
         return [call[0] for call in self.calls]
@@ -74,7 +78,7 @@ class WritesTransport:
 
     async def begin(self, request):
         self.calls.append(("begin", request))
-        return ActivationDecision(
+        decision = ActivationDecision(
             kind=ActivationDecisionKind.EXECUTE,
             activation_id=activation_id(
                 request.project_id,
@@ -87,6 +91,7 @@ class WritesTransport:
             accepted_journal_offset=11,
             fence_token=b"begin-fence",
         )
+        return self.begin_answer(request, decision) or decision
 
     async def complete(self, **request):
         self.calls.append(("complete", request))
@@ -107,7 +112,10 @@ class WritesTransport:
 
     async def write(self, write):
         self.calls.append(("write", write))
+        self.wrote.set()
         answer = self.answer(write, len(self.writes()) - 1)
+        if isinstance(answer, Exception):
+            raise answer
         if answer is not None:
             return answer
         return written(write)
@@ -433,26 +441,10 @@ async def test_a_refused_write_raises_the_runtimes_error():
 @pytest.mark.parametrize(
     "outcome", [ActivationWriteOutcome.RETRY, ActivationWriteOutcome.NOT_ATTEMPTED]
 )
-async def test_an_undecided_write_is_sent_again_unchanged(outcome):
-    transport = WritesTransport(lambda write, index: written(write, outcome) if index < 2 else None)
-    context, _ = workflow_context(transport)
-
-    async def load():
-        return 1
-
-    assert await context.step("load", load) == 1
-    writes = transport.writes()
-    assert len(writes) == 3
-    assert writes[0] == writes[1] == writes[2]
-
-
-@pytest.mark.asyncio
-async def test_a_write_that_never_settles_is_an_unknown_outcome():
-    transport = WritesTransport(
-        lambda write, _index: replace(
-            written(write, ActivationWriteOutcome.RETRY), message="partition has no leader"
-        )
-    )
+async def test_an_undecided_answer_is_an_unknown_outcome_and_not_resent(outcome):
+    # sdk-core's queue resends these until they settle; one reaching Python
+    # means something is wrong, and resending it here would hide that.
+    transport = WritesTransport(lambda write, _index: written(write, outcome))
     context, _ = workflow_context(transport)
 
     async def load():
@@ -461,9 +453,7 @@ async def test_a_write_that_never_settles_is_an_unknown_outcome():
     with pytest.raises(ActivationError) as caught:
         await context.step("load", load)
     assert caught.value.code is ActivationErrorCode.UNKNOWN_OUTCOME
-    assert "partition has no leader" in str(caught.value)
-    assert len(transport.writes()) == activation_module._WRITE_RESEND_ATTEMPTS
-    assert "begin" not in transport.kinds()
+    assert transport.kinds() == ["write"]
 
 
 # --- UNSUPPORTED and the other classic fallbacks --------------------------
@@ -514,6 +504,138 @@ async def test_a_failed_step_falls_back_with_its_error_when_writes_are_unsupport
     assert runs == 1
     assert transport.kinds() == ["write", "begin", "fail"]
     assert transport.calls[2][1]["fence_token"] == b"begin-fence"
+
+
+def unsupported(maybe_written=False):
+    return lambda _write, _index: ActivationWriteResult(
+        outcome=ActivationWriteOutcome.UNSUPPORTED,
+        message="no WriteActivations",
+        maybe_written=maybe_written,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_write_that_may_have_landed_then_unsupported_replays_what_was_recorded():
+    # An earlier send may have recorded the step; the classic begin replays
+    # it, so the recorded result is used and the body doesn't run again.
+    transport = WritesTransport(
+        unsupported(maybe_written=True),
+        begin_answer=lambda _request, decision: replace(
+            decision,
+            kind=ActivationDecisionKind.REPLAY,
+            fence_token=b"",
+            replay_output=b'"recorded"',
+        ),
+    )
+    context, entity = workflow_context(transport)
+    runs = 0
+
+    async def load():
+        nonlocal runs
+        runs += 1
+        return "ours"
+
+    assert await context.step("load", load) == "recorded"
+    assert runs == 1
+    assert transport.kinds() == ["write", "begin"]
+    assert entity.get_completed_step("step:load:0") == "recorded"
+
+
+@pytest.mark.asyncio
+async def test_a_write_that_may_have_landed_then_unsupported_runs_again_as_the_admitted_attempt():
+    # An earlier send may have recorded attempt 1 as a failure left to retry;
+    # the classic begin admits attempt 2, so the body runs again as that
+    # attempt instead of recording attempt 1's outcome under it.
+    transport = WritesTransport(
+        unsupported(maybe_written=True),
+        begin_answer=lambda _request, decision: replace(decision, attempt=2),
+    )
+    context, _ = workflow_context(transport)
+    runs = []
+
+    async def load():
+        runs.append(context.activation.attempt)
+        return len(runs)
+
+    assert await context.step("load", load) == 2
+    assert runs == [1, 2]
+    assert transport.kinds() == ["write", "begin", "complete"]
+    complete = transport.calls[2][1]
+    assert complete["attempt"] == 2
+    assert json.loads(complete["output"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_decided_execute_for_another_attempt_runs_the_body_again():
+    transport = WritesTransport(
+        lambda write, _index: decided(write, ActivationDecisionKind.EXECUTE, attempt=3),
+        begin_answer=lambda _request, decision: replace(decision, attempt=3),
+    )
+    context, _ = workflow_context(transport)
+    runs = 0
+
+    async def load():
+        nonlocal runs
+        runs += 1
+        return runs
+
+    assert await context.step("load", load) == 2
+    assert runs == 2
+    assert transport.kinds() == ["write", "begin", "complete"]
+    assert transport.calls[2][1]["attempt"] == 3
+
+
+@pytest.mark.asyncio
+async def test_writes_turn_off_with_one_warning_and_come_back_for_a_new_session(caplog):
+    transport = WritesTransport(
+        lambda write, _index: unsupported()(write, _index)
+        if write.request.worker_session_id == "session-1"
+        else None
+    )
+    client = ActivationClient(transport)
+
+    async def load():
+        return 1
+
+    with caplog.at_level(logging.WARNING, logger="agnt5.activation"):
+        first, _ = workflow_context(transport, client=client)
+        assert await first.step("load", load) == 1
+        second, _ = workflow_context(transport, client=client, run_id="run-2")
+        assert await second.step("load", load) == 1
+    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    for part in ("UNSUPPORTED", "no WriteActivations", "session-1", "run-1"):
+        assert part in message, part
+    assert client.writes_off_for("session-1")
+    assert transport.kinds() == ["write", "begin", "complete", "begin", "complete"]
+
+    # The worker registered again and its new session negotiated step writes.
+    third, _ = workflow_context(transport, client=client, run_id="run-3")
+    third._trace_metadata["worker_session_id"] = "session-2"
+    assert await third.step("load", load) == 1
+    assert transport.kinds()[5:] == ["write"]
+    assert not client.writes_off_for("session-2")
+
+
+@pytest.mark.asyncio
+async def test_a_decided_write_is_logged_at_info(caplog):
+    transport = WritesTransport(
+        lambda write, _index: decided(
+            write, ActivationDecisionKind.REPLAY, replay_output=b'"recorded"'
+        )
+    )
+    context, _ = workflow_context(transport)
+
+    async def load():
+        return "ours"
+
+    with caplog.at_level(logging.INFO, logger="agnt5.activation"):
+        assert await context.step("load", load) == "recorded"
+    [record] = [record for record in caplog.records if "already recorded" in record.getMessage()]
+    assert record.levelno == logging.INFO
+    assert "step:load:0" in record.getMessage()
+    assert "REPLAY" in record.getMessage()
 
 
 @pytest.mark.asyncio
@@ -638,12 +760,13 @@ async def test_the_same_step_again_replays_through_the_classic_begin():
 
 @pytest.mark.asyncio
 async def test_a_long_step_writes_its_start_then_its_outcome(monkeypatch):
-    monkeypatch.setattr(activation_module, "_LATE_BEGIN_SECONDS", 0.01)
+    # The step outlasts the threshold: it waits for its late begin to arrive.
+    monkeypatch.setattr(activation_module, "_LATE_BEGIN_SECONDS", 0)
     transport = WritesTransport()
     context, _ = workflow_context(transport)
 
     async def load():
-        await asyncio.sleep(0.1)
+        await asyncio.wait_for(transport.wrote.wait(), 5)
         # The start is recorded while the step still runs.
         assert len(transport.writes()) == 1
         return 3
@@ -672,7 +795,7 @@ async def test_a_short_step_sends_no_late_begin():
 
 @pytest.mark.asyncio
 async def test_a_started_step_is_settled_under_its_fence_when_writes_turn_off(monkeypatch):
-    monkeypatch.setattr(activation_module, "_LATE_BEGIN_SECONDS", 0.01)
+    monkeypatch.setattr(activation_module, "_LATE_BEGIN_SECONDS", 0)
     transport = WritesTransport(
         lambda write, index: ActivationWriteResult(outcome=ActivationWriteOutcome.UNSUPPORTED)
         if index == 1
@@ -681,11 +804,12 @@ async def test_a_started_step_is_settled_under_its_fence_when_writes_turn_off(mo
     context, _ = workflow_context(transport)
 
     async def load():
-        await asyncio.sleep(0.1)
+        await asyncio.wait_for(transport.wrote.wait(), 5)
         return 3
 
     assert await context.step("load", load) == 3
-    # A begin would answer WAIT for a step active under this attempt.
+    # A begin would answer EXECUTE with the late begin's fence for a step
+    # active under this attempt, so the step is settled under it directly.
     assert transport.kinds() == ["write", "write", "complete"]
     complete = transport.calls[2][1]
     assert complete["fence_token"] == b"late-fence"
@@ -749,6 +873,144 @@ async def test_a_child_in_a_written_step_begins_the_step_classically_without_wri
     assert transport.calls[3][1]["fence_token"] == b"begin-fence"
 
 
+def call_kinds(transport):
+    """Each call with the activation kind it was for."""
+
+    kinds = []
+    for kind, call in transport.calls:
+        if kind == "write":
+            kinds.append((kind, call.request.kind))
+        elif kind == "begin":
+            kinds.append((kind, call.kind))
+        else:
+            kinds.append((kind, None))
+    return kinds
+
+
+def child_request(parent):
+    return step_request(
+        kind=ActivationKind.CHILD,
+        stable_key="child:helper",
+        parent_activation_id=parent,
+        child=ChildActivationLinkage(
+            "child:helper", "child_1", "s", b"d" * 32, ChildJoinPolicy.REQUIRED
+        ),
+    )
+
+
+async def _delegate_then_save(context, client, transport):
+    """A step that starts a child, then a second step of the invocation."""
+
+    async def delegate():
+        await client.begin(child_request(context.activation.activation_id))
+        return "done"
+
+    async def save():
+        return "saved"
+
+    assert await asyncio.wait_for(context.step("delegate", delegate), 5) == "done"
+    assert await context.step("save", save) == "saved"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "late_answer, stops_writes",
+    [
+        (lambda write: decided(write, ActivationDecisionKind.EXECUTE, attempt=1), True),
+        (
+            lambda write: replace(
+                written(write, ActivationWriteOutcome.REFUSED),
+                error_code="INVALID_ARGUMENT",
+                message="no",
+            ),
+            False,
+        ),
+        (lambda write: ActivationError(ActivationErrorCode.UNKNOWN_OUTCOME, "lost"), False),
+    ],
+    ids=["decided", "refused", "error"],
+)
+async def test_a_child_begins_after_a_classic_begin_when_the_late_begin_records_nothing(
+    monkeypatch, late_answer, stops_writes
+):
+    monkeypatch.setattr(activation_module, "_LATE_BEGIN_SECONDS", 60)
+    transport = WritesTransport(lambda write, index: late_answer(write) if index == 0 else None)
+    client = ActivationClient(transport)
+    context, _ = workflow_context(transport, client=client)
+
+    await _delegate_then_save(context, client, transport)
+
+    kinds = call_kinds(transport)
+    # The late begin, then the step's classic begin before the child's, and
+    # the step settled under that begin's fence.
+    assert kinds[:4] == [
+        ("write", ActivationKind.STEP),
+        ("begin", ActivationKind.STEP),
+        ("begin", ActivationKind.CHILD),
+        ("complete", None),
+    ]
+    assert transport.calls[3][1]["fence_token"] == b"begin-fence"
+    # DECIDED ends step writes for the invocation; a refusal or an error
+    # affects only the step it answered.
+    assert transport.kinds()[4:] == (["begin", "complete"] if stops_writes else ["write"])
+
+
+@pytest.mark.asyncio
+async def test_a_classic_begin_for_a_child_that_does_not_execute_is_not_kept(monkeypatch):
+    monkeypatch.setattr(activation_module, "_LATE_BEGIN_SECONDS", 60)
+
+    def replay_steps(request, decision):
+        if request.kind == ActivationKind.STEP:
+            return replace(
+                decision,
+                kind=ActivationDecisionKind.REPLAY,
+                fence_token=b"",
+                replay_output=b'"recorded"',
+            )
+        return None
+
+    transport = WritesTransport(unsupported(), begin_answer=replay_steps)
+    client = ActivationClient(transport)
+    context, _ = workflow_context(transport, client=client)
+
+    async def delegate():
+        await client.begin(child_request(context.activation.activation_id))
+        return "done"
+
+    # The child's begin went ahead and the runtime decided it; the step's own
+    # outcome gets the same REPLAY decision.
+    assert await asyncio.wait_for(context.step("delegate", delegate), 5) == "recorded"
+    assert call_kinds(transport) == [
+        ("write", ActivationKind.STEP),
+        ("begin", ActivationKind.STEP),
+        ("begin", ActivationKind.CHILD),
+        ("begin", ActivationKind.STEP),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_model_call_in_a_written_step_does_not_record_the_steps_start(monkeypatch):
+    monkeypatch.setattr(activation_module, "_LATE_BEGIN_SECONDS", 60)
+    transport = WritesTransport()
+    client = ActivationClient(transport)
+    context, _ = workflow_context(transport, client=client)
+
+    async def ask():
+        await client.begin(
+            step_request(
+                kind=ActivationKind.MODEL,
+                stable_key="model:ask",
+                parent_activation_id=context.activation.activation_id,
+                model_bounds=ModelCallBounds("openai", "openai/gpt", 0, 10),
+            )
+        )
+        return "answer"
+
+    assert await context.step("ask", ask) == "answer"
+    begin, finish = transport.calls
+    assert begin[0] == "begin" and begin[1].kind == ActivationKind.MODEL
+    assert finish[0] == "write" and finish[1].completed is not None
+
+
 # --- The native boundary --------------------------------------------------
 
 
@@ -763,6 +1025,7 @@ class NativeWriteResult:
         self.decision = None
         self.error_code = ""
         self.message = ""
+        self.maybe_written = False
         self.__dict__.update(fields)
 
 
@@ -843,3 +1106,205 @@ async def test_the_native_transport_maps_a_write_error_to_an_activation_error():
     with pytest.raises(ActivationError) as caught:
         await NativeActivationTransport(Failing()).write(ActivationWrite(step_request(), 1, 0))
     assert caught.value.code is ActivationErrorCode.UNKNOWN_OUTCOME
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_outcome_from_the_queue_keeps_its_detail():
+    # sdk-core names the run, the step, the attempts, the last cause and
+    # whether the write may have been recorded; Python passes it on whole.
+    detail = (
+        "WriteActivations did not settle step `step:load:0` of run `run-1` after 20 "
+        "attempts (last cause: RETRY: no leader); it may have been written: yes"
+    )
+
+    class GivingUp:
+        async def write_activation(self, *args, **kwargs):
+            raise RuntimeError(
+                "AGNT5_ACTIVATION_ERROR:"
+                + json.dumps(
+                    {"code": "UNKNOWN_OUTCOME", "message": detail, "activationId": "", "attempt": 1}
+                )
+            )
+
+    with pytest.raises(ActivationError) as caught:
+        await NativeActivationTransport(GivingUp()).write(ActivationWrite(step_request(), 1, 0))
+    assert caught.value.code is ActivationErrorCode.UNKNOWN_OUTCOME
+    assert detail in str(caught.value)
+
+
+@pytest.mark.asyncio
+async def test_the_native_transport_reads_maybe_written():
+    transport = NativeActivationTransport(
+        NativeWriter(NativeWriteResult(outcome="UNSUPPORTED", maybe_written=True))
+    )
+    result = await transport.write(ActivationWrite(step_request(), 1, 0))
+    assert result.outcome is ActivationWriteOutcome.UNSUPPORTED
+    assert result.maybe_written is True
+
+
+class DescribingNative:
+    """The compiled bridge's own conversion behind ``write_activation``: it
+    records the fields of the write it would send."""
+
+    def __init__(self):
+        self.described = []
+
+    async def write_activation(self, *args, **kwargs):
+        self.described.append(json.loads(_core._describe_activation_write(*args, **kwargs)))
+        return NativeWriteResult()
+
+
+def distinct_request():
+    # Every field distinct, so an argument in the wrong place shows.
+    return BeginActivationRequest(
+        project_id="project-a",
+        run_id="run-b",
+        parent_activation_id="parent-c",
+        kind=ActivationKind.STEP,
+        stable_key="step:d:0",
+        input_digest=b"\x01" * 32,
+        definition_digest=b"\x02" * 32,
+        recovery_policy=ActivationRecoveryPolicy.IDEMPOTENT_RETRY,
+        worker_session_id="session-e",
+        run_authority=b"run-authority-f",
+        lease_authority=b"lease-authority-g",
+        display_name="display-h",
+        input_data=b'{"i":1}',
+        display_parent_correlation_id="correlation-j",
+    )
+
+
+@pytest.mark.asyncio
+async def test_every_write_argument_lands_in_its_field_across_the_native_bridge():
+    native = DescribingNative()
+    request = distinct_request()
+    await NativeActivationTransport(native).write(
+        ActivationWrite(
+            request,
+            7,
+            1_700_000_000_123,
+            completed=ActivationWriteCompletion(
+                b'"out"',
+                ActivationUsage(
+                    tokens_in=11,
+                    tokens_out=12,
+                    cost_usd=0.5,
+                    latency_ms=13,
+                    provider="provider-k",
+                    model="model-l",
+                    cached_tokens=14,
+                ),
+                evidence=(ActivationEvidence("kind-m", b"payload-n", b"\x03" * 32),),
+            ),
+        )
+    )
+    [described] = native.described
+    begin = described["begin"]
+    assert begin == {
+        "project_id": "project-a",
+        "run_id": "run-b",
+        "parent_activation_id": "parent-c",
+        "kind": int(ActivationKind.STEP),
+        "stable_key": "step:d:0",
+        "input_digest": list(b"\x01" * 32),
+        "definition_digest": list(b"\x02" * 32),
+        "recovery_policy": int(ActivationRecoveryPolicy.IDEMPOTENT_RETRY),
+        "worker_session_id": "session-e",
+        "run_authority": list(b"run-authority-f"),
+        "lease_authority": list(b"lease-authority-g"),
+        "display_name": "display-h",
+        "input_data": list(b'{"i":1}'),
+        "display_parent_correlation_id": "correlation-j",
+    }
+    assert described["scope"] == {
+        "worker_session_id": "session-e",
+        "project_id": "project-a",
+        "run_id": "run-b",
+        "run_authority": list(b"run-authority-f"),
+        "lease_authority": list(b"lease-authority-g"),
+    }
+    assert described["attempt"] == 7
+    assert described["started_at_ms"] == 1_700_000_000_123
+    completed = described["outcome"]["completed"]
+    assert completed["output"] == list(b'"out"')
+    assert completed["output_digest"] == list(hashlib.sha256(b'"out"').digest())
+    assert completed["usage"] == {
+        "tokens_in": 11,
+        "tokens_out": 12,
+        "cost_usd": 0.5,
+        "latency_ms": 13,
+        "provider": "provider-k",
+        "model": "model-l",
+        "cached_tokens": 14,
+    }
+    assert completed["evidence"] == [
+        {"evidence_type": "kind-m", "payload": list(b"payload-n"), "sha256": list(b"\x03" * 32)}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_write_and_a_late_begin_cross_the_native_bridge_whole():
+    native = DescribingNative()
+    transport = NativeActivationTransport(native)
+    request = distinct_request()
+    await transport.write(
+        ActivationWrite(
+            request,
+            2,
+            5,
+            failed=ActivationWriteFailure(
+                error_code="STEP_FAILED",
+                error_data=b'{"message":"boom"}',
+                retryable=True,
+                latency_ms=21,
+                evidence=(ActivationEvidence("kind-o", b"payload-p", b"\x04" * 32),),
+                usage=ActivationUsage(tokens_in=1, tokens_out=2, cost_usd=0.25, latency_ms=21),
+            ),
+        )
+    )
+    await transport.write(ActivationWrite(request, 3, 6))
+    failed_write, late_begin = native.described
+    failed = failed_write["outcome"]["failed"]
+    assert failed["error_code"] == "STEP_FAILED"
+    assert failed["error_data"] == list(b'{"message":"boom"}')
+    assert failed["retryable"] is True
+    assert failed["latency_ms"] == 21
+    assert failed["evidence"] == [
+        {"evidence_type": "kind-o", "payload": list(b"payload-p"), "sha256": list(b"\x04" * 32)}
+    ]
+    assert failed["usage"]["tokens_in"] == 1
+    assert failed["usage"]["tokens_out"] == 2
+    assert failed["usage"]["cost_usd"] == 0.25
+    assert failed["usage"]["latency_ms"] == 21
+    # A step's error is recorded with an unknown external outcome.
+    assert failed["external_outcome_certainty"] != 0
+    assert (failed_write["attempt"], failed_write["started_at_ms"]) == (2, 5)
+    # A late begin carries no outcome.
+    assert late_begin["outcome"] is None
+    assert (late_begin["attempt"], late_begin["started_at_ms"]) == (3, 6)
+    assert late_begin["begin"] == failed_write["begin"]
+
+
+def test_the_native_bridge_refuses_a_write_with_two_outcomes():
+    usage = (0, 0, 0.0, 0, "", "", 0)
+    with pytest.raises(RuntimeError, match="one outcome"):
+        _core._describe_activation_write(
+            "p",
+            "r",
+            "",
+            1,
+            "k",
+            [],
+            [],
+            0,
+            "s",
+            [],
+            [],
+            "",
+            [],
+            "",
+            1,
+            0,
+            completed=([], [], usage, []),
+            failed=("E", [], False, 0, [], None),
+        )
