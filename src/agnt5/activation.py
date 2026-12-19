@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import struct
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, replace
@@ -38,6 +39,16 @@ DURABLE_ACTIVATION_V1 = "durable_activation_v1"
 # The runtime keeps a run's step results for resume, so a pause needn't save
 # them. Stamped "true" on a dispatch whose session negotiated it.
 RESUME_STATE_BY_REFERENCE_V1 = "resume_state_by_reference_v1"
+# The runtime records an ordinary step from one write sent after the step
+# runs, instead of a begin before it and a completion after. Stamped "true" on
+# a dispatch whose session negotiated it; AGNT5_ACTIVATION_WRITES=classic
+# stops the worker advertising it.
+ACTIVATION_WRITES_V1 = "activation_writes_v1"
+# Set to "none" on an assignment whose run had no activation when it was
+# assigned. Only the lease holder can add one, so a step this worker hasn't
+# written has nothing recorded. A retried or resumed run never has it.
+ACTIVATIONS_RECORDED = "activations_recorded"
+ACTIVATIONS_RECORDED_NONE = "none"
 _IDENTITY_DOMAIN = b"agnt5.activation.identity.v1\0"
 _DEFINITION_DOMAIN = b"agnt5.activation.definition.v1\0"
 _CHILD_DEFINITION_DOMAIN = b"agnt5.activation.child-definition.v1\0"
@@ -50,6 +61,13 @@ MAX_ACTIVATION_INPUT_BYTES = 64 * 1024
 T = TypeVar("T")
 
 _SUSPEND_QUIET_SECONDS = 0.2
+# How long a written step runs before its start is recorded on its own, so a
+# long step shows as running and a crash from then on spends an attempt.
+_LATE_BEGIN_SECONDS = 1.0
+# The write queue resends RETRY and NOT_ATTEMPTED itself; these bound a
+# transport that hands them back.
+_WRITE_RESEND_ATTEMPTS = 5
+_WRITE_RESEND_BACKOFF_SECONDS = 0.025
 
 
 class ActivationOrigin(str, Enum):
@@ -313,6 +331,162 @@ class ActivationFailureReceipt:
     replayed: bool = False
 
 
+class ActivationWriteOutcome(str, Enum):
+    """What the runtime did with one step write."""
+
+    # The write's records are durable.
+    WRITTEN = "WRITTEN"
+    # An earlier delivery of the same write is durable; nothing new was written.
+    REPLAYED = "REPLAYED"
+    # The step already had a recorded state, so nothing was written;
+    # ``decision`` is what a begin would answer.
+    DECIDED = "DECIDED"
+    # The runtime refused the write and wrote nothing.
+    REFUSED = "REFUSED"
+    # An earlier write of the same run wasn't written, so this one wasn't tried.
+    NOT_ATTEMPTED = "NOT_ATTEMPTED"
+    # The outcome is unknown: send the same write again.
+    RETRY = "RETRY"
+    # The runtime doesn't take step writes. Nothing was written.
+    UNSUPPORTED = "UNSUPPORTED"
+    UNSPECIFIED = "UNSPECIFIED"
+
+
+@dataclass(frozen=True)
+class ActivationWriteCompletion:
+    """A step's result, carried by its write."""
+
+    output: bytes
+    usage: ActivationUsage
+    evidence: tuple[ActivationEvidence, ...] = ()
+
+
+@dataclass(frozen=True)
+class ActivationWriteFailure:
+    """A step's error, carried by its write."""
+
+    error_code: str
+    error_data: bytes
+    retryable: bool
+    latency_ms: int = 0
+    evidence: tuple[ActivationEvidence, ...] = ()
+    usage: ActivationUsage | None = None
+
+
+@dataclass(frozen=True)
+class ActivationWrite:
+    """One step attempt the worker ran, recorded without a begin before it.
+
+    With no outcome it records the step as started: the late begin of a step
+    still running.
+    """
+
+    request: BeginActivationRequest
+    attempt: int
+    started_at_ms: int
+    completed: ActivationWriteCompletion | None = None
+    failed: ActivationWriteFailure | None = None
+
+
+@dataclass(frozen=True)
+class ActivationWriteResult:
+    outcome: ActivationWriteOutcome
+    activation_id: str = ""
+    attempt: int = 0
+    accepted_journal_offset: int = 0
+    # The step's status after the write, such as RETRY_READY.
+    status: str = ""
+    # The attempt's fence, on a write with no outcome that started the step.
+    fence_token: bytes = b""
+    # On DECIDED: what a begin would answer. An EXECUTE carries no fence.
+    decision: ActivationDecision | None = None
+    # On REFUSED: the ActivationErrorCode value the runtime gave.
+    error_code: str = ""
+    message: str = ""
+
+
+def uses_activation_writes(metadata: dict[str, str] | None) -> bool:
+    """Whether this dispatch may record ordinary steps with one write each.
+
+    The session negotiated durable activations and step writes, and the
+    runtime assigned the run with nothing recorded. Anything else, such as a
+    retried or resumed run or an older runtime, keeps the classic calls.
+    """
+
+    metadata = metadata or {}
+    return (
+        metadata.get(DURABLE_ACTIVATION_V1) == "true"
+        and metadata.get(ACTIVATION_WRITES_V1) == "true"
+        and metadata.get(ACTIVATIONS_RECORDED) == ACTIVATIONS_RECORDED_NONE
+    )
+
+
+def step_write_eligible(request: BeginActivationRequest) -> bool:
+    """Whether the runtime takes a write for this activation: an ordinary
+    step whose rerun is safe. Tools, model calls, children, approvals and
+    timers keep the classic calls."""
+
+    return (
+        request.kind == ActivationKind.STEP
+        and request.recovery_policy
+        in (ActivationRecoveryPolicy.DURABLE_STEPS, ActivationRecoveryPolicy.IDEMPOTENT_RETRY)
+        and request.child is None
+        and not request.requires_confirmation
+        and request.model_bounds is None
+    )
+
+
+class StepWrites:
+    """One invocation's step-write bookkeeping.
+
+    Without a begin before a step, nothing on the runtime stops a second run
+    of the same step identity while this invocation still believes it has
+    recorded nothing, so the invocation remembers which attempts it ran.
+    """
+
+    def __init__(self) -> None:
+        self._stopped = False
+        # The attempt the runtime last left ready to retry, per activation.
+        self._retrying: dict[str, int] = {}
+        # The attempt this invocation last ran each step as, and whether it
+        # is still running.
+        self._claimed: dict[str, tuple[int, bool]] = {}
+
+    @property
+    def active(self) -> bool:
+        return not self._stopped
+
+    def stop(self) -> None:
+        """Use the classic calls for the rest of the invocation: an answer
+        said the worker no longer knows what the run has recorded."""
+
+        self._stopped = True
+
+    def claim(self, activation_id: str) -> tuple[int, bool, bool]:
+        """Claim the attempt a write of the step records: 1, or one past an
+        attempt the runtime left ready to retry.
+
+        Returns ``(attempt, claimed, running)``. It refuses when this
+        invocation already ran that attempt, or is running it; ``running``
+        says which.
+        """
+
+        attempt = self._retrying.get(activation_id, 0) + 1
+        claim = self._claimed.get(activation_id)
+        if claim is not None and claim[0] >= attempt:
+            return claim[0], False, claim[1]
+        self._claimed[activation_id] = (attempt, True)
+        return attempt, True, False
+
+    def finish(self, activation_id: str) -> None:
+        claim = self._claimed.get(activation_id)
+        if claim is not None:
+            self._claimed[activation_id] = (claim[0], False)
+
+    def record_retry(self, activation_id: str, attempt: int) -> None:
+        self._retrying[activation_id] = attempt
+
+
 @dataclass(frozen=True)
 class ActivationExecution:
     """Authority exposed to user code while one activation is executing."""
@@ -486,11 +660,126 @@ def _native_activation_error(error: Exception) -> ActivationError:
     return ActivationError(ActivationErrorCode.UNKNOWN_OUTCOME, message)
 
 
+def _decision_from_native(response: Any) -> ActivationDecision:
+    spend_max_output_tokens = getattr(response, "spend_max_output_tokens", None)
+    error_data = getattr(response, "error_data", None)
+    return ActivationDecision(
+        kind=ActivationDecisionKind(response.kind),
+        activation_id=response.activation_id,
+        attempt=int(response.attempt),
+        accepted_journal_offset=int(response.accepted_journal_offset),
+        fence_token=bytes(response.fence_token),
+        replay_output=(
+            bytes(response.replay_output) if response.replay_output is not None else None
+        ),
+        message=response.message,
+        request_id=getattr(response, "request_id", "") or "",
+        policy_result=(
+            bytes(response.policy_result)
+            if getattr(response, "policy_result", None) is not None
+            else None
+        ),
+        policy_reason=getattr(response, "policy_reason", "") or "",
+        spend=(
+            ActivationSpendReceipt(
+                max_output_tokens=int(spend_max_output_tokens),
+                reservation_micros=int(getattr(response, "spend_reservation_micros", 0) or 0),
+            )
+            if spend_max_output_tokens is not None
+            else None
+        ),
+        error_code=getattr(response, "error_code", "") or "",
+        error_data=bytes(error_data) if error_data is not None else None,
+    )
+
+
+def _native_usage(usage: ActivationUsage) -> tuple[int, int, float, int, str, str, int]:
+    return (
+        int(usage.tokens_in),
+        int(usage.tokens_out),
+        float(usage.cost_usd),
+        int(usage.latency_ms),
+        usage.provider,
+        usage.model,
+        int(usage.cached_tokens),
+    )
+
+
+def _native_evidence(
+    evidence: tuple[ActivationEvidence, ...],
+) -> list[tuple[str, list[int], list[int]]]:
+    return [(item.evidence_type, list(item.payload), list(item.sha256)) for item in evidence]
+
+
 class NativeActivationTransport:
     """Typed Python adapter over the feature-gated PyO3 activation client."""
 
     def __init__(self, native_client: Any) -> None:
         self._native_client = native_client
+
+    async def write(self, write: ActivationWrite) -> ActivationWriteResult:
+        """Record one step through the worker's shared write queue."""
+
+        request = write.request
+        extra: dict[str, Any] = {}
+        if write.completed is not None:
+            completed = write.completed
+            extra["completed"] = (
+                list(completed.output),
+                list(hashlib.sha256(completed.output).digest()),
+                _native_usage(completed.usage),
+                _native_evidence(completed.evidence),
+            )
+        if write.failed is not None:
+            failed = write.failed
+            extra["failed"] = (
+                failed.error_code,
+                list(failed.error_data),
+                failed.retryable,
+                int(failed.latency_ms),
+                _native_evidence(failed.evidence),
+                _native_usage(failed.usage) if failed.usage is not None else None,
+            )
+        try:
+            response = await self._native_client.write_activation(
+                request.project_id,
+                request.run_id,
+                request.parent_activation_id,
+                int(request.kind),
+                request.stable_key,
+                list(request.input_digest),
+                list(request.definition_digest),
+                int(request.recovery_policy),
+                request.worker_session_id,
+                list(request.run_authority),
+                list(request.lease_authority),
+                request.display_name,
+                list(request.input_data),
+                request.display_parent_correlation_id,
+                int(write.attempt),
+                int(write.started_at_ms),
+                **extra,
+            )
+        except Exception as error:
+            raise _native_activation_error(error) from error
+        try:
+            outcome = ActivationWriteOutcome(response.outcome)
+        except ValueError:
+            outcome = ActivationWriteOutcome.UNSPECIFIED
+        native_decision = getattr(response, "decision", None)
+        return ActivationWriteResult(
+            outcome=outcome,
+            activation_id=response.activation_id,
+            attempt=int(response.attempt),
+            accepted_journal_offset=int(response.accepted_journal_offset),
+            status=response.status,
+            fence_token=bytes(response.fence_token),
+            decision=(
+                _decision_from_native(native_decision) if native_decision is not None else None
+            ),
+            error_code=response.error_code,
+            message=response.message,
+        )
 
     async def begin(self, request: BeginActivationRequest) -> ActivationDecision:
         # Bounds go by keyword and only on model calls, so every other begin
@@ -536,38 +825,7 @@ class NativeActivationTransport:
             )
         except Exception as error:
             raise _native_activation_error(error) from error
-        spend_max_output_tokens = getattr(response, "spend_max_output_tokens", None)
-        error_data = getattr(response, "error_data", None)
-        return ActivationDecision(
-            kind=ActivationDecisionKind(response.kind),
-            activation_id=response.activation_id,
-            attempt=int(response.attempt),
-            accepted_journal_offset=int(response.accepted_journal_offset),
-            fence_token=bytes(response.fence_token),
-            replay_output=(
-                bytes(response.replay_output) if response.replay_output is not None else None
-            ),
-            message=response.message,
-            request_id=getattr(response, "request_id", "") or "",
-            policy_result=(
-                bytes(response.policy_result)
-                if getattr(response, "policy_result", None) is not None
-                else None
-            ),
-            policy_reason=getattr(response, "policy_reason", "") or "",
-            spend=(
-                ActivationSpendReceipt(
-                    max_output_tokens=int(spend_max_output_tokens),
-                    reservation_micros=int(
-                        getattr(response, "spend_reservation_micros", 0) or 0
-                    ),
-                )
-                if spend_max_output_tokens is not None
-                else None
-            ),
-            error_code=getattr(response, "error_code", "") or "",
-            error_data=bytes(error_data) if error_data is not None else None,
-        )
+        return _decision_from_native(response)
 
     async def commit_approval_wait(
         self,
@@ -713,11 +971,164 @@ class ActivationDefinition:
 RUN_FATAL_ERROR_CODE = "RUN_FATAL"
 
 
+@dataclass(frozen=True)
+class _RunSpec:
+    """How one ``ActivationClient.run`` call runs, records and replays its work."""
+
+    execute: Callable[[], Awaitable[Any]]
+    encode_output: Callable[[Any], bytes]
+    decode_output: Callable[[bytes], Any]
+    latency_ms: Callable[[], int]
+    on_admitted: Callable[[ActivationDecision], None] | None
+    on_completed: Callable[[ActivationDecision, Any], None] | None
+    on_failed: Callable[[ActivationDecision, ActivationFailureReceipt, Exception], None] | None
+    failure_error_code: str
+    failure_retryable: bool
+    max_attempts: int | None
+    retry_delay: Callable[[int], Awaitable[None]] | None
+    failure_external_outcome_certainty: str
+    completion_usage: Callable[[Any], ActivationUsage] | None
+    completion_evidence: Callable[[Any], tuple[ActivationEvidence, ...]] | None
+    failure_evidence: Callable[[Exception], tuple[ActivationEvidence, ...]] | None
+    failure_usage: Callable[[Exception], ActivationUsage | None] | None
+    failure_is_result: bool
+
+
+@dataclass(frozen=True)
+class _BodyOutcome:
+    """What one run of the work produced: its result, or its own error."""
+
+    result: Any = None
+    error: Exception | None = None
+
+
+@dataclass(frozen=True)
+class _Finished:
+    result: Any
+    receipt: ActivationCompletionReceipt
+
+
+@dataclass(frozen=True)
+class _Retry:
+    pass
+
+
+@dataclass(frozen=True)
+class _Fallback:
+    """A written step the classic calls take over.
+
+    ``ran`` is what the body produced, recorded under the attempt a begin
+    admits instead of running it again; ``decision`` is acted on in place of
+    a begin.
+    """
+
+    ran: _BodyOutcome | None
+    decision: ActivationDecision | None
+
+
+class _WrittenStep:
+    """A step running under a write, before its outcome is written.
+
+    A step still running after ``_LATE_BEGIN_SECONDS`` has its start recorded
+    on its own, so it shows as running. Its outcome is written once that write
+    is answered, keeping the run's writes in order.
+    """
+
+    def __init__(
+        self,
+        client: ActivationClient,
+        request: BeginActivationRequest,
+        activation_id: str,
+        attempt: int,
+        started_at_ms: int,
+        step_writes: StepWrites,
+    ) -> None:
+        self.client = client
+        self.request = request
+        self.activation_id = activation_id
+        self.attempt = attempt
+        self.started_at_ms = started_at_ms
+        self.step_writes = step_writes
+        # The late begin's receipt, when it recorded the step as started
+        # under this attempt.
+        self.started: ActivationWriteResult | None = None
+        # A classic begin taken because a child needed the step active and
+        # the runtime took no write.
+        self.admitted: ActivationDecision | None = None
+        self._unsupported = False
+        self._now = asyncio.Event()
+        self._sending = False
+        self._begin_lock = asyncio.Lock()
+        self._task = asyncio.get_running_loop().create_task(self._late_begin())
+
+    async def _late_begin(self) -> None:
+        try:
+            await asyncio.wait_for(self._now.wait(), _LATE_BEGIN_SECONDS)
+        except asyncio.TimeoutError:
+            pass
+        self._sending = True
+        try:
+            result = await self.client._submit_write(
+                ActivationWrite(self.request, self.attempt, self.started_at_ms)
+            )
+        except Exception as error:
+            # The outcome's write still decides the step; this only loses the
+            # early "running" record.
+            logging.getLogger(__name__).debug(
+                "late begin of activation %s was not recorded: %s", self.activation_id, error
+            )
+            return
+        if (
+            result.outcome in (ActivationWriteOutcome.WRITTEN, ActivationWriteOutcome.REPLAYED)
+            and result.fence_token
+            and result.attempt == self.attempt
+        ):
+            self.started = result
+        elif result.outcome is ActivationWriteOutcome.UNSUPPORTED:
+            self._unsupported = True
+
+    async def record_start_now(self) -> None:
+        """Record the step as started before a child begins under it.
+
+        The runtime starts a child only under an active parent, so the late
+        begin goes now and is waited for. If the runtime takes no writes, the
+        step is begun the classic way instead.
+        """
+
+        self._now.set()
+        await asyncio.wait([self._task])
+        if self.started is not None or not self._unsupported:
+            return
+        async with self._begin_lock:
+            if self.admitted is not None:
+                return
+            self.step_writes.stop()
+            decision = await self.client.begin(self.request)
+            if decision.kind is ActivationDecisionKind.EXECUTE:
+                self.admitted = decision
+
+    async def stop(self, *, wait: bool) -> None:
+        """End the late begin: drop it if it hasn't been sent, or wait for
+        its answer if it has and the outcome's write follows."""
+
+        if not self._sending or not wait:
+            self._task.cancel()
+        await asyncio.wait([self._task])
+
+
+# The written step whose body the current code runs in, so a child begun
+# inside it can first record the step as started.
+_written_step: ContextVar[_WrittenStep | None] = ContextVar("agnt5_written_step", default=None)
+
+
 class ActivationClient:
     """Fail-closed activation operations over an injected native transport."""
 
     def __init__(self, transport: ActivationTransport) -> None:
         self._transport = transport
+        # The runtime said it doesn't take step writes; every step uses the
+        # classic calls from then on.
+        self._writes_unsupported = False
         self._in_flight: dict[str, int] = {}
         self._settled_waiters: dict[str, set[asyncio.Future[None]]] = {}
         self._pausing: dict[str, list[_ActivationFrame]] = {}
@@ -836,6 +1247,13 @@ class ActivationClient:
             request.kind,
             request.stable_key,
         )
+        if request.kind == ActivationKind.CHILD:
+            # A child starts only under an active parent. A step recorded by
+            # one write after it runs isn't active yet, so it records its
+            # start first.
+            written = _written_step.get()
+            if written is not None and written.activation_id == request.parent_activation_id:
+                await written.record_start_now()
         # Reads of durable state that no change carried reach the journal
         # before this activation does, so a later attempt reads the same.
         from .state import keep_pending_reads
@@ -1019,6 +1437,7 @@ class ActivationClient:
         failure_evidence: Callable[[Exception], tuple[ActivationEvidence, ...]] | None = None,
         failure_usage: Callable[[Exception], ActivationUsage | None] | None = None,
         failure_is_result: bool = False,
+        step_writes: StepWrites | None = None,
     ) -> tuple[T, ActivationDecision | ActivationCompletionReceipt]:
         """Execute or replay one activation, returning only after durable acceptance.
 
@@ -1027,13 +1446,55 @@ class ActivationClient:
         failure is then recorded as final whatever the recovery policy, and a
         replay raises it again instead of running the work a second time, so
         the caller acts on the same error both times.
+
+        ``step_writes`` is the invocation's step-write bookkeeping, when its
+        dispatch may record ordinary steps with one write each (see
+        :func:`uses_activation_writes`). An eligible step then runs first and
+        is recorded by one write after it; anything the write can't settle
+        goes back to the classic calls.
         """
 
         if max_attempts is not None and max_attempts < 1:
             raise ValueError("max_attempts must be positive")
+        spec = _RunSpec(
+            execute=execute,
+            encode_output=encode_output,
+            decode_output=decode_output,
+            latency_ms=latency_ms,
+            on_admitted=on_admitted,
+            on_completed=on_completed,
+            on_failed=on_failed,
+            failure_error_code=failure_error_code,
+            failure_retryable=failure_retryable,
+            max_attempts=max_attempts,
+            retry_delay=retry_delay,
+            failure_external_outcome_certainty=failure_external_outcome_certainty,
+            completion_usage=completion_usage,
+            completion_evidence=completion_evidence,
+            failure_evidence=failure_evidence,
+            failure_usage=failure_usage,
+            failure_is_result=failure_is_result,
+        )
         with self.track(request.run_id):
+            # A body that already ran under a write the runtime didn't take,
+            # recorded with the classic calls instead of running again.
+            ran: _BodyOutcome | None = None
+            # A decision to act on instead of beginning the step.
+            pending: ActivationDecision | None = None
+            # on_admitted was already called for this step.
+            admitted = False
             while True:
-                decision = await self.begin(request)
+                if ran is None and pending is None and self._writes_apply(step_writes, request):
+                    assert step_writes is not None
+                    written = await self._run_written(request, spec, step_writes)
+                    if isinstance(written, _Finished):
+                        return written.result, written.receipt
+                    if isinstance(written, _Retry):
+                        continue
+                    if isinstance(written, _Fallback):
+                        ran, pending, admitted = written.ran, written.decision, True
+                decision = pending if pending is not None else await self.begin(request)
+                pending = None
                 if decision.kind is ActivationDecisionKind.REPLAY:
                     if decision.replay_output is None:
                         raise ActivationError(
@@ -1042,7 +1503,7 @@ class ActivationClient:
                             activation_id=decision.activation_id,
                             attempt=decision.attempt,
                         )
-                    if on_admitted is not None:
+                    if on_admitted is not None and not admitted:
                         on_admitted(decision)
                     result = decode_output(decision.replay_output)
                     if on_completed is not None:
@@ -1064,110 +1525,386 @@ class ActivationClient:
                         raise recorded
                 if decision.kind is not ActivationDecisionKind.EXECUTE:
                     raise _decision_error(decision)
-                if on_admitted is not None:
+                if on_admitted is not None and not admitted:
                     on_admitted(decision)
+                admitted = False
 
-                from ._core_metrics import business_timing
-
-                try:
-                    with business_timing(request.run_id):
-                        result = await execute()
-                except Exception as user_error:
-                    if type(user_error).__name__ in {
-                        "ActivationError",
-                        "_ApprovalPending",
-                        "WaitingForUserInputException",
-                        "DurableSleepSuspension",
-                        "SuspensionRequestedException",
-                    }:
-                        raise
-                    # A failure to record durable state, such as an outage
-                    # while a nested call begins, isn't the work's own error.
-                    checkpoint_failure = _is_checkpoint_failure(user_error)
-                    retryable = (
-                        failure_retryable
-                        # The caller acts on this failure, so it must not be
-                        # replaced by a later attempt's outcome. A checkpoint
-                        # failure fails the run instead, so nobody acted on
-                        # it, and the work's own policy decides.
-                        and (not failure_is_result or checkpoint_failure)
-                        # These fail the same way on every attempt: a tool
-                        # that can't pause where it was called, where a retry
-                        # would also run the model and the earlier tools
-                        # again to get there; content a model refused before
-                        # any provider call; a call a cost cap refused.
-                        and not isinstance(
-                            user_error,
-                            (
-                                ToolCannotPauseError,
-                                _ModelInputError,
-                                RunCostCapError,
-                                UnpricedModelError,
-                                # A replay of work that failed the run fails
-                                # the same way on every attempt.
-                                _RunFailedEarlierError,
-                            ),
-                        )
-                        and (max_attempts is None or decision.attempt < max_attempts)
-                    )
-                    error_data = json.dumps(
-                        failure_error_data(user_error),
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                    ).encode("utf-8")
-                    # An error that fails the run, not the call, is recorded
-                    # under its own code: a replay then fails the run again,
-                    # instead of handing it to the caller as the call's result.
-                    # Any call records an outage it won't retry, or a replay
-                    # of a run failure, this way: a caller that is retried
-                    # replays it as a run failure and settles, instead of
-                    # reading an unknown outcome that leaves its own record
-                    # open and runs it again on every attempt.
-                    run_fatal = (
-                        (checkpoint_failure and not retryable)
-                        or isinstance(user_error, _RunFailedEarlierError)
-                        or (failure_is_result and _fails_the_run(user_error))
-                    )
-                    failed_latency_ms = latency_ms()
-                    usage = failure_usage(user_error) if failure_usage is not None else None
-                    if usage is not None:
-                        usage = replace(usage, latency_ms=failed_latency_ms)
+                if ran is not None:
+                    # The body already ran: record what it produced under the
+                    # attempt the runtime admitted, without running it again.
+                    outcome, ran = ran, None
+                else:
+                    outcome = await self._execute(request, execute)
+                if outcome.error is not None:
+                    user_error = outcome.error
+                    failure = self._failure(spec, user_error, decision.attempt)
                     receipt = await self.fail(
                         request,
                         decision,
-                        error_code=RUN_FATAL_ERROR_CODE if run_fatal else failure_error_code,
-                        error_data=error_data,
-                        retryable=retryable,
+                        error_code=failure.error_code,
+                        error_data=failure.error_data,
+                        retryable=failure.retryable,
                         external_outcome_certainty=failure_external_outcome_certainty,
-                        evidence=failure_evidence(user_error) if failure_evidence is not None else (),
-                        latency_ms=failed_latency_ms,
-                        usage=usage,
+                        evidence=failure.evidence,
+                        latency_ms=failure.latency_ms,
+                        usage=failure.usage,
                     )
                     if on_failed is not None:
                         on_failed(decision, receipt, user_error)
                     if (
                         max_attempts is not None
-                        and retryable
+                        and failure.retryable
                         and receipt.status.upper() == "RETRY_READY"
                     ):
                         if retry_delay is not None:
                             await retry_delay(decision.attempt)
                         continue
-                    raise
+                    raise user_error
 
-                output = encode_output(result)
-                usage = completion_usage(result) if completion_usage is not None else ActivationUsage()
-                usage = replace(usage, latency_ms=latency_ms())
+                result = outcome.result
+                completion = self._completion(spec, result)
                 receipt = await self.complete(
                     request,
                     decision,
-                    output=output,
-                    usage=usage,
-                    evidence=completion_evidence(result) if completion_evidence is not None else (),
+                    output=completion.output,
+                    usage=completion.usage,
+                    evidence=completion.evidence,
                 )
                 if on_completed is not None:
                     on_completed(decision, receipt)
                 return result, receipt
+
+    def _writes_apply(
+        self, step_writes: StepWrites | None, request: BeginActivationRequest
+    ) -> bool:
+        return (
+            step_writes is not None
+            and step_writes.active
+            and self.writes_available
+            and step_write_eligible(request)
+        )
+
+    @property
+    def writes_available(self) -> bool:
+        """Whether the transport can write steps and the runtime hasn't
+        said it doesn't take them."""
+
+        return not self._writes_unsupported and hasattr(self._transport, "write")
+
+    async def _execute(
+        self, request: BeginActivationRequest, execute: Callable[[], Awaitable[Any]]
+    ) -> _BodyOutcome:
+        """Run the work once. Its own error is returned to be recorded; one
+        that ends the activation without recording it is raised."""
+
+        from ._core_metrics import business_timing
+
+        try:
+            with business_timing(request.run_id):
+                return _BodyOutcome(result=await execute())
+        except Exception as user_error:
+            if type(user_error).__name__ in {
+                "ActivationError",
+                "_ApprovalPending",
+                "WaitingForUserInputException",
+                "DurableSleepSuspension",
+                "SuspensionRequestedException",
+            }:
+                raise
+            return _BodyOutcome(error=user_error)
+
+    def _failure(
+        self, spec: _RunSpec, user_error: Exception, attempt: int
+    ) -> ActivationWriteFailure:
+        """How a failed attempt is recorded, whichever call records it."""
+
+        # A failure to record durable state, such as an outage while a nested
+        # call begins, isn't the work's own error.
+        checkpoint_failure = _is_checkpoint_failure(user_error)
+        retryable = (
+            spec.failure_retryable
+            # The caller acts on this failure, so it must not be replaced by a
+            # later attempt's outcome. A checkpoint failure fails the run
+            # instead, so nobody acted on it, and the work's own policy decides.
+            and (not spec.failure_is_result or checkpoint_failure)
+            # These fail the same way on every attempt: a tool that can't
+            # pause where it was called, where a retry would also run the
+            # model and the earlier tools again to get there; content a model
+            # refused before any provider call; a call a cost cap refused.
+            and not isinstance(
+                user_error,
+                (
+                    ToolCannotPauseError,
+                    _ModelInputError,
+                    RunCostCapError,
+                    UnpricedModelError,
+                    # A replay of work that failed the run fails the same way
+                    # on every attempt.
+                    _RunFailedEarlierError,
+                ),
+            )
+            and (spec.max_attempts is None or attempt < spec.max_attempts)
+        )
+        error_data = json.dumps(
+            failure_error_data(user_error),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        # An error that fails the run, not the call, is recorded under its own
+        # code: a replay then fails the run again, instead of handing it to the
+        # caller as the call's result. Any call records an outage it won't
+        # retry, or a replay of a run failure, this way: a caller that is
+        # retried replays it as a run failure and settles, instead of reading
+        # an unknown outcome that leaves its own record open and runs it again
+        # on every attempt.
+        run_fatal = (
+            (checkpoint_failure and not retryable)
+            or isinstance(user_error, _RunFailedEarlierError)
+            or (spec.failure_is_result and _fails_the_run(user_error))
+        )
+        failed_latency_ms = spec.latency_ms()
+        usage = spec.failure_usage(user_error) if spec.failure_usage is not None else None
+        if usage is not None:
+            usage = replace(usage, latency_ms=failed_latency_ms)
+        return ActivationWriteFailure(
+            error_code=RUN_FATAL_ERROR_CODE if run_fatal else spec.failure_error_code,
+            error_data=error_data,
+            retryable=retryable,
+            latency_ms=failed_latency_ms,
+            evidence=(
+                spec.failure_evidence(user_error) if spec.failure_evidence is not None else ()
+            ),
+            usage=usage,
+        )
+
+    def _completion(self, spec: _RunSpec, result: Any) -> ActivationWriteCompletion:
+        usage = (
+            spec.completion_usage(result)
+            if spec.completion_usage is not None
+            else ActivationUsage()
+        )
+        return ActivationWriteCompletion(
+            output=spec.encode_output(result),
+            usage=replace(usage, latency_ms=spec.latency_ms()),
+            evidence=(
+                spec.completion_evidence(result) if spec.completion_evidence is not None else ()
+            ),
+        )
+
+    async def _submit_write(self, write: ActivationWrite) -> ActivationWriteResult:
+        """Send one write until the runtime decides it."""
+
+        transport_write = getattr(self._transport, "write", None)
+        if transport_write is None or self._writes_unsupported:
+            return ActivationWriteResult(
+                outcome=ActivationWriteOutcome.UNSUPPORTED,
+                message="the activation transport does not write steps",
+            )
+        # Reads of durable state that no change carried reach the journal
+        # before the step's records do, as they do before a begin.
+        from .state import keep_pending_reads
+
+        try:
+            await keep_pending_reads(write.request.run_id)
+        except Exception as error:
+            _mark_checkpoint_failure(error)
+            raise
+        result = ActivationWriteResult(outcome=ActivationWriteOutcome.UNSPECIFIED)
+        for resend in range(_WRITE_RESEND_ATTEMPTS):
+            if resend:
+                await asyncio.sleep(min(1.0, _WRITE_RESEND_BACKOFF_SECONDS * 2 ** (resend - 1)))
+            result = await transport_write(write)
+            if result.outcome is ActivationWriteOutcome.UNSUPPORTED:
+                # Nothing was written, and no later write will be either.
+                self._writes_unsupported = True
+                return result
+            if result.outcome not in (
+                ActivationWriteOutcome.RETRY,
+                ActivationWriteOutcome.NOT_ATTEMPTED,
+            ):
+                return result
+        raise ActivationError(
+            ActivationErrorCode.UNKNOWN_OUTCOME,
+            f"runtime did not record the step write: {result.message or result.outcome.value}",
+            activation_id=result.activation_id,
+            attempt=write.attempt,
+        )
+
+    async def _run_written(
+        self,
+        request: BeginActivationRequest,
+        spec: _RunSpec,
+        step_writes: StepWrites,
+    ) -> _Finished | _Retry | _Fallback | None:
+        """Run an ordinary step first and record it with one write.
+
+        The run was assigned with nothing recorded and this worker is its only
+        writer, so a step it hasn't written has nothing recorded and needs no
+        begin. The runtime still decides the write against the journal: when
+        the step does have a recorded state, it writes nothing and answers what
+        a begin would, and the step goes on with the classic calls. Returns
+        None when this invocation already ran the step, so the classic begin
+        replays what was recorded.
+        """
+
+        expected_id = activation_id(
+            request.project_id,
+            request.run_id,
+            request.parent_activation_id,
+            request.kind,
+            request.stable_key,
+        )
+        attempt, claimed, running = step_writes.claim(expected_id)
+        if not claimed:
+            if running:
+                # What a begin answers while the same step runs: WAIT.
+                raise ActivationError(
+                    ActivationErrorCode.CONTENDED,
+                    f"activation is already executing in attempt {attempt}",
+                    activation_id=expected_id,
+                    attempt=attempt,
+                )
+            return None
+        try:
+            # The step counts as admitted under the attempt it runs as, as an
+            # EXECUTE would make it, so nested work parents to it.
+            admitted = ActivationDecision(
+                kind=ActivationDecisionKind.EXECUTE,
+                activation_id=expected_id,
+                attempt=attempt,
+                accepted_journal_offset=0,
+            )
+            if spec.on_admitted is not None:
+                spec.on_admitted(admitted)
+            started_at_ms = int(time.time() * 1000)
+            step = _WrittenStep(self, request, expected_id, attempt, started_at_ms, step_writes)
+            token = _written_step.set(step)
+            try:
+                outcome = await self._execute(request, spec.execute)
+            except BaseException:
+                await step.stop(wait=False)
+                raise
+            finally:
+                _written_step.reset(token)
+            await step.stop(wait=True)
+
+            if step.admitted is not None:
+                # A child needed the step active and the runtime took no
+                # write, so the step was begun the classic way mid-run.
+                return _Fallback(outcome, step.admitted)
+            failure: ActivationWriteFailure | None = None
+            if outcome.error is not None:
+                failure = self._failure(spec, outcome.error, attempt)
+                write = ActivationWrite(request, attempt, started_at_ms, failed=failure)
+            else:
+                write = ActivationWrite(
+                    request,
+                    attempt,
+                    started_at_ms,
+                    completed=self._completion(spec, outcome.result),
+                )
+            written = await self._submit_write(write)
+
+            if written.outcome is ActivationWriteOutcome.UNSUPPORTED:
+                step_writes.stop()
+                if step.started is not None:
+                    # The late begin made the step active under this attempt,
+                    # so a begin would answer WAIT: settle it under that
+                    # start's fence instead.
+                    return _Fallback(
+                        outcome,
+                        ActivationDecision(
+                            kind=ActivationDecisionKind.EXECUTE,
+                            activation_id=expected_id,
+                            attempt=attempt,
+                            accepted_journal_offset=step.started.accepted_journal_offset,
+                            fence_token=step.started.fence_token,
+                        ),
+                    )
+                return _Fallback(outcome, None)
+            if written.outcome in (
+                ActivationWriteOutcome.WRITTEN,
+                ActivationWriteOutcome.REPLAYED,
+            ):
+                if (
+                    written.activation_id and written.activation_id != expected_id
+                ) or written.attempt != attempt:
+                    raise ActivationError(
+                        ActivationErrorCode.UNKNOWN_OUTCOME,
+                        "runtime returned a step write receipt for different activation authority",
+                        activation_id=written.activation_id,
+                        attempt=written.attempt,
+                    )
+                replayed = written.outcome is ActivationWriteOutcome.REPLAYED
+                if outcome.error is not None:
+                    assert failure is not None
+                    failed = ActivationFailureReceipt(
+                        activation_id=expected_id,
+                        attempt=attempt,
+                        accepted_journal_offset=written.accepted_journal_offset,
+                        status=written.status,
+                        replayed=replayed,
+                    )
+                    if spec.on_failed is not None:
+                        spec.on_failed(admitted, failed, outcome.error)
+                    if (
+                        spec.max_attempts is not None
+                        and failure.retryable
+                        and written.status.upper() == "RETRY_READY"
+                    ):
+                        # The next attempt writes attempt + 1.
+                        step_writes.record_retry(expected_id, attempt)
+                        if spec.retry_delay is not None:
+                            await spec.retry_delay(attempt)
+                        return _Retry()
+                    raise outcome.error
+                completed = ActivationCompletionReceipt(
+                    activation_id=expected_id,
+                    attempt=attempt,
+                    accepted_journal_offset=written.accepted_journal_offset,
+                    replayed=replayed,
+                )
+                if spec.on_completed is not None:
+                    spec.on_completed(admitted, completed)
+                return _Finished(outcome.result, completed)
+            if written.outcome is ActivationWriteOutcome.DECIDED:
+                # The step had a recorded state this worker didn't know about,
+                # so it no longer knows what the run has recorded.
+                step_writes.stop()
+                decision = written.decision
+                if decision is None or decision.activation_id != expected_id:
+                    raise ActivationError(
+                        ActivationErrorCode.UNKNOWN_OUTCOME,
+                        "runtime decided a step write without a decision for its activation",
+                        activation_id=expected_id,
+                        attempt=attempt,
+                    )
+                if decision.kind is ActivationDecisionKind.EXECUTE:
+                    # Nothing is recorded for the attempt that ran: begin the
+                    # step and record what the body already produced.
+                    return _Fallback(outcome, None)
+                # REPLAY returns what was recorded; anything else raises what
+                # a begin's answer would.
+                return _Fallback(None, decision)
+            if written.outcome is ActivationWriteOutcome.REFUSED:
+                try:
+                    code = ActivationErrorCode(written.error_code)
+                except ValueError:
+                    code = ActivationErrorCode.UNKNOWN_OUTCOME
+                raise ActivationError(
+                    code,
+                    written.message or "runtime refused the step write",
+                    activation_id=written.activation_id or expected_id,
+                    attempt=written.attempt or attempt,
+                )
+            raise ActivationError(
+                ActivationErrorCode.UNKNOWN_OUTCOME,
+                f"runtime returned an unexpected step write outcome {written.outcome.value}",
+                activation_id=expected_id,
+                attempt=attempt,
+            )
+        finally:
+            step_writes.finish(expected_id)
 
 
 def activation_request_from_context(

@@ -1,13 +1,18 @@
 //! Feature-gated Python bridge for durable activation V1.
 
+use agnt5_sdk_core::activation_writes::{
+    ActivationWriteQueue, ActivationWriteReply, RunWriteScope,
+};
 use agnt5_sdk_core::client::EngineClient;
 use agnt5_sdk_core::error::{ErrorCode, SdkError};
 use agnt5_sdk_core::pb::{
-    activation_payload, ActivationEvidence, ActivationExternalOutcomeCertainty, ActivationPayload,
-    ActivationStatus, ActivationUsage, BeginActivationRequest, ChildActivationLinkage,
+    activation_payload, activation_write, ActivationErrorCode, ActivationEvidence,
+    ActivationExternalOutcomeCertainty, ActivationPayload, ActivationStatus, ActivationUsage,
+    ActivationWrite, ActivationWriteOutcome, ActivationWriteResult, BeginActivationOutcome,
+    BeginActivationRequest, BeginActivationResponse, ChildActivationLinkage,
     CommitApprovalWaitRequest, CompleteActivationRequest, FailActivationRequest, ModelCallBounds,
 };
-use agnt5_sdk_core::runtime_adapter::{ActivationAdapter, ActivationDecision};
+use agnt5_sdk_core::runtime_adapter::{activation_decision, ActivationAdapter, ActivationDecision};
 use agnt5_sdk_core::worker::Worker as CoreWorker;
 use futures::FutureExt;
 use pyo3::prelude::*;
@@ -86,6 +91,9 @@ fn activation_error(error: SdkError) -> PyErr {
 #[pyclass]
 pub struct PyActivationClient {
     adapter: Arc<Mutex<Option<ActivationAdapter>>>,
+    /// The worker's one step write queue, so writes from all its runs share
+    /// calls. Started on the first write.
+    writes: Arc<Mutex<Option<ActivationWriteQueue>>>,
     endpoint: String,
     worker: Option<Arc<StdMutex<Option<CoreWorker>>>>,
 }
@@ -194,7 +202,57 @@ pub struct PyActivationFailureReceipt {
     pub replayed: bool,
 }
 
+/// What became of one step write. `outcome` is the runtime's answer
+/// (`WRITTEN`, `REPLAYED`, `DECIDED`, `REFUSED`, `NOT_ATTEMPTED`, `RETRY`), or
+/// `UNSUPPORTED` when the runtime doesn't take step writes and nothing was
+/// written.
+#[pyclass]
+#[derive(Clone)]
+pub struct PyActivationWriteResult {
+    #[pyo3(get)]
+    pub outcome: String,
+    #[pyo3(get)]
+    pub activation_id: String,
+    #[pyo3(get)]
+    pub attempt: u32,
+    #[pyo3(get)]
+    pub accepted_journal_offset: u64,
+    /// The step's status after the write, such as `RETRY_READY`.
+    #[pyo3(get)]
+    pub status: String,
+    /// The attempt's fence, on a write with no outcome that started the step.
+    #[pyo3(get)]
+    pub fence_token: Vec<u8>,
+    /// What `BeginActivation` would answer, on `DECIDED`.
+    #[pyo3(get)]
+    pub decision: Option<PyActivationDecision>,
+    /// Why the runtime refused the write, on `REFUSED`.
+    #[pyo3(get)]
+    pub error_code: String,
+    #[pyo3(get)]
+    pub message: String,
+}
+
 impl PyActivationClient {
+    async fn connected_write_queue(
+        writes: Arc<Mutex<Option<ActivationWriteQueue>>>,
+        endpoint: String,
+    ) -> PyResult<ActivationWriteQueue> {
+        let mut guard = writes.lock().await;
+        if guard.is_none() {
+            let client = EngineClient::connect(&endpoint)
+                .await
+                .map_err(activation_error)?;
+            // The queue's driver runs on the runtime this future runs on,
+            // which lives as long as the worker.
+            *guard = Some(ActivationWriteQueue::new(Arc::new(Mutex::new(client))));
+        }
+        Ok(guard
+            .as_ref()
+            .expect("activation write queue initialized")
+            .clone())
+    }
+
     async fn flush_worker_events(
         worker: Option<Arc<StdMutex<Option<CoreWorker>>>>,
         run_id: &str,
@@ -400,6 +458,161 @@ fn status_name(status: ActivationStatus) -> &'static str {
     }
 }
 
+/// A refusal's code, named as Python's `ActivationErrorCode` names it.
+fn refusal_code(code: i32) -> &'static str {
+    match ActivationErrorCode::try_from(code) {
+        Ok(ActivationErrorCode::NondeterministicReplay) => "NON_DETERMINISTIC_REPLAY",
+        Ok(ActivationErrorCode::StaleAuthority) => "STALE_AUTHORITY",
+        Ok(ActivationErrorCode::PayloadConflict) => "PAYLOAD_CONFLICT",
+        Ok(ActivationErrorCode::IllegalTransition) => "ILLEGAL_TRANSITION",
+        Ok(ActivationErrorCode::InvalidArgument)
+        | Ok(ActivationErrorCode::InlinePayloadTooLarge) => "INVALID_ARGUMENT",
+        Ok(ActivationErrorCode::ReferenceRequired) => "REFERENCE_REQUIRED",
+        Ok(ActivationErrorCode::StateVersionConflict) => "STATE_VERSION_CONFLICT",
+        Ok(ActivationErrorCode::RequiredChildUnresolved) => "REQUIRED_CHILD_UNRESOLVED",
+        _ => "UNKNOWN_OUTCOME",
+    }
+}
+
+fn write_outcome_name(outcome: i32) -> &'static str {
+    match ActivationWriteOutcome::try_from(outcome) {
+        Ok(ActivationWriteOutcome::Written) => "WRITTEN",
+        Ok(ActivationWriteOutcome::Replayed) => "REPLAYED",
+        Ok(ActivationWriteOutcome::Decided) => "DECIDED",
+        Ok(ActivationWriteOutcome::Refused) => "REFUSED",
+        Ok(ActivationWriteOutcome::NotAttempted) => "NOT_ATTEMPTED",
+        Ok(ActivationWriteOutcome::Retry) => "RETRY",
+        Ok(ActivationWriteOutcome::Unsupported) => "UNSUPPORTED",
+        _ => "UNSPECIFIED",
+    }
+}
+
+/// What a `DECIDED` write says a begin would answer. An `EXECUTE` decision
+/// carries no fence, since nothing was recorded for the attempt the worker
+/// ran: Python begins the step with `BeginActivation` to get one.
+fn written_decision(response: BeginActivationResponse) -> PyResult<PyActivationDecision> {
+    if response.outcome == BeginActivationOutcome::Execute as i32 {
+        return Ok(PyActivationDecision {
+            attempt: response.attempt,
+            accepted_journal_offset: response.accepted_journal_offset,
+            ..PyActivationDecision::empty("EXECUTE", response.activation_id)
+        });
+    }
+    decision_to_python(activation_decision(response).map_err(activation_error)?)
+}
+
+fn write_result_to_python(result: ActivationWriteResult) -> PyResult<PyActivationWriteResult> {
+    let decision = match result.decision {
+        Some(response) => Some(written_decision(response)?),
+        None => None,
+    };
+    let (error_code, message) = match result.error {
+        Some(detail) => {
+            let message = if detail.message.is_empty() {
+                result.message
+            } else {
+                detail.message
+            };
+            (refusal_code(detail.code).to_string(), message)
+        }
+        None => (String::new(), result.message),
+    };
+    Ok(PyActivationWriteResult {
+        outcome: write_outcome_name(result.outcome).to_string(),
+        activation_id: result.activation_id,
+        attempt: result.attempt,
+        accepted_journal_offset: result.accepted_journal_offset,
+        status: ActivationStatus::try_from(result.status)
+            .map(status_name)
+            .unwrap_or("UNSPECIFIED")
+            .to_string(),
+        fence_token: result.fence_token,
+        decision,
+        error_code,
+        message,
+    })
+}
+
+fn write_reply_to_python(reply: ActivationWriteReply) -> PyResult<PyActivationWriteResult> {
+    match reply {
+        ActivationWriteReply::Result(result) => write_result_to_python(*result),
+        ActivationWriteReply::Unsupported(message) => Ok(PyActivationWriteResult {
+            outcome: "UNSUPPORTED".to_string(),
+            activation_id: String::new(),
+            attempt: 0,
+            accepted_journal_offset: 0,
+            status: "UNSPECIFIED".to_string(),
+            fence_token: Vec::new(),
+            decision: None,
+            error_code: String::new(),
+            message,
+        }),
+    }
+}
+
+/// A step's outcome as Python passes it to `write_activation`: the output,
+/// its digest, usage and evidence when the step returned.
+type PyWriteCompletion = (
+    Vec<u8>,
+    Vec<u8>,
+    PyActivationUsage,
+    Vec<(String, Vec<u8>, Vec<u8>)>,
+);
+/// The error code, error data, whether it is retryable, latency, evidence
+/// and usage when the step raised.
+type PyWriteFailure = (
+    String,
+    Vec<u8>,
+    bool,
+    i64,
+    Vec<(String, Vec<u8>, Vec<u8>)>,
+    Option<PyActivationUsage>,
+);
+
+fn write_outcome(
+    completed: Option<PyWriteCompletion>,
+    failed: Option<PyWriteFailure>,
+) -> Option<activation_write::Outcome> {
+    if let Some((output, output_digest, usage, evidence)) = completed {
+        let (tokens_in, tokens_out, cost_usd, latency_ms, provider, model, cached_tokens) = usage;
+        return Some(activation_write::Outcome::Completed(
+            CompleteActivationRequest {
+                output: Some(ActivationPayload {
+                    value: Some(activation_payload::Value::InlineData(output)),
+                }),
+                output_digest,
+                usage: Some(ActivationUsage {
+                    tokens_in,
+                    tokens_out,
+                    cost_usd,
+                    latency_ms,
+                    provider,
+                    model,
+                    cached_tokens,
+                }),
+                evidence: inline_evidence(evidence),
+                ..Default::default()
+            },
+        ));
+    }
+    failed.map(
+        |(error_code, error_data, retryable, latency_ms, evidence, usage)| {
+            activation_write::Outcome::Failed(FailActivationRequest {
+                error_code,
+                error_data: Some(ActivationPayload {
+                    value: Some(activation_payload::Value::InlineData(error_data)),
+                }),
+                retryable,
+                external_outcome_certainty: ActivationExternalOutcomeCertainty::Unknown as i32,
+                evidence: inline_evidence(evidence),
+                latency_ms,
+                usage: failure_usage(usage),
+                ..Default::default()
+            })
+        },
+    )
+}
+
 #[pymethods]
 impl PyActivationClient {
     #[new]
@@ -411,6 +624,7 @@ impl PyActivationClient {
             .unwrap_or_else(|| "http://localhost:34186".to_string());
         Self {
             adapter: Arc::new(Mutex::new(None)),
+            writes: Arc::new(Mutex::new(None)),
             endpoint,
             worker: worker.map(|worker| worker.worker.clone()),
         }
@@ -660,6 +874,104 @@ impl PyActivationClient {
         )
     }
 
+    /// Record one ordinary step with a `WriteActivations` write, through the
+    /// worker's shared write queue: the step's begin, the attempt it ran,
+    /// when it started, and its outcome. With neither outcome it records the
+    /// step as started (a late begin for a step still running).
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        project_id,
+        run_id,
+        parent_activation_id,
+        kind,
+        stable_key,
+        input_digest,
+        definition_digest,
+        recovery_policy,
+        worker_session_id,
+        run_authority,
+        lease_authority,
+        display_name,
+        input_data,
+        display_parent_correlation_id,
+        attempt,
+        started_at_ms,
+        completed = None,
+        failed = None,
+    ))]
+    fn write_activation<'py>(
+        &self,
+        py: Python<'py>,
+        project_id: String,
+        run_id: String,
+        parent_activation_id: String,
+        kind: i32,
+        stable_key: String,
+        input_digest: Vec<u8>,
+        definition_digest: Vec<u8>,
+        recovery_policy: i32,
+        worker_session_id: String,
+        run_authority: Vec<u8>,
+        lease_authority: Vec<u8>,
+        display_name: String,
+        input_data: Vec<u8>,
+        display_parent_correlation_id: String,
+        attempt: u32,
+        started_at_ms: i64,
+        completed: Option<PyWriteCompletion>,
+        failed: Option<PyWriteFailure>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if completed.is_some() && failed.is_some() {
+            return Err(bridge_error(
+                "INVALID_ARGUMENT",
+                "a step write carries one outcome, not both",
+                "",
+                attempt,
+            ));
+        }
+        let writes = self.writes.clone();
+        let endpoint = self.endpoint.clone();
+        let worker = self.worker.clone();
+        future_into_py(
+            py,
+            reconnect_after_panic(self.writes.clone(), async move {
+                Self::flush_worker_events(worker, &run_id).await?;
+                let queue = Self::connected_write_queue(writes, endpoint).await?;
+                let scope = RunWriteScope {
+                    worker_session_id: worker_session_id.clone(),
+                    project_id: project_id.clone(),
+                    run_id: run_id.clone(),
+                    run_authority: run_authority.clone(),
+                    lease_authority: lease_authority.clone(),
+                };
+                let write = ActivationWrite {
+                    begin: Some(BeginActivationRequest {
+                        project_id,
+                        run_id,
+                        parent_activation_id,
+                        kind,
+                        stable_key,
+                        input_digest,
+                        definition_digest,
+                        recovery_policy,
+                        worker_session_id,
+                        run_authority,
+                        lease_authority,
+                        display_name,
+                        input_data,
+                        display_parent_correlation_id,
+                        ..Default::default()
+                    }),
+                    attempt,
+                    started_at_ms,
+                    outcome: write_outcome(completed, failed),
+                };
+                let reply = queue.submit(scope, write).await.map_err(activation_error)?;
+                write_reply_to_python(reply)
+            }),
+        )
+    }
+
     /// Commit the approval wait for the requests this attempt got. The
     /// runtime writes the requests and the run's pause, and releases the
     /// lease; a repeat of the same ids replays the first commit.
@@ -709,6 +1021,7 @@ pub fn register_activation_client(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyActivationDecision>()?;
     m.add_class::<PyActivationCompletionReceipt>()?;
     m.add_class::<PyActivationFailureReceipt>()?;
+    m.add_class::<PyActivationWriteResult>()?;
     Ok(())
 }
 
@@ -900,6 +1213,143 @@ mod tests {
         assert_eq!(decision.message, "run_cost_cap");
         assert_eq!(decision.error_data.as_deref(), Some(data.as_slice()));
         assert_eq!(decision.accepted_journal_offset, 9);
+    }
+
+    #[test]
+    fn a_decided_execute_write_reaches_python_without_a_fence() {
+        let result = write_reply_to_python(ActivationWriteReply::Result(Box::new(
+            ActivationWriteResult {
+                outcome: ActivationWriteOutcome::Decided as i32,
+                activation_id: "activation-1".to_string(),
+                attempt: 1,
+                decision: Some(BeginActivationResponse {
+                    outcome: BeginActivationOutcome::Execute as i32,
+                    activation_id: "activation-1".to_string(),
+                    attempt: 2,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )))
+        .expect("DECIDED write");
+        assert_eq!(result.outcome, "DECIDED");
+        let decision = result.decision.expect("the decision a begin would give");
+        assert_eq!(decision.kind, "EXECUTE");
+        assert_eq!(decision.attempt, 2);
+        assert!(decision.fence_token.is_empty());
+    }
+
+    #[test]
+    fn a_decided_replay_write_carries_the_recorded_output() {
+        let result = write_reply_to_python(ActivationWriteReply::Result(Box::new(
+            ActivationWriteResult {
+                outcome: ActivationWriteOutcome::Decided as i32,
+                activation_id: "activation-1".to_string(),
+                attempt: 1,
+                decision: Some(BeginActivationResponse {
+                    outcome: BeginActivationOutcome::Replay as i32,
+                    activation_id: "activation-1".to_string(),
+                    attempt: 1,
+                    replay_result: Some(ActivationPayload {
+                        value: Some(activation_payload::Value::InlineData(b"42".to_vec())),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )))
+        .expect("DECIDED write");
+        let decision = result.decision.expect("decision");
+        assert_eq!(decision.kind, "REPLAY");
+        assert_eq!(decision.replay_output.as_deref(), Some(b"42".as_slice()));
+    }
+
+    #[test]
+    fn a_refused_write_names_its_code_and_a_written_one_its_status() {
+        let refused = write_reply_to_python(ActivationWriteReply::Result(Box::new(
+            ActivationWriteResult {
+                outcome: ActivationWriteOutcome::Refused as i32,
+                error: Some(agnt5_sdk_core::pb::ActivationErrorDetail {
+                    code: ActivationErrorCode::StaleAuthority as i32,
+                    message: "lease lost".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )))
+        .expect("REFUSED write");
+        assert_eq!(refused.outcome, "REFUSED");
+        assert_eq!(refused.error_code, "STALE_AUTHORITY");
+        assert_eq!(refused.message, "lease lost");
+
+        let written = write_reply_to_python(ActivationWriteReply::Result(Box::new(
+            ActivationWriteResult {
+                outcome: ActivationWriteOutcome::Written as i32,
+                activation_id: "activation-1".to_string(),
+                attempt: 1,
+                status: ActivationStatus::RetryReady as i32,
+                accepted_journal_offset: 7,
+                ..Default::default()
+            },
+        )))
+        .expect("WRITTEN write");
+        assert_eq!(written.outcome, "WRITTEN");
+        assert_eq!(written.status, "RETRY_READY");
+        assert_eq!(written.accepted_journal_offset, 7);
+    }
+
+    #[test]
+    fn an_unsupported_write_reaches_python_as_its_own_outcome() {
+        let result = write_reply_to_python(ActivationWriteReply::Unsupported(
+            "no WriteActivations".to_string(),
+        ))
+        .expect("UNSUPPORTED");
+        assert_eq!(result.outcome, "UNSUPPORTED");
+        assert_eq!(result.message, "no WriteActivations");
+        assert!(result.decision.is_none());
+    }
+
+    #[test]
+    fn a_write_carries_its_one_outcome() {
+        let completed = write_outcome(
+            Some((
+                b"42".to_vec(),
+                vec![1; 32],
+                (0, 0, 0.0, 12, String::new(), String::new(), 0),
+                Vec::new(),
+            )),
+            None,
+        );
+        match completed {
+            Some(activation_write::Outcome::Completed(request)) => {
+                assert_eq!(request.output_digest, vec![1; 32]);
+                assert_eq!(request.usage.expect("usage").latency_ms, 12);
+            }
+            other => panic!("expected a completion, got {other:?}"),
+        }
+        let failed = write_outcome(
+            None,
+            Some((
+                "STEP_FAILED".to_string(),
+                b"{}".to_vec(),
+                true,
+                5,
+                Vec::new(),
+                None,
+            )),
+        );
+        match failed {
+            Some(activation_write::Outcome::Failed(request)) => {
+                assert_eq!(request.error_code, "STEP_FAILED");
+                assert!(request.retryable);
+                assert_eq!(
+                    request.external_outcome_certainty,
+                    ActivationExternalOutcomeCertainty::Unknown as i32
+                );
+            }
+            other => panic!("expected a failure, got {other:?}"),
+        }
+        assert!(write_outcome(None, None).is_none(), "a late begin has none");
     }
 
     #[test]

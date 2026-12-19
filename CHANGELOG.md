@@ -7,6 +7,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Changed
+
+- A workflow step is recorded with one write after it runs, instead of a `BeginActivation` call before it and a `CompleteActivation` or `FailActivation` call after, when the runtime offers `activation_writes_v1` and assigns the run with nothing recorded. Writes from all of a worker's runs share calls through sdk-core's write queue. A step still running after a second has its start recorded on its own, so it shows as running, and a step that starts a child agent records its start before the child begins. Model calls, tools, child agents, approvals and timers, and the steps of a retried or resumed run, keep the classic calls, and so does every step on a runtime without step writes. `AGNT5_ACTIVATION_WRITES=classic` turns step writes off for a worker. The native worker builds against the head of sdk-core's step-writes change until it ships in a release.
+
 ## [0.18.6] - 2026-12-18
 
 ### Changed
