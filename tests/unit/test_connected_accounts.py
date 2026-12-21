@@ -32,7 +32,8 @@ PATH = "/v21.0/1055/messages"
 
 
 @pytest.fixture(autouse=True)
-def registry():
+def registry(monkeypatch):
+    monkeypatch.setattr(accounts_module, "_registered_labels", None)
     before = AgentRegistry.all()
     AgentRegistry.clear()
     yield
@@ -431,6 +432,24 @@ async def test_an_undeclared_label_and_a_call_outside_a_tool_are_mistakes():
         await tool_using(handler, "whatsapp").invoke(context())
     with pytest.raises(ConfigurationError, match="inside an agent's tool"):
         context().http("whatsapp")
+
+
+async def test_an_agent_the_worker_does_not_list_is_named(broker):
+    @agnt5.workflow
+    async def flow(ctx): ...
+
+    async def handler(ctx):
+        return (await ctx.http("whatsapp").get(PATH)).status
+
+    send = tool_using(handler, "whatsapp")
+    notifier = make_agent("notifier", accounts=[whatsapp()], tools=[send])
+    registered(Worker(service_name="svc", workflows=[flow]))
+    with pytest.raises(ConfigurationError, match=r"'whatsapp'.*'notifier' to Worker\(agents="):
+        await send.invoke(context())
+    assert broker.requests == []
+
+    registered(Worker(service_name="svc", workflows=[flow], agents=[nesting("agent", notifier)]))
+    assert await send.invoke(context()) == 200
 
 
 async def test_development_has_no_worker_credential_and_no_fallback(broker, monkeypatch):

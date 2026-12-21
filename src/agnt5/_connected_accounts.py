@@ -206,6 +206,18 @@ def check_deployment_accounts(agents: Iterable[Any]) -> None:
                 )
 
 
+# The labels this process's workers registered, or None before one did.
+_registered_labels: Optional[set[str]] = None
+
+
+def note_registered(agents: Iterable[Any]) -> None:
+    """Remember the labels the listed agents register, so that ``ctx.http`` can
+    name the agent that was left out."""
+    global _registered_labels
+    labels = {account.label for agent in _with_nested(agents) for account in agent.accounts}
+    _registered_labels = (_registered_labels or set()) | labels
+
+
 def accounts_metadata(agent: Any) -> dict[str, str]:
     """The declarations of an agent and the agents nested in it, as registered
     metadata, whose values are strings."""
@@ -250,14 +262,23 @@ def client_for(label: str) -> "BrokerClient":
         )
     from .agent import AgentRegistry
 
-    if not any(
-        account.label == label
+    declaring = sorted(
+        agent.name
         for agent in AgentRegistry.all().values()
-        for account in getattr(agent, "accounts", ())
-    ):
+        if any(account.label == label for account in getattr(agent, "accounts", ()))
+    )
+    if not declaring:
         raise ConfigurationError(
             f"no agent declares the connected account {label!r}. Add "
             f"ConnectedAccount({label!r}, ...) to the agent's accounts"
+        )
+    # An agent that only a workflow or function calls can't be found from the
+    # worker's lists, so its accounts are unknown to the broker.
+    if _registered_labels is not None and label not in _registered_labels:
+        names = " or ".join(repr(name) for name in declaring)
+        raise ConfigurationError(
+            f"the connected account {label!r} isn't registered, because the worker doesn't list "
+            f"the agent that declares it. Add {names} to Worker(agents=[...])"
         )
     return BrokerClient(label)
 

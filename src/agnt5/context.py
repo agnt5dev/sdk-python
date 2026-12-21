@@ -414,8 +414,9 @@ class Context:
                 and the tool's.
 
         Raises:
-            ConfigurationError: No agent declares the label, the running tool
-                doesn't name it, or no tool is running.
+            ConfigurationError: No agent declares the label, the worker doesn't
+                list the agent that does, the running tool doesn't name the
+                label, or no tool is running.
 
         Example:
             ```python
