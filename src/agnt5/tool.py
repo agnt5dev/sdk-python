@@ -471,6 +471,8 @@ class Tool:
         self.recovery_policy = _coerce_recovery_policy(recovery_policy)
         self.durable = durable
         self.accounts = _strings(accounts, f"Tool '{name}' accounts")
+        #: The agent this tool runs, when Agent.to_tool made it.
+        self.wrapped_agent: Optional[Any] = None
 
         # Extract or use provided schema
         if auto_schema:

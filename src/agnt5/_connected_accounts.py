@@ -165,12 +165,34 @@ def _check_account(agent: str, account: ConnectedAccount) -> None:
             raise ConfigurationError(f"{where} has the path {path!r}, which must start with \"/\"")
 
 
+def _with_nested(agents: Iterable[Any]) -> list[Any]:
+    """The agents, and every agent they reach as a tool or by a handoff.
+
+    A nested agent runs in this worker without being listed on it, so its
+    accounts have to be registered by the agents that lead to it.
+    """
+    found: list[Any] = []
+    waiting = list(agents)
+    while waiting:
+        agent = waiting.pop(0)
+        if any(agent is seen for seen in found):
+            continue
+        found.append(agent)
+        waiting += [
+            tool.wrapped_agent
+            for tool in agent.tools.values()
+            if getattr(tool, "wrapped_agent", None) is not None
+        ]
+        waiting += [handoff.agent for handoff in agent.handoffs]
+    return found
+
+
 def check_deployment_accounts(agents: Iterable[Any]) -> None:
     """A label is the whole deployment's, so agents that share one must mean
     the same account and paths by it."""
     first: dict[str, tuple[str, ConnectedAccount]] = {}
-    for agent in agents:
-        for account in getattr(agent, "accounts", ()):
+    for agent in _with_nested(agents):
+        for account in agent.accounts:
             seen_by, seen = first.setdefault(account.label, (agent.name, account))
             if (seen.provider, seen.owner, set(seen.paths)) != (
                 account.provider,
@@ -185,8 +207,11 @@ def check_deployment_accounts(agents: Iterable[Any]) -> None:
 
 
 def accounts_metadata(agent: Any) -> dict[str, str]:
-    """An agent's declarations as registered metadata, whose values are strings."""
-    accounts = getattr(agent, "accounts", ())
+    """The declarations of an agent and the agents nested in it, as registered
+    metadata, whose values are strings."""
+    accounts = {
+        account.label: account for each in _with_nested([agent]) for account in each.accounts
+    }
     if not accounts:
         return {}
     return {
@@ -198,7 +223,7 @@ def accounts_metadata(agent: Any) -> dict[str, str]:
                     "owner": account.owner,
                     "paths": list(account.paths),
                 }
-                for account in accounts
+                for account in accounts.values()
             ]
         )
     }

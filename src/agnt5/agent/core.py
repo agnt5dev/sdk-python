@@ -1047,7 +1047,10 @@ class Agent:
             return result["output"]
 
         # Get the tool from registry
-        return ToolRegistry.get(f"ask_{agent.name}")
+        agent_tool = ToolRegistry.get(f"ask_{agent.name}")
+        # The worker follows this to the accounts a nested agent declares.
+        agent_tool.wrapped_agent = agent
+        return agent_tool
 
     def _create_handoff_tool(self, handoff: Handoff) -> Tool:
         """Create a handoff tool for transferring control to another agent.

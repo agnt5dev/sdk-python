@@ -178,6 +178,35 @@ def test_the_worker_registers_declarations_and_refuses_agents_that_disagree(monk
         registered(Worker(service_name="svc", agents=[support, sales]))
 
 
+def nesting(how, *nested, name="coordinator"):
+    """An agent that reaches others as tools, as ready-made tools or by handoff."""
+    if how == "handoff":
+        return Agent(name=name, model="openai/gpt-5-mini", instructions="Route.", handoffs=list(nested))
+    return make_agent(name, tools=[agent.to_tool() if how == "to_tool" else agent for agent in nested])
+
+
+@pytest.mark.parametrize("how", ["agent", "to_tool", "handoff"])
+def test_a_listed_agent_registers_the_accounts_of_the_agents_it_reaches(how):
+    specialist = make_agent("specialist", accounts=[whatsapp()])
+    middle = nesting(how, specialist, name="middle")
+    components = registered(Worker(service_name="svc", agents=[nesting(how, middle, specialist)]))
+    assert list(components) == ["coordinator"]
+    [account] = json.loads(components["coordinator"].metadata["connected_accounts"])
+    assert account["label"] == "whatsapp"
+
+    other = make_agent("other", accounts=[whatsapp(paths=["/c"])])
+    with pytest.raises(ConfigurationError, match="'specialist' and 'other'.*'whatsapp'"):
+        registered(Worker(service_name="svc", agents=[nesting(how, specialist, other)]))
+
+
+def test_agents_that_hand_off_to_each_other_register_once():
+    first = make_agent("first", accounts=[whatsapp()])
+    second = nesting("handoff", first, name="second")
+    first.handoffs.append(agnt5.Handoff(second))
+    components = registered(Worker(service_name="svc", agents=[second]))
+    assert len(json.loads(components["second"].metadata["connected_accounts"])) == 1
+
+
 # ctx.http
 
 
