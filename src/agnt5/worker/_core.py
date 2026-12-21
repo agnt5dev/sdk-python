@@ -12,6 +12,7 @@ from typing import Any, Literal
 
 from .. import _sentry
 from .._capture import PayloadRedactor, SpanPayloadPolicy
+from .._connected_accounts import accounts_metadata, check_deployment_accounts
 from .._serialization import serialize_to_str
 from .._telemetry import (
     ensure_root_otel_handler,
@@ -139,6 +140,7 @@ def _instance_metadata(agent: Any) -> dict[str, str]:
                 "consolidation_cron": consolidation.cron if consolidation else None,
             }
         )
+    metadata.update(accounts_metadata(agent))
     return metadata
 
 
@@ -743,6 +745,7 @@ class Worker(ExecutorMixin):
         # Process agents
         from ..agent.core import _approval_expiry_config
 
+        check_deployment_accounts(self._served_agents().values())
         for agent in self._served_agents().values():
             # Build agent definition with tool schemas
             tool_schemas = []

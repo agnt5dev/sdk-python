@@ -166,6 +166,97 @@ class ApproverNotAllowedError(ToolPolicyError):
         super().__init__(message, code="approver_not_allowed", retryable=False)
 
 
+class CredentialBrokerError(AGNT5Error):
+    """A request through ``ctx.http`` that the credential broker didn't forward,
+    or that got no answer.
+
+    A provider's own error, such as a ``404``, is a response and not one of
+    these.
+
+    Attributes:
+        code: What went wrong, as a stable name.
+        retryable: Whether the same request can succeed later, with no risk of
+            doing its work twice.
+        label: The connected account's label.
+    """
+
+    def __init__(
+        self, message: str, *, code: str, retryable: bool = False, label: str = ""
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.retryable = retryable
+        self.label = label
+
+
+class ConnectedAccountRequiredError(CredentialBrokerError):
+    """The connected account has nothing to use, such as a project credential
+    nobody has added in Studio. Nothing was sent. Not retryable.
+
+    Attributes:
+        provider: The service, such as ``"whatsapp"``.
+        owner: Whose account it is: ``"project"`` for the project's.
+        connect_url: Where to connect the account. ``None`` for a project
+            credential, which a project member adds in Studio.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        label: str = "",
+        provider: str = "",
+        owner: str = "",
+        connect_url: Optional[str] = None,
+    ) -> None:
+        super().__init__(message, code="connected_account_required", label=label)
+        self.provider = provider
+        self.owner = owner
+        self.connect_url = connect_url
+
+
+class ConnectedAccountNotFoundError(CredentialBrokerError):
+    """The deployment declares no such connected account. Nothing was sent.
+    Not retryable."""
+
+    def __init__(self, message: str, *, label: str = "") -> None:
+        super().__init__(message, code="connected_account_not_found", label=label)
+
+
+class BrokerRefusedError(CredentialBrokerError):
+    """The request isn't allowed, so nothing was sent. Not retryable.
+
+    Attributes:
+        reason: ``"path"`` for a path the broker won't read, such as one with
+            ``..``; ``"not_declared"`` for one outside the account's ``paths``;
+            ``"worker"`` where there is no worker credential, as in development;
+            or ``"lease"``.
+    """
+
+    def __init__(self, message: str, *, reason: str, label: str = "") -> None:
+        super().__init__(message, code="broker_refused", label=label)
+        self.reason = reason
+
+
+class BrokerUnavailableError(CredentialBrokerError):
+    """The credential broker can't be reached or can't answer now. Nothing was
+    sent to the provider. Retryable."""
+
+    def __init__(self, message: str, *, label: str = "") -> None:
+        super().__init__(message, code="broker_unavailable", retryable=True, label=label)
+
+
+class BrokerTimeoutError(CredentialBrokerError):
+    """The provider didn't answer in time, or the connection dropped first.
+
+    The request may have reached the provider, so a write's outcome is
+    unknown. Not retryable for that reason.
+    """
+
+    def __init__(self, message: str, *, label: str = "") -> None:
+        super().__init__(message, code="broker_timeout", label=label)
+
+
 class AutoDiscoveryError(ConfigurationError):
     """Auto-registration could not import every module under the source paths.
 

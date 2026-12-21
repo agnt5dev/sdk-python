@@ -19,6 +19,7 @@ from typing import (
     Dict,
     List,
     Optional,
+    Sequence,
     TypeVar,
     get_args,
     get_origin,
@@ -26,6 +27,7 @@ from typing import (
 
 from docstring_parser import parse as parse_docstring
 
+from ._connected_accounts import _strings, running_tool
 from ._context_param import context_parameter_name
 from ._serialization import deserialize, serialize, serialize_to_str
 from ._telemetry import setup_module_logger, truncate_span_attribute_value
@@ -447,6 +449,7 @@ class Tool:
             ActivationRecoveryPolicy.UNKNOWN_OUTCOME
         ),
         durable: bool = True,
+        accounts: Sequence[str] = (),
     ):
         """
         Initialize a Tool.
@@ -458,6 +461,8 @@ class Tool:
             input_schema: Manual JSON schema for input parameters
             confirmation: Whether tool requires human confirmation before execution
             auto_schema: Whether to automatically extract schema from handler
+            accounts: (Preview) Labels of the connected accounts the handler
+                calls with ``ctx.http``
         """
         self.name = name
         self.description = description
@@ -465,6 +470,7 @@ class Tool:
         self.confirmation = confirmation
         self.recovery_policy = _coerce_recovery_policy(recovery_policy)
         self.durable = durable
+        self.accounts = _strings(accounts, f"Tool '{name}' accounts")
 
         # Extract or use provided schema
         if auto_schema:
@@ -765,6 +771,8 @@ class Tool:
 
         # Set context in task-local storage for automatic propagation to nested calls
         token = set_current_context(ctx)
+        # ctx.http lets a tool use only the accounts it names.
+        tool_token = running_tool.set(self)
         try:
             try:
                 # Create span for tool execution (uses contextvar for async-safe parent-child linking)
@@ -810,6 +818,7 @@ class Tool:
             # Always reset context to prevent leakage
             from .context import _current_context
 
+            running_tool.reset(tool_token)
             _current_context.reset(token)
 
     async def _invoke_durable(
@@ -985,6 +994,7 @@ def tool(
         ActivationRecoveryPolicy.UNKNOWN_OUTCOME
     ),
     durable: bool = True,
+    accounts: Sequence[str] = (),
 ) -> Callable[..., Any]:
     """
     Decorator to mark a function as a tool with automatic schema extraction.
@@ -1000,6 +1010,8 @@ def tool(
             may opt into ``idempotent_retry`` or ``durable_steps``.
         durable: Whether this callable is itself a tool activation. Delegation
             adapters use a child activation instead.
+        accounts: (Preview) Labels of the connected accounts the tool calls
+            with ``ctx.http``, each declared in the agent's ``accounts``.
 
     Returns:
         Decorated function that can be invoked as a tool
@@ -1076,6 +1088,7 @@ def tool(
             auto_schema=auto_schema,
             recovery_policy=recovery_policy,
             durable=durable,
+            accounts=accounts,
         )
 
         # Register tool

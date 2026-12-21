@@ -18,6 +18,7 @@ mod adk;
 mod blocking;
 mod chat;
 mod checkpoint_client;
+mod credential_broker;
 mod entity_state;
 mod eval;
 mod instance_crons;
@@ -985,6 +986,14 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     // Utility functions
     m.add_function(wrap_pyfunction!(init_telemetry, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        credential_broker::credential_broker_base_url,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        credential_broker::credential_broker_access,
+        m
+    )?)?;
     m.add_function(wrap_pyfunction!(shutdown_telemetry, m)?)?;
     m.add_function(wrap_pyfunction!(log_from_python, m)?)?;
     m.add_function(wrap_pyfunction!(record_worker_memory_metrics, m)?)?;
