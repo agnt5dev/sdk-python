@@ -698,7 +698,7 @@ def _decision_from_native(response: Any) -> ActivationDecision:
     )
 
 
-def _native_usage(usage: ActivationUsage) -> tuple[int, int, float, int, str, str, int]:
+def _native_usage(usage: ActivationUsage) -> tuple[int, int, float, int, str, str, int, int]:
     return (
         int(usage.tokens_in),
         int(usage.tokens_out),
@@ -707,6 +707,7 @@ def _native_usage(usage: ActivationUsage) -> tuple[int, int, float, int, str, st
         usage.provider,
         usage.model,
         int(usage.cached_tokens),
+        int(usage.web_search_requests),
     )
 
 
@@ -921,16 +922,7 @@ class NativeActivationTransport:
         # every other failure calls the native client exactly as before.
         extra: dict[str, Any] = {}
         if usage is not None:
-            extra["usage"] = (
-                int(usage.tokens_in),
-                int(usage.tokens_out),
-                float(usage.cost_usd),
-                int(usage.latency_ms),
-                usage.provider,
-                usage.model,
-                int(usage.cached_tokens),
-                int(usage.web_search_requests),
-            )
+            extra["usage"] = _native_usage(usage)
         try:
             response = await self._native_client.fail_activation(
                 project_id,

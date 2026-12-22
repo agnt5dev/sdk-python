@@ -325,10 +325,8 @@ async fn reconnect_after_panic<A, T>(
 /// dollars, latency in milliseconds, provider, model, cached tokens and web searches.
 type PyActivationUsage = (i64, i64, f64, i64, String, String, i64, i64);
 
-/// The usage a failed activation reports, when Python passed one. A model
-/// call the provider billed before it failed still counts against the run's
-/// cost cap, so its usage goes with the failure; anything else sends none.
-fn failure_usage(usage: Option<PyActivationUsage>) -> Option<ActivationUsage> {
+/// Convert the usage a terminal activation reported.
+fn usage_from_python(usage: Option<PyActivationUsage>) -> Option<ActivationUsage> {
     usage.map(
         |(
             tokens_in,
@@ -594,22 +592,13 @@ fn write_outcome(
     failed: Option<PyWriteFailure>,
 ) -> Option<activation_write::Outcome> {
     if let Some((output, output_digest, usage, evidence)) = completed {
-        let (tokens_in, tokens_out, cost_usd, latency_ms, provider, model, cached_tokens) = usage;
         return Some(activation_write::Outcome::Completed(
             CompleteActivationRequest {
                 output: Some(ActivationPayload {
                     value: Some(activation_payload::Value::InlineData(output)),
                 }),
                 output_digest,
-                usage: Some(ActivationUsage {
-                    tokens_in,
-                    tokens_out,
-                    cost_usd,
-                    latency_ms,
-                    provider,
-                    model,
-                    cached_tokens,
-                }),
+                usage: usage_from_python(Some(usage)),
                 evidence: inline_evidence(evidence),
                 ..Default::default()
             },
@@ -626,7 +615,7 @@ fn write_outcome(
                 external_outcome_certainty: ActivationExternalOutcomeCertainty::Unknown as i32,
                 evidence: inline_evidence(evidence),
                 latency_ms,
-                usage: failure_usage(usage),
+                usage: usage_from_python(usage),
                 ..Default::default()
             })
         },
@@ -1108,7 +1097,7 @@ impl PyActivationClient {
                             as i32,
                         evidence: inline_evidence(evidence),
                         latency_ms,
-                        usage: failure_usage(usage),
+                        usage: usage_from_python(usage),
                     })
                     .await
                     .map_err(activation_error)?;
@@ -1405,9 +1394,9 @@ mod tests {
 
     #[test]
     fn a_failure_carries_the_usage_python_passed_and_none_otherwise() {
-        assert_eq!(failure_usage(None), None);
+        assert_eq!(usage_from_python(None), None);
         assert_eq!(
-            failure_usage(Some((
+            usage_from_python(Some((
                 120,
                 40,
                 0.0,
@@ -1560,7 +1549,7 @@ mod tests {
             Some((
                 b"42".to_vec(),
                 vec![1; 32],
-                (0, 0, 0.0, 12, String::new(), String::new(), 0),
+                (0, 0, 0.0, 12, String::new(), String::new(), 0, 2),
                 Vec::new(),
             )),
             None,
@@ -1568,7 +1557,9 @@ mod tests {
         match completed {
             Some(activation_write::Outcome::Completed(request)) => {
                 assert_eq!(request.output_digest, vec![1; 32]);
-                assert_eq!(request.usage.expect("usage").latency_ms, 12);
+                let usage = request.usage.expect("usage");
+                assert_eq!(usage.latency_ms, 12);
+                assert_eq!(usage.web_search_requests, 2);
             }
             other => panic!("expected a completion, got {other:?}"),
         }
