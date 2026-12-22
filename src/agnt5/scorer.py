@@ -23,7 +23,6 @@ import asyncio
 import functools
 import inspect
 import json
-import re
 from dataclasses import asdict, dataclass, is_dataclass
 from typing import Any, Callable, Dict, List, Optional, TypeVar
 
@@ -418,7 +417,7 @@ def _to_jsonable(value: Any) -> Any:
     return value
 
 
-def _truncate_agent_judge_evidence(evidence: Dict[str, Any], max_chars: int) -> Dict[str, Any]:
+def _truncate_agent_judge_evidence(evidence: Any, max_chars: int) -> Any:
     try:
         encoded = json.dumps(evidence, default=str, sort_keys=True)
     except TypeError:
@@ -463,8 +462,10 @@ def _llm_judge_context(request: Any, config: Dict[str, Any]) -> Any:
 
     A configured context wins. Otherwise it is the run's trace, for a template
     that names it: which steps ran, in what order, and their errors.
+    ``{{context.field}}`` picks from the whole trace. Both are cut at
+    ``max_evidence_chars``.
     """
-    from .eval.llm_judge import _template_references_selector
+    from .eval.llm_judge import _template_references_selector, _TraceContext
 
     for key in ("context_data", "context"):
         if config.get(key):
@@ -475,11 +476,13 @@ def _llm_judge_context(request: Any, config: Dict[str, Any]) -> Any:
         return None
     if not _template_references_selector(template, "context"):
         return None
-    if re.search(r"\{\{\s*context\.", template):
-        # The template picks its own fields, so leave them all in place.
-        return trace
+    max_chars = _max_evidence_chars(config)
+
+    def limit(value: Any) -> Any:
+        return _truncate_agent_judge_evidence(value, max_chars)
+
     steps = _without_empty_fields({key: trace.get(key) for key in _JUDGE_TRACE_FIELDS})
-    return _truncate_agent_judge_evidence(steps, _max_evidence_chars(config))
+    return _TraceContext(steps=limit(steps), trace=trace, limit=limit)
 
 
 def _goal_success_evidence(

@@ -9,7 +9,7 @@ import json
 import math
 import re
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Dict, List, Optional
+from typing import Any, Callable, ClassVar, Dict, List, Optional
 
 EVALUATOR_PRESET_VERSION = "agnt5.evaluator_preset.v1"
 
@@ -605,6 +605,19 @@ async def llm_judge(
     return _apply_choice_scores(result, config.choice_scores)
 
 
+@dataclass(frozen=True)
+class _TraceContext:
+    """A run's trace, as a prompt template reads it.
+
+    ``{{context}}`` is ``steps``. ``{{context.field}}`` picks from the whole
+    ``trace``, and ``limit`` cuts a value that is too long.
+    """
+
+    steps: Any
+    trace: Dict[str, Any]
+    limit: Callable[[Any], Any]
+
+
 def _build_judge_prompt(
     *,
     output: Any,
@@ -701,6 +714,10 @@ def _selector_value(values: Dict[str, Any], selector: str) -> Any:
     if root not in values:
         raise KeyError(selector)
     value = values[root]
+    if isinstance(value, _TraceContext):
+        if sep == "":
+            return value.steps
+        return value.limit(_selector_value({root: value.trace}, selector))
     if sep == "":
         return value
     for part in rest.split("."):

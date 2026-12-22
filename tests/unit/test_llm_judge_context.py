@@ -139,6 +139,39 @@ async def test_a_long_run_is_cut(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_picking_a_field_does_not_change_the_context(monkeypatch):
+    long_run = trace(*(step(i, "search", arguments_ref=f"s3://bucket/{i}") for i in range(2000)))
+    for run in (RUN, long_run):
+        alone = await prompt_for(monkeypatch, {"prompt_template": "TRACE:{{context}}"}, run)
+        both = await prompt_for(
+            monkeypatch,
+            {"prompt_template": "{{context.features.tool_call_count}} TRACE:{{context}}"},
+            run,
+        )
+        assert both == f"{len(run['execution_steps'])} {alone}"
+        assert "s3://" not in both
+
+
+@pytest.mark.asyncio
+async def test_a_long_picked_field_is_cut(monkeypatch):
+    long_run = trace(*(step(i, "search") for i in range(2000)))
+    template = "{{context.execution_steps.1999.index}} TRACE:{{context.execution_steps}}"
+    prompt = await prompt_for(
+        monkeypatch, {"prompt_template": template, "max_evidence_chars": 5000}, long_run
+    )
+    context = context_in(prompt)
+    assert prompt.startswith("1999 ")
+    assert context["truncated"] is True
+    assert len(context["evidence_excerpt"]) == 5000
+
+
+@pytest.mark.asyncio
+async def test_a_missing_field_is_a_configuration_error(monkeypatch):
+    with pytest.raises(ValueError, match="variable not found.*context.nope"):
+        await prompt_for(monkeypatch, {"prompt_template": "{{context}} {{context.nope}}"})
+
+
+@pytest.mark.asyncio
 async def test_a_run_without_a_trace_still_renders(monkeypatch):
     prompt = await prompt_for(monkeypatch, {"prompt_template": "TRACE:{{context}}"}, None)
     assert context_in(prompt) is None
