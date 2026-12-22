@@ -23,6 +23,7 @@ import asyncio
 import functools
 import inspect
 import json
+import re
 from dataclasses import asdict, dataclass, is_dataclass
 from typing import Any, Callable, Dict, List, Optional, TypeVar
 
@@ -432,6 +433,55 @@ def _truncate_agent_judge_evidence(evidence: Dict[str, Any], max_chars: int) -> 
     }
 
 
+# What a judge reads of a run. The rest of trace_eval_context is IDs, storage
+# references and the redaction policy.
+_JUDGE_TRACE_FIELDS = ("task", "session", "plan", "execution_steps", "features")
+
+
+def _without_empty_fields(value: Any) -> Any:
+    """Drop storage references and empty fields, which most of a trace step is."""
+    if isinstance(value, dict):
+        kept = {
+            key: _without_empty_fields(item)
+            for key, item in value.items()
+            if not str(key).endswith("_ref")
+        }
+        return {key: item for key, item in kept.items() if item not in (None, "", [], {})}
+    if isinstance(value, list):
+        return [_without_empty_fields(item) for item in value]
+    return value
+
+
+def _max_evidence_chars(config: Dict[str, Any]) -> int:
+    raw = config.get("max_evidence_chars", 20000)
+    max_chars = int(raw) if isinstance(raw, (int, float)) else 20000
+    return max(1000, min(max_chars, 200000))
+
+
+def _llm_judge_context(request: Any, config: Dict[str, Any]) -> Any:
+    """What ``{{context}}`` holds in an ``llm_judge`` prompt template.
+
+    A configured context wins. Otherwise it is the run's trace, for a template
+    that names it: which steps ran, in what order, and their errors.
+    """
+    from .eval.llm_judge import _template_references_selector
+
+    for key in ("context_data", "context"):
+        if config.get(key):
+            return config[key]
+    template = config.get("prompt_template")
+    trace = getattr(request, "trace_eval_context", None)
+    if not isinstance(template, str) or not isinstance(trace, dict):
+        return None
+    if not _template_references_selector(template, "context"):
+        return None
+    if re.search(r"\{\{\s*context\.", template):
+        # The template picks its own fields, so leave them all in place.
+        return trace
+    steps = _without_empty_fields({key: trace.get(key) for key in _JUDGE_TRACE_FIELDS})
+    return _truncate_agent_judge_evidence(steps, _max_evidence_chars(config))
+
+
 def _goal_success_evidence(
     request: ScorerRequest, config: Dict[str, Any]
 ) -> tuple[Dict[str, Any], List[str]]:
@@ -499,12 +549,8 @@ def _agent_judge_evidence(request: ScorerRequest, config: Dict[str, Any]) -> tup
     if allowed_tools:
         evidence["allowed_tools"] = allowed_tools
 
-    raw_max_chars = config.get("max_evidence_chars", 20000)
-    max_chars = int(raw_max_chars) if isinstance(raw_max_chars, (int, float)) else 20000
-    max_chars = max(1000, min(max_chars, 200000))
-
     sources = sorted(evidence.keys())
-    return _truncate_agent_judge_evidence(evidence, max_chars), sources
+    return _truncate_agent_judge_evidence(evidence, _max_evidence_chars(config)), sources
 
 
 def _config_error(message: str) -> "ScorerResult":
@@ -702,7 +748,7 @@ def register_builtin_scorer_handlers() -> None:
                 config=llm_config,
                 expected=request.expected,
                 input_data=request.input,
-                context_data=config.get("context_data") or config.get("context"),
+                context_data=_llm_judge_context(request, config),
             )
 
             return ScorerResult(

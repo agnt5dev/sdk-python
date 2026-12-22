@@ -17,6 +17,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - A workflow step is recorded with one write after it runs, instead of a `BeginActivation` call before it and a `CompleteActivation` or `FailActivation` call after, when the runtime offers `activation_writes_v1` and assigns the run with nothing recorded. Writes from all of a worker's runs share calls through sdk-core's write queue. A step still running after a second has its start recorded on its own, so it shows as running, and a step that starts a child agent records its start before the child begins. Model calls, tools, child agents, approvals and timers, and the steps of a retried or resumed run, keep the classic calls, and so does every step on a runtime without step writes. `AGNT5_ACTIVATION_WRITES=classic` turns step writes off for a worker. If the runtime turns out not to take step writes, the step is recorded with the classic calls, and the body's outcome is reused only when the classic begin admits the attempt that ran or replays a recorded result; otherwise the step runs again as the attempt the runtime admits. The native worker pins a commit of agnt5dev/sdk-core#90 (step writes) and moves to a tagged sdk-core release before merge.
 
+### Fixed
+
+- An `llm_judge` whose prompt template uses `{{context}}` gets the run's trace: which steps ran, in what order, and their errors. It got `null` unless the judge was configured with a context, so a judge made in Studio couldn't see what the agent did. A configured context is still used first. The trace has no tool arguments or results, and is cut at `max_evidence_chars` (20,000 characters by default).
+
 ## [0.18.6] - 2026-12-18
 
 ### Changed
