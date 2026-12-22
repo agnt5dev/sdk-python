@@ -178,6 +178,9 @@ class WorkflowContext(Context):
         self._sequence_number: int = 0  # Global sequence for checkpoints
         self._checkpoint_client = checkpoint_client
         self._activation_client = activation_client
+        # Which steps this invocation recorded with one write each, when its
+        # dispatch may: set on the first such step.
+        self._step_writes: Optional[Any] = None
         self._delta_sequence: int = (
             0  # Sequence for delta events (separate from checkpoint sequence)
         )

@@ -20,12 +20,14 @@ from .activation import (
     ActivationRecoveryPolicy,
     ActivationUsage,
     BeginActivationRequest,
+    StepWrites,
     _reset_current_activation,
     _set_current_activation,
     activation_id,
     canonical_activation_value,
     decode_sha256,
     encode_activation_input,
+    uses_activation_writes,
 )
 from .events import Completed, ComponentType, Failed, Started
 from .exceptions import ActivationError, ActivationErrorCode, DurableSleepSuspension
@@ -347,6 +349,21 @@ async def execute_function_callable(
             raise
 
 
+def _step_writes(context: WorkflowContext) -> StepWrites | None:
+    """The invocation's step-write bookkeeping, or None when its steps use the
+    classic calls: the session didn't negotiate step writes, or the run was
+    assigned with activations already recorded, as a retried or resumed run
+    is."""
+
+    if not uses_activation_writes(context._trace_metadata):
+        return None
+    writes = getattr(context, "_step_writes", None)
+    if writes is None:
+        writes = StepWrites()
+        context._step_writes = writes
+    return writes
+
+
 async def run_durable_step(
     context: WorkflowContext,
     *,
@@ -444,6 +461,10 @@ async def run_durable_step(
         nonlocal activation_token, activation_cid
         if decision.kind is not ActivationDecisionKind.EXECUTE:
             return
+        # A written step that falls back can run again as the attempt the
+        # runtime admits: that admission replaces the one it ran under, or
+        # the step would stay the current activation after it ends.
+        release()
         activation_cid = decision.activation_id
         activation_token = _set_current_activation(decision)
         context._step_event_stack.append(decision.activation_id)
@@ -476,6 +497,7 @@ async def run_durable_step(
             failure_retryable=max_attempts > 1,
             max_attempts=max_attempts,
             retry_delay=retry_delay if retry_policy is not None else None,
+            step_writes=_step_writes(context),
         )
     finally:
         release()

@@ -31,15 +31,15 @@ dependencies = [
 [[package]]
 name = "agnt5-eval-scorers"
 version = "0.1.0"
-source = "git+https://github.com/agnt5dev/sdk-core.git?rev=aae52a228443c894d63feb55d447edd588bab9d3#aae52a228443c894d63feb55d447edd588bab9d3"
+source = "git+https://github.com/agnt5dev/sdk-core.git?rev=a3c5ec384aa6efcfb75ec3390eeadfaf0ce09125#a3c5ec384aa6efcfb75ec3390eeadfaf0ce09125"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "agnt5-sdk-core"
-version = "0.7.1"
-source = "git+https://github.com/agnt5dev/sdk-core.git?rev=aae52a228443c894d63feb55d447edd588bab9d3#aae52a228443c894d63feb55d447edd588bab9d3"
+version = "0.7.2"
+source = "git+https://github.com/agnt5dev/sdk-core.git?rev=a3c5ec384aa6efcfb75ec3390eeadfaf0ce09125#a3c5ec384aa6efcfb75ec3390eeadfaf0ce09125"
 dependencies = [
  "agnt5-eval-scorers",
  "anyhow",
