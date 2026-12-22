@@ -22,6 +22,7 @@ from .events import Event, EventEmitter, EventEnvelope, is_terminal_event
 from .progress import current_execution, drain, progress_payload, reporter_for
 
 if TYPE_CHECKING:
+    from ._connected_accounts import BrokerClient
     from .memoization import MemoizationManager
     from .sandbox import Sandbox
 
@@ -401,6 +402,33 @@ class Context:
     def logger(self) -> ContextLogger:
         """Logger with correlation IDs. Supports keyword args as log attributes."""
         return self._logger
+
+    def http(self, label: str) -> "BrokerClient":
+        """(Preview) A client for a connected account the running tool names.
+
+        The request goes through AGNT5's credential broker, which adds the
+        account's key, so the worker never holds it.
+
+        Args:
+            label: The account's label, declared in the agent's ``accounts``
+                and the tool's.
+
+        Raises:
+            ConfigurationError: No agent declares the label, the worker doesn't
+                list the agent that does, the running tool doesn't name the
+                label, or no tool is running.
+
+        Example:
+            ```python
+            @tool(accounts=["whatsapp"])
+            async def send(ctx: Context, to: str, text: str) -> dict:
+                response = await ctx.http("whatsapp").post("/v21.0/1055/messages", json={...})
+                return response.json()
+            ```
+        """
+        from ._connected_accounts import client_for
+
+        return client_for(label)
 
     @property
     def sandbox(self) -> Optional["Sandbox"]:

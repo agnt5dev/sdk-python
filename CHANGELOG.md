@@ -7,6 +7,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- `ctx.http(label)` (preview) calls a service such as WhatsApp with a key the project added to AGNT5, which the worker never holds. Declare the service once with `Agent(accounts=[ConnectedAccount("whatsapp", provider="whatsapp", paths=["/v21.0/1055/messages"], owner="project")])`, name it on each tool that uses it with `@tool(accounts=["whatsapp"])`, and call it from an async tool. List the agent on the worker, or reach it from a listed agent: an agent that only a workflow or function calls raises `ConfigurationError` from `ctx.http` until it is in `Worker(agents=[...])`. `get`, `post`, `put`, `patch`, `delete` and `request` return a `BrokerResponse`, whatever the service's status. `base_url` and `transport()` serve a provider library built on `httpx`. It works in a deployed worker that AGNT5 runs; in development it raises `BrokerRefusedError` with reason `worker`. WhatsApp is the only provider so far.
+
+- `CredentialBrokerError` and its subclasses `ConnectedAccountRequiredError`, `ConnectedAccountNotFoundError`, `BrokerRefusedError`, `BrokerUnavailableError` and `BrokerTimeoutError`, each with a `code`, `retryable` and the account's `label`.
+
 ### Changed
 
 - A workflow step is recorded with one write after it runs, instead of a `BeginActivation` call before it and a `CompleteActivation` or `FailActivation` call after, when the runtime offers `activation_writes_v1` and assigns the run with nothing recorded. Writes from all of a worker's runs share calls through sdk-core's write queue. A step still running after a second has its start recorded on its own, so it shows as running, and a step that starts a child agent records its start before the child begins. Model calls, tools, child agents, approvals and timers, and the steps of a retried or resumed run, keep the classic calls, and so does every step on a runtime without step writes. `AGNT5_ACTIVATION_WRITES=classic` turns step writes off for a worker. If the runtime turns out not to take step writes, the step is recorded with the classic calls, and the body's outcome is reused only when the classic begin admits the attempt that ran or replays a recorded result; otherwise the step runs again as the attempt the runtime admits. The native worker pins a commit of agnt5dev/sdk-core#90 (step writes) and moves to a tagged sdk-core release before merge.

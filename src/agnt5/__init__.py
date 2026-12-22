@@ -23,6 +23,7 @@ from ._approvals import (
     AsyncInstanceApprovals,
     InstanceApprovals,
 )
+from ._connected_accounts import BrokerClient, BrokerResponse, ConnectedAccount
 from ._dead_letters import AsyncDeadLetterQueue, DeadLetter, DeadLetterQueue
 from ._outbox import (
     AsyncOutbox,
@@ -145,8 +146,14 @@ from .exceptions import (
     ApprovalNotFoundError,
     ApprovalRejectedError,
     ApproverNotAllowedError,
+    BrokerRefusedError,
+    BrokerTimeoutError,
+    BrokerUnavailableError,
     ChildAgentDepthError,
     ConfigurationError,
+    ConnectedAccountNotFoundError,
+    ConnectedAccountRequiredError,
+    CredentialBrokerError,
     CronLimitError,
     CronNotFoundError,
     CronTooLargeError,
@@ -633,6 +640,16 @@ __all__ = [
     "ApprovalNotFoundError",
     "ApprovalConflictError",
     "ApproverNotAllowedError",
+    # Connected accounts
+    "ConnectedAccount",
+    "BrokerClient",
+    "BrokerResponse",
+    "CredentialBrokerError",
+    "ConnectedAccountRequiredError",
+    "ConnectedAccountNotFoundError",
+    "BrokerRefusedError",
+    "BrokerUnavailableError",
+    "BrokerTimeoutError",
     "InvalidDataContentError",
     "UnsupportedFunctionalityError",
     "FileTooLargeError",

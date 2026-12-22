@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, AsyncGenerator, Dict, List, Optional, Sequence, Tuple, Union
 
 from .. import lm
+from .._connected_accounts import ConnectedAccount, check_accounts
 from .._ids import generate_cid
 from .._serialization import deserialize, serialize, serialize_to_str
 from .._telemetry import setup_module_logger, truncate_span_attribute_value
@@ -532,6 +533,7 @@ class Agent:
         approval_expiry: timedelta = _DEFAULT_APPROVAL_EXPIRY,
         *,
         memory: Optional[Any] = None,
+        accounts: Sequence[ConnectedAccount] = (),
     ):
         """Initialize agent.
 
@@ -609,6 +611,8 @@ class Agent:
                 durable state: six file tools after the agent's own, and the
                 memory instructions and loaded files after its prompt. Needs
                 ``per=``. ``None`` keeps the agent as it is.
+            accounts: (Preview) The outside services the agent's tools call
+                with ``ctx.http``, each a ``ConnectedAccount``.
 
         Raises:
             ValueError: An unknown ``per``; ``per="resource"`` without
@@ -617,7 +621,9 @@ class Agent:
                 ``per="user"`` agent's ``webhook()`` trigger with no
                 ``mapping``. ``memory`` without ``per``, or a tool, handoff
                 or built-in tool named like one of memory's file tools.
-            ConfigurationError: ``approval_expiry`` is under one minute.
+            ConfigurationError: ``approval_expiry`` is under one minute; an
+                account that can't be registered, such as one with no
+                ``paths``; or a tool that names an account not in ``accounts``.
             TypeError: ``approval_expiry`` isn't a ``timedelta``.
         """
         self.approval_expiry = _check_approval_expiry(approval_expiry)
@@ -765,6 +771,7 @@ class Agent:
         self.memory = memory
         if memory is not None:
             self._check_memory(memory)
+        self.accounts = check_accounts(name, accounts, self.tools.values())
 
         # Auto-register agent in registry (similar to Entity auto-registration)
         AgentRegistry.register(self)
@@ -1040,7 +1047,10 @@ class Agent:
             return result["output"]
 
         # Get the tool from registry
-        return ToolRegistry.get(f"ask_{agent.name}")
+        agent_tool = ToolRegistry.get(f"ask_{agent.name}")
+        # The worker follows this to the accounts a nested agent declares.
+        agent_tool.wrapped_agent = agent
+        return agent_tool
 
     def _create_handoff_tool(self, handoff: Handoff) -> Tool:
         """Create a handoff tool for transferring control to another agent.
