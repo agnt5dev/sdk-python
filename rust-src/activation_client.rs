@@ -322,15 +322,24 @@ async fn reconnect_after_panic<A, T>(
 }
 
 /// A model call's usage as Python passes it: tokens in, tokens out, cost in
-/// dollars, latency in milliseconds, provider, model and cached tokens.
-type PyActivationUsage = (i64, i64, f64, i64, String, String, i64);
+/// dollars, latency in milliseconds, provider, model, cached tokens and web searches.
+type PyActivationUsage = (i64, i64, f64, i64, String, String, i64, i64);
 
 /// The usage a failed activation reports, when Python passed one. A model
 /// call the provider billed before it failed still counts against the run's
 /// cost cap, so its usage goes with the failure; anything else sends none.
 fn failure_usage(usage: Option<PyActivationUsage>) -> Option<ActivationUsage> {
     usage.map(
-        |(tokens_in, tokens_out, cost_usd, latency_ms, provider, model, cached_tokens)| {
+        |(
+            tokens_in,
+            tokens_out,
+            cost_usd,
+            latency_ms,
+            provider,
+            model,
+            cached_tokens,
+            web_search_requests,
+        )| {
             ActivationUsage {
                 tokens_in,
                 tokens_out,
@@ -339,6 +348,7 @@ fn failure_usage(usage: Option<PyActivationUsage>) -> Option<ActivationUsage> {
                 provider,
                 model,
                 cached_tokens,
+                web_search_requests,
             }
         },
     )
@@ -967,6 +977,7 @@ impl PyActivationClient {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (project_id, run_id, activation_id, attempt, fence_token, output, output_digest, tokens_in, tokens_out, cost_usd, latency_ms, provider, model, cached_tokens, evidence, web_search_requests=0))]
     fn complete_activation<'py>(
         &self,
         py: Python<'py>,
@@ -985,6 +996,7 @@ impl PyActivationClient {
         model: String,
         cached_tokens: i64,
         evidence: Vec<(String, Vec<u8>, Vec<u8>)>,
+        web_search_requests: i64,
     ) -> PyResult<Bound<'py, PyAny>> {
         let adapter = self.adapter.clone();
         let endpoint = self.endpoint.clone();
@@ -1015,6 +1027,7 @@ impl PyActivationClient {
                             provider,
                             model,
                             cached_tokens,
+                            web_search_requests,
                         }),
                         evidence: inline_evidence(evidence),
                     })
@@ -1402,6 +1415,7 @@ mod tests {
                 "anthropic".to_string(),
                 "anthropic/claude-sonnet-5".to_string(),
                 16,
+                2,
             ))),
             Some(ActivationUsage {
                 tokens_in: 120,
@@ -1411,6 +1425,7 @@ mod tests {
                 provider: "anthropic".to_string(),
                 model: "anthropic/claude-sonnet-5".to_string(),
                 cached_tokens: 16,
+                web_search_requests: 2,
             })
         );
     }

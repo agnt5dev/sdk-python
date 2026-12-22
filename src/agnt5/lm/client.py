@@ -135,6 +135,7 @@ def _completed_event(
         output_tokens=usage.completion_tokens if usage else 0,
         total_tokens=usage.total_tokens if usage else 0,
         cached_tokens=usage.cached_tokens if usage else 0,
+        web_search_requests=usage.web_search_requests if usage else 0,
         finish_reason=response.finish_reason,
         output_data=output_data,
         duration_ms=duration_ms,
@@ -303,11 +304,13 @@ def _failed_call_usage(
         tokens_in = _usage_tokens(usage, "prompt_tokens")
         tokens_out = _usage_tokens(usage, "completion_tokens")
         cached_tokens = _usage_tokens(usage, "cached_tokens")
-        if tokens_in or tokens_out or cached_tokens:
+        web_search_requests = _usage_tokens(usage, "web_search_requests")
+        if tokens_in or tokens_out or cached_tokens or web_search_requests:
             return ActivationUsage(
                 tokens_in=tokens_in,
                 tokens_out=tokens_out,
                 cached_tokens=cached_tokens,
+                web_search_requests=web_search_requests,
                 provider=provider,
                 model=model,
             )
@@ -337,6 +340,7 @@ def _billed_activation_usage(
         tokens_in=_usage_tokens(billed, "prompt_tokens"),
         tokens_out=_usage_tokens(billed, "completion_tokens"),
         cached_tokens=_usage_tokens(billed, "cached_tokens"),
+        web_search_requests=_usage_tokens(billed, "web_search_requests"),
         latency_ms=latency_ms,
         provider=provider,
         model=model,
@@ -752,7 +756,8 @@ class LMClient(LanguageModel):
                         input_tokens=usage.prompt_tokens if usage else 0,
                         output_tokens=usage.completion_tokens if usage else 0,
                         total_tokens=usage.total_tokens if usage else 0,
-                        cached_tokens=getattr(usage, "cached_tokens", 0) if usage else 0,
+                        cached_tokens=_usage_tokens(usage, "cached_tokens"),
+                        web_search_requests=_usage_tokens(usage, "web_search_requests"),
                         finish_reason=chunk.finish_reason,
                         output_data={
                             "text": chunk.text,
@@ -904,7 +909,8 @@ class LMClient(LanguageModel):
                                 prompt_tokens=event.input_tokens,
                                 completion_tokens=event.output_tokens,
                                 total_tokens=event.total_tokens,
-                                cached_tokens=getattr(event, "cached_tokens", 0),
+                                cached_tokens=event.cached_tokens,
+                                web_search_requests=event.web_search_requests,
                             ),
                             finish_reason=event.finish_reason,
                             tool_calls=output.get("tool_calls") or None,
@@ -1238,6 +1244,7 @@ class LMClient(LanguageModel):
                 total_tokens=ru.total_tokens,
                 cached_tokens=getattr(ru, "cached_tokens", None) or 0,
                 cache_creation_tokens=getattr(ru, "cache_creation_tokens", None) or 0,
+                web_search_requests=_usage_tokens(ru, "web_search_requests"),
             )
 
         tool_calls = None
@@ -1308,7 +1315,8 @@ class LMClient(LanguageModel):
             input_tokens=usage.prompt_tokens if usage else 0,
             output_tokens=usage.completion_tokens if usage else 0,
             total_tokens=usage.total_tokens if usage else 0,
-            cached_tokens=getattr(usage, "cached_tokens", 0) if usage else 0,
+            cached_tokens=_usage_tokens(usage, "cached_tokens"),
+            web_search_requests=_usage_tokens(usage, "web_search_requests"),
             finish_reason=getattr(response, "finish_reason", None),
             output_data={
                 "output": output_text,
@@ -1324,7 +1332,8 @@ class LMClient(LanguageModel):
                 "input_tokens": str(usage.prompt_tokens if usage else 0),
                 "output_tokens": str(usage.completion_tokens if usage else 0),
                 "total_tokens": str(usage.total_tokens if usage else 0),
-                "cached_tokens": str(getattr(usage, "cached_tokens", 0) if usage else 0),
+                "cached_tokens": str(_usage_tokens(usage, "cached_tokens")),
+                "web_search_requests": str(_usage_tokens(usage, "web_search_requests")),
             },
         )
         await ctx._emit_checkpoint_async(completed_event)

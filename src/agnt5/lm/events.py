@@ -88,6 +88,7 @@ class LMCompleted(Completed):
     # Input tokens served from the prompt cache (cache hits). Subset of
     # ``input_tokens``.
     cached_tokens: int = 0
+    web_search_requests: int = 0
     finish_reason: Optional[str] = None
 
     def __post_init__(self) -> None:

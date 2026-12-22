@@ -511,6 +511,7 @@ class ActivationUsage:
     provider: str = ""
     model: str = ""
     cached_tokens: int = 0
+    web_search_requests: int = 0
 
 
 @dataclass(frozen=True)
@@ -889,6 +890,7 @@ class NativeActivationTransport:
                 usage.model,
                 usage.cached_tokens,
                 [(item.evidence_type, list(item.payload), list(item.sha256)) for item in evidence],
+                usage.web_search_requests,
             )
         except Exception as error:
             raise _native_activation_error(error) from error
@@ -927,6 +929,7 @@ class NativeActivationTransport:
                 usage.provider,
                 usage.model,
                 int(usage.cached_tokens),
+                int(usage.web_search_requests),
             )
         try:
             response = await self._native_client.fail_activation(
