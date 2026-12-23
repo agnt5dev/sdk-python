@@ -19,6 +19,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- A workflow resumed by a fired durable timer records `workflow.started` again, under its original correlation ID, before its next step, as the Go and TypeScript SDKs do. It recorded nothing, so after `ctx.sleep` the run's history showed the next step starting under a workflow it last recorded as paused. The run isn't announced again, and a resume from an answer is unchanged: `wait_for_user` still records `workflow.resumed`.
+
 - An `llm_judge` whose prompt template uses `{{context}}` gets the run's trace: which steps ran, in what order, and their errors. It got `null` unless the judge was configured with a context, so a judge made in Studio couldn't see what the agent did. A configured context is still used first. The trace has no tool arguments or results, and is cut at `max_evidence_chars` (20,000 characters by default). `{{context.field}}` picks one value from the full trace, with the same limit.
 
 ## [0.18.6] - 2026-12-18

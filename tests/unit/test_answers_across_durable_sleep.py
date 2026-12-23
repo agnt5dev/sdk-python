@@ -233,3 +233,79 @@ async def test_an_answer_resume_that_also_carries_the_sleep_continuation_finishe
     assert finished.event_type == "run.completed", finished.error_message
     assert json.loads(finished.output_data)["first"] == "first"
     assert json.loads(finished.output_data)["second"] == "second"
+
+
+@pytest.fixture
+def journal(monkeypatch):
+    """Record each dispatch's lifecycle events in the order the worker emits them."""
+    events = []
+
+    async def record(self, event):
+        events.append(event)
+
+    async def record_batch(self, batch):
+        events.extend(batch)
+
+    monkeypatch.setattr(Context, "emit_async", record)
+    monkeypatch.setattr(Context, "emit_batch_async", record_batch)
+    return events
+
+
+def lifecycle(events):
+    return [
+        (event.event_type, event.correlation_id, event.parent_correlation_id)
+        for event in events
+        if event.event_type.startswith(("run.", "workflow."))
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capability", [True, False], ids=["by-reference", "legacy"])
+async def test_a_timer_resume_starts_the_workflow_again_before_its_next_step(capability, journal):
+    # The sleep's workflow.paused settles the workflow. The steps after the
+    # sleep need it running again first, under the same correlation ID, or
+    # the history shows a step starting under a paused workflow.
+    runtime = Runtime()
+    base = base_metadata(capability)
+
+    first_pause = await dispatch(runtime, dict(base))
+    workflow_cid = first_pause.metadata["workflow_correlation_id"]
+    run_cid = "run-1"[:8]
+
+    journal.clear()
+    slept = await dispatch(runtime, answer(base, first_pause, "first"))
+    after_answer = lifecycle(journal)
+
+    journal.clear()
+    second_pause = await dispatch(
+        runtime,
+        {
+            **base,
+            "timer_key": SLEEP_KEY,
+            "activation_id": activation_id(
+                "project-1", "run-1", "", ActivationKind.TIMER, SLEEP_KEY
+            ),
+            "continuation_b64": continuation_b64(slept),
+        },
+    )
+    assert second_pause.metadata.get("pause_index") == "1", second_pause.error_message
+    after_timer = lifecycle(journal)
+
+    journal.clear()
+    finished = await dispatch(runtime, answer(base, second_pause, "second"))
+    assert finished.event_type == "run.completed", finished.error_message
+    after_last_answer = lifecycle(journal)
+
+    # The timer resume announces the workflow before the second question's step.
+    # The run isn't announced again: the runtime records its resume.
+    assert [event[0] for event in after_timer[:2]] == [
+        "workflow.started",
+        "workflow.step.started",
+    ], after_timer
+    assert after_timer[0] == ("workflow.started", workflow_cid, run_cid)
+    assert after_timer[1][2] == workflow_cid
+    assert "run.started" not in [event[0] for event in after_timer]
+    # An answered pause still reports workflow.resumed and starts nothing.
+    for resumed in (after_answer, after_last_answer):
+        assert resumed[0] == ("workflow.resumed", workflow_cid, run_cid)
+        assert not [event for event in resumed if event[0].endswith(".started")]

@@ -243,6 +243,17 @@ def _is_resumed_run(metadata: dict[str, str], completed_steps: dict) -> bool:
     return resume_state_by_reference(metadata) and is_resume_dispatch(metadata)
 
 
+def _is_timer_resume(metadata: dict[str, str]) -> bool:
+    """Whether a dispatch continues a run after its durable timer fired.
+
+    The sleep's ``workflow.paused`` ended the workflow's attempt, and unlike an
+    answer, which ``wait_for_user`` reports as ``workflow.resumed``, nothing in
+    the handler says the workflow is running again. Steps after the sleep
+    would then start under a workflow the history shows as paused.
+    """
+    return bool(metadata.get("timer_key")) and "user_response" not in metadata
+
+
 def _parse_workflow_state(raw: str) -> dict:
     """Decode the workflow state a resumed run was dispatched with.
 
@@ -2226,6 +2237,22 @@ class ExecutorMixin:
                 # durability boundary, so append them with one SDK-to-runtime
                 # round trip while preserving their journal order.
                 await ctx.emit_batch_async([run_started_event, workflow_started_event])
+            elif resumed_workflow_correlation_id and _is_timer_resume(dispatch_metadata):
+                # A fired timer resumes the workflow its sleep paused, and no
+                # step in the handler says so. Start that workflow again, under
+                # its own correlation ID, so the steps after the sleep run under
+                # a running workflow, as in the Go and TypeScript SDKs. The run
+                # itself isn't announced again: the runtime recorded its resume.
+                await ctx.emit_async(
+                    Started(
+                        name=config.name,
+                        correlation_id=workflow_correlation_id,
+                        parent_correlation_id=run_correlation_id,
+                        component_type=ComponentType.WORKFLOW,
+                        input_data=input_dict,
+                        attempt=getattr(request, "attempt", 0),
+                    )
+                )
             else:
                 logger.debug(
                     f"[_execute_workflow] Skipping run.started and workflow.started for resumed workflow: "
