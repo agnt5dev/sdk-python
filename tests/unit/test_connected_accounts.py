@@ -130,7 +130,7 @@ def test_an_account_that_could_never_work_fails_to_register(accounts, says):
     assert AgentRegistry.all() == {}
 
 
-@pytest.mark.parametrize("provider", ["github", "whatsapp"])
+@pytest.mark.parametrize("provider", ["github", "linear", "notion", "resend", "slack", "whatsapp"])
 def test_every_published_provider_can_be_declared(provider):
     account = whatsapp("line", provider=provider)
 

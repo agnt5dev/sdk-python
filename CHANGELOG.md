@@ -7,6 +7,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- `ConnectedAccount` (preview) takes `provider="linear"`, `"notion"`, `"resend"` and `"slack"`: an agent's tools can call these services through `ctx.http` with a key the project added to AGNT5. Notion's version is sent as `2026-12-01` unless the request sets `Notion-Version` itself. Paths whose answers can hold a token, a secret or a link that works without a key can't be called, such as Resend's API keys and webhooks, Notion's file uploads and Slack's OAuth methods.
+
 ## [0.19.1] - 2026-12-23
 
 ### Added
