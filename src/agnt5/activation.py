@@ -511,6 +511,7 @@ class ActivationUsage:
     provider: str = ""
     model: str = ""
     cached_tokens: int = 0
+    web_search_requests: int = 0
 
 
 @dataclass(frozen=True)
@@ -697,7 +698,7 @@ def _decision_from_native(response: Any) -> ActivationDecision:
     )
 
 
-def _native_usage(usage: ActivationUsage) -> tuple[int, int, float, int, str, str, int]:
+def _native_usage(usage: ActivationUsage) -> tuple[int, int, float, int, str, str, int, int]:
     return (
         int(usage.tokens_in),
         int(usage.tokens_out),
@@ -706,6 +707,7 @@ def _native_usage(usage: ActivationUsage) -> tuple[int, int, float, int, str, st
         usage.provider,
         usage.model,
         int(usage.cached_tokens),
+        int(usage.web_search_requests),
     )
 
 
@@ -889,6 +891,7 @@ class NativeActivationTransport:
                 usage.model,
                 usage.cached_tokens,
                 [(item.evidence_type, list(item.payload), list(item.sha256)) for item in evidence],
+                usage.web_search_requests,
             )
         except Exception as error:
             raise _native_activation_error(error) from error
@@ -919,15 +922,7 @@ class NativeActivationTransport:
         # every other failure calls the native client exactly as before.
         extra: dict[str, Any] = {}
         if usage is not None:
-            extra["usage"] = (
-                int(usage.tokens_in),
-                int(usage.tokens_out),
-                float(usage.cost_usd),
-                int(usage.latency_ms),
-                usage.provider,
-                usage.model,
-                int(usage.cached_tokens),
-            )
+            extra["usage"] = _native_usage(usage)
         try:
             response = await self._native_client.fail_activation(
                 project_id,

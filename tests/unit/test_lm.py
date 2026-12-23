@@ -270,6 +270,7 @@ async def test_model_final_is_committed_through_a_durable_activation(mock_rust_g
     ctx = durable_lm_context(transport)
     mock_rust_generate.id = "response-1"
     mock_rust_generate.usage.cached_tokens = 4
+    mock_rust_generate.usage.web_search_requests = 2
     mock_rust_generate.usage.cache_creation_tokens = 0
     emitted = []
     ctx.emit = emitted.append
@@ -306,6 +307,7 @@ async def test_model_final_is_committed_through_a_durable_activation(mock_rust_g
             assert usage.tokens_in == mock_rust_generate.usage.prompt_tokens
             assert usage.tokens_out == mock_rust_generate.usage.completion_tokens
             assert usage.cached_tokens == 4
+            assert usage.web_search_requests == 2
             assert usage.latency_ms >= 0
             assert usage.provider == "openai"
             assert usage.model == "openai/gpt-4o-mini"
@@ -361,6 +363,7 @@ async def test_stream_terminal_is_committed_before_it_is_exposed():
         completion_tokens=2,
         total_tokens=5,
         cached_tokens=0,
+        web_search_requests=3,
     )
     chunks = MockAsyncStreamIterator(
         [
@@ -413,6 +416,7 @@ async def test_stream_terminal_is_committed_before_it_is_exposed():
             assert len(transport.complete_requests) == 1
             assert transport.complete_requests[0]["usage"].tokens_in == 3
             assert transport.complete_requests[0]["usage"].tokens_out == 2
+            assert transport.complete_requests[0]["usage"].web_search_requests == 3
             assert transport.complete_requests[0]["usage"].latency_ms >= 0
             assert (
                 transport.complete_requests[0]["evidence"][0].evidence_type

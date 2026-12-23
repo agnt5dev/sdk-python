@@ -1600,7 +1600,7 @@ async def test_a_failed_write_and_a_late_begin_cross_the_native_bridge_whole():
 
 def test_the_native_bridge_refuses_a_write_with_two_outcomes():
     describe = _bridge_probe()
-    usage = (0, 0, 0.0, 0, "", "", 0)
+    usage = (0, 0, 0.0, 0, "", "", 0, 0)
     with pytest.raises(RuntimeError, match="one outcome"):
         describe(
             "p",

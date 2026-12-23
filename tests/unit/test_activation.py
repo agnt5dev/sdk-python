@@ -378,7 +378,8 @@ async def test_native_transport_forwards_display_fields_and_failure_latency():
             usage=ActivationUsage(tokens_in=1, tokens_out=2, cached_tokens=3),
             evidence=(),
         )
-    assert native.complete_args[-2] == 3
+    assert native.complete_args[-3] == 3
+    assert native.complete_args[-1] == 0
 
     with pytest.raises(ActivationError):
         await transport.fail(

@@ -821,13 +821,14 @@ def test_the_native_transport_sends_usage_only_on_a_failure_that_has_it():
                 provider="anthropic",
                 model="anthropic/claude-sonnet-5",
                 cached_tokens=16,
+                web_search_requests=3,
             ),
         )
     )
     asyncio.run(transport.fail(**base))
 
     assert calls[0][1] == {
-        "usage": (120, 40, 0.0, 900, "anthropic", "anthropic/claude-sonnet-5", 16)
+        "usage": (120, 40, 0.0, 900, "anthropic", "anthropic/claude-sonnet-5", 16, 3)
     }
     assert calls[1][1] == {}, "a failure without usage is unchanged"
 
