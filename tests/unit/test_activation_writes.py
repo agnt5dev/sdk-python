@@ -1115,6 +1115,113 @@ async def test_a_late_begin_answered_decided_turns_writes_off_at_once(monkeypatc
     ]
 
 
+def _late_begin_refused(write):
+    return replace(
+        written(write, ActivationWriteOutcome.REFUSED),
+        error_code="INVALID_ARGUMENT",
+        message="no",
+        fence_token=b"",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [False, True], ids=["completed", "failed"])
+@pytest.mark.parametrize(
+    "late_answer",
+    [
+        lambda write: ActivationError(ActivationErrorCode.UNKNOWN_OUTCOME, "lost"),
+        _late_begin_refused,
+        lambda write: replace(written(write), attempt=2),
+        lambda write: replace(written(write), fence_token=b""),
+    ],
+    ids=["error", "refused", "another-attempt", "no-fence"],
+)
+async def test_a_long_step_writes_its_outcome_when_its_start_was_not_recorded(
+    monkeypatch, late_answer, fails
+):
+    # The start only shows the step as running. The outcome's write carries
+    # everything the step's records need, so it goes when the start failed.
+    monkeypatch.setattr(activation_module, "_LATE_BEGIN_SECONDS", 0)
+    transport = WritesTransport(lambda write, index: late_answer(write) if index == 0 else None)
+    context, _ = workflow_context(transport)
+    runs = 0
+
+    async def load():
+        nonlocal runs
+        runs += 1
+        await asyncio.wait_for(transport.wrote.wait(), 5)
+        if fails:
+            raise ValueError("boom")
+        return 3
+
+    if fails:
+        with pytest.raises(ValueError, match="boom"):
+            await context.step("load", load)
+    else:
+        assert await context.step("load", load) == 3
+    assert runs == 1
+    assert transport.kinds() == ["write", "write"]
+    start, finish = transport.writes()
+    assert start.completed is None and start.failed is None
+    assert (finish.failed if fails else finish.completed) is not None
+    assert finish.attempt == start.attempt == 1
+    assert finish.started_at_ms == start.started_at_ms
+
+
+@pytest.mark.asyncio
+async def test_a_long_step_whose_start_and_outcome_both_fail_raises_the_outcomes_error(
+    monkeypatch,
+):
+    monkeypatch.setattr(activation_module, "_LATE_BEGIN_SECONDS", 0)
+    transport = WritesTransport(
+        lambda _write, index: ActivationError(
+            ActivationErrorCode.UNKNOWN_OUTCOME, "start lost" if index == 0 else "outcome lost"
+        )
+    )
+    context, _ = workflow_context(transport)
+
+    async def load():
+        await asyncio.wait_for(transport.wrote.wait(), 5)
+        return 3
+
+    with pytest.raises(ActivationError, match="outcome lost"):
+        await context.step("load", load)
+    assert transport.kinds() == ["write", "write"]
+
+
+@pytest.mark.asyncio
+async def test_a_child_fails_when_its_parent_step_cannot_be_started(monkeypatch):
+    # The start's write and the classic begin both fail: the child must not
+    # begin under a parent the runtime may not have as active.
+    monkeypatch.setattr(activation_module, "_LATE_BEGIN_SECONDS", 60)
+
+    class ParentCannotStart(WritesTransport):
+        async def begin(self, request):
+            if request.kind == ActivationKind.STEP:
+                self.calls.append(("begin", request))
+                raise ActivationError(ActivationErrorCode.UNKNOWN_OUTCOME, "unreachable")
+            return await super().begin(request)
+
+    transport = ParentCannotStart(
+        lambda _write, index: ActivationError(ActivationErrorCode.UNKNOWN_OUTCOME, "lost")
+        if index == 0
+        else None
+    )
+    client = ActivationClient(transport)
+    context, _ = workflow_context(transport, client=client)
+
+    async def delegate():
+        await client.begin(child_request(context.activation.activation_id))
+        return "done"
+
+    with pytest.raises(ActivationError, match="unreachable"):
+        await asyncio.wait_for(context.step("delegate", delegate), 5)
+    assert call_kinds(transport) == [
+        ("write", ActivationKind.STEP),
+        ("begin", ActivationKind.STEP),
+    ]
+
+
 @pytest.mark.asyncio
 async def test_a_child_begun_in_a_written_step_records_the_steps_start_first(monkeypatch):
     # Far longer than the test: the start must go because of the child.
