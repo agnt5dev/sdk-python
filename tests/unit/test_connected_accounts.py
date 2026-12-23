@@ -130,6 +130,13 @@ def test_an_account_that_could_never_work_fails_to_register(accounts, says):
     assert AgentRegistry.all() == {}
 
 
+@pytest.mark.parametrize("provider", ["github", "whatsapp"])
+def test_every_published_provider_can_be_declared(provider):
+    account = whatsapp("line", provider=provider)
+
+    assert make_agent(accounts=[account]).accounts == (account,)
+
+
 def test_a_lone_string_is_not_a_list_of_paths_or_labels():
     with pytest.raises(ConfigurationError, match="paths"):
         ConnectedAccount("whatsapp", provider="whatsapp", paths="/v21.0/1055")

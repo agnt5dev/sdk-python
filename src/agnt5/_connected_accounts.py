@@ -29,7 +29,7 @@ from .exceptions import (
 
 # The services AGNT5 publishes. Each takes a static key that a project member
 # adds in Studio, so it has no scopes and is always the project's.
-_PUBLISHED_PROVIDERS = frozenset({"whatsapp"})
+_PUBLISHED_PROVIDERS = frozenset({"github", "whatsapp"})
 
 # The broker serves model calls at /c/<provider> beside accounts at /c/<label>,
 # so an account can't take one of these names.
@@ -67,7 +67,8 @@ class ConnectedAccount:
         label: The name tools use for it, as in ``ctx.http("whatsapp")``. Two
             agents of one deployment that use the same label must declare it
             the same way.
-        provider: The service, which fixes the host. ``"whatsapp"`` today.
+        provider: The service, which fixes the host. ``"github"`` or
+            ``"whatsapp"`` today.
         scopes: The access an OAuth account needs. A service with a static key,
             such as WhatsApp, has none.
         paths: The paths of the service's API the tools may call. Each covers
