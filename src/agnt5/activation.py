@@ -1032,7 +1032,8 @@ class _WrittenStep:
 
     A step still running after ``_LATE_BEGIN_SECONDS`` has its start recorded
     on its own, so it shows as running. Its outcome is written once that write
-    is answered, keeping the run's writes in order.
+    is answered, keeping the run's writes in order. It is written even when
+    recording the start failed: the outcome's write records both.
     """
 
     def __init__(
@@ -1056,9 +1057,9 @@ class _WrittenStep:
         # A classic begin taken because a child needed the step active and
         # the late begin didn't make it so.
         self.admitted: ActivationDecision | None = None
-        # The late begin was sent and didn't record the start: the step goes
-        # to the classic calls.
-        self.not_started = False
+        # The runtime answered the late begin with a decision, or takes no
+        # writes: the step goes to the classic calls.
+        self.goes_classic = False
         self._now = asyncio.Event()
         self._sending = False
         self._begin_lock = asyncio.Lock()
@@ -1075,11 +1076,10 @@ class _WrittenStep:
                 ActivationWrite(self.request, self.attempt, self.started_at_ms)
             )
         except Exception as error:
-            # The classic begin decides the step instead.
+            # The outcome's write still goes and settles the step either way.
             logging.getLogger(__name__).debug(
                 "late begin of activation %s was not recorded: %s", self.activation_id, error
             )
-            self.not_started = True
             return
         if (
             result.outcome in (ActivationWriteOutcome.WRITTEN, ActivationWriteOutcome.REPLAYED)
@@ -1088,12 +1088,13 @@ class _WrittenStep:
         ):
             self.started = result
             return
-        self.not_started = True
         if result.outcome in (ActivationWriteOutcome.DECIDED, ActivationWriteOutcome.UNSUPPORTED):
             # The step had a recorded state this worker didn't know about, or
             # the runtime takes no writes: steps that start from now on, in
-            # this body or alongside it, use the classic calls. A refusal or
-            # an error affects this step only.
+            # this body or alongside it, use the classic calls, and so does
+            # this step. A refusal or an error is this start's alone, and the
+            # outcome's write still goes.
+            self.goes_classic = True
             self.step_writes.stop()
 
     async def record_start_now(self) -> None:
@@ -1102,9 +1103,11 @@ class _WrittenStep:
         The runtime starts a child only under an active parent, so the late
         begin goes now and is waited for. If it didn't record the start
         (UNSUPPORTED, DECIDED, REFUSED or an error), the step is begun the
-        classic way before the child. A classic begin that doesn't answer
-        EXECUTE isn't kept: the child's begin goes ahead and the runtime
-        decides it, and the step's own outcome gets the same decision later.
+        classic way before the child. If that begin fails too, its error is
+        raised and the child never begins: the runtime may not have the parent
+        as active. A classic begin that doesn't answer EXECUTE isn't kept: the
+        child's begin goes ahead and the runtime decides it, and the step's own
+        outcome gets the same decision later.
         """
 
         self._now.set()
@@ -1857,8 +1860,8 @@ class ActivationClient:
                 # record its start, so the step was begun the classic way
                 # mid-run.
                 return _Fallback(outcome, step.admitted, attempt)
-            if step.not_started:
-                # The late begin was answered without recording the start:
+            if step.goes_classic:
+                # An outcome write would get the late begin's answer again:
                 # the classic begin decides this step.
                 return _Fallback(outcome, None, attempt)
             failure: ActivationWriteFailure | None = None
