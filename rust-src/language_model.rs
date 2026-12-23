@@ -2076,13 +2076,14 @@ impl PyUsage {
         self.inner.cached_tokens
     }
 
-    /// Input tokens written to the prompt cache on this request (cache writes).
-    /// Anthropic-style providers only.
+    /// Web search billing units observed in the provider response.
     #[getter]
     fn web_search_requests(&self) -> u32 {
         self.inner.web_search_requests
     }
 
+    /// Input tokens written to the prompt cache on this request (cache writes).
+    /// Anthropic-style providers only.
     #[getter]
     fn cache_creation_tokens(&self) -> Option<u32> {
         self.inner.cache_creation_tokens
