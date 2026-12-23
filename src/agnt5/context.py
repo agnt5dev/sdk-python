@@ -428,7 +428,7 @@ class Context:
         """
         from ._connected_accounts import client_for
 
-        return client_for(label)
+        return client_for(label, self._run_id)
 
     @property
     def sandbox(self) -> Optional["Sandbox"]:
