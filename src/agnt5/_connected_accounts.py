@@ -54,6 +54,10 @@ _MODEL_PROVIDERS = frozenset(
 # Set on an answer that is the broker's own rather than the provider's.
 _BROKER_ERROR_HEADER = "x-agnt5-broker-error"
 
+# Names the run a request is for in the broker's audit entry. The broker keeps
+# it from the service.
+_RUN_ID_HEADER = b"X-Agnt5-Run-Id"
+
 # The broker gives a provider 30 seconds and then answers itself, so this only
 # has to outlast it.
 _TIMEOUT = httpx.Timeout(45.0, connect=10.0)
@@ -249,8 +253,8 @@ running_tool: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar(
 )
 
 
-def client_for(label: str) -> "BrokerClient":
-    """The client for a label the running tool names."""
+def client_for(label: str, run_id: str) -> "BrokerClient":
+    """The client for a label the running tool names, in the run it is part of."""
     tool = running_tool.get()
     if tool is None:
         raise ConfigurationError(
@@ -281,7 +285,7 @@ def client_for(label: str) -> "BrokerClient":
             f"the connected account {label!r} isn't registered, because the worker doesn't list "
             f"the agent that declares it. Add {names} to Worker(agents=[...])"
         )
-    return BrokerClient(label)
+    return BrokerClient(label, run_id)
 
 
 @dataclass(frozen=True)
@@ -307,8 +311,9 @@ class BrokerClient:
     nor this object holds one.
     """
 
-    def __init__(self, label: str) -> None:
+    def __init__(self, label: str, run_id: str = "") -> None:
         self._label = label
+        self._run_id = run_id
 
     def __repr__(self) -> str:
         return f"BrokerClient({self._label!r})"
@@ -334,7 +339,7 @@ class BrokerClient:
         methods here for the broker's refusals. A failed connection raises
         ``httpx``'s own errors.
         """
-        return _BrokerTransport(self._label)
+        return _BrokerTransport(self._label, self._run_id)
 
     async def request(
         self,
@@ -416,8 +421,9 @@ class _BrokerTransport(httpx.AsyncBaseTransport):
     """Adds the worker's token to requests for one account, and refuses any
     other address, so a redirect or an absolute URL can't carry the token away."""
 
-    def __init__(self, label: str) -> None:
+    def __init__(self, label: str, run_id: str) -> None:
         self._label = label
+        self._run_id = run_id
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         try:
@@ -437,10 +443,12 @@ class _BrokerTransport(httpx.AsyncBaseTransport):
         headers = [
             (name, value)
             for name, value in request.headers.raw
-            if name.lower() not in (b"authorization", b"host")
+            if name.lower() not in (b"authorization", b"host", _RUN_ID_HEADER.lower())
         ]
         headers.append((b"Host", request.url.netloc))
         headers.append((b"Authorization", f"Bearer {token}".encode()))
+        if self._run_id:
+            headers.append((_RUN_ID_HEADER, self._run_id.encode()))
         response = await _shared_transport().handle_async_request(
             httpx.Request(
                 request.method,

@@ -221,7 +221,7 @@ def test_agents_that_hand_off_to_each_other_register_once():
 async def test_a_tool_reaches_the_account_with_the_workers_token(broker):
     async def use(client):
         return await client.post(
-            PATH, params={"a": "1"}, json={"to": "1"}, headers={"Authorization": "mine", "X-A": "b"}
+            PATH, params={"a": "1"}, json={"to": "1"}, headers={"Authorization": "mine", "X-Agnt5-Run-Id": "mine", "X-A": "b"}
         )
 
     response = await in_tool(use)
@@ -230,6 +230,7 @@ async def test_a_tool_reaches_the_account_with_the_workers_token(broker):
     [sent] = broker.requests
     assert (sent.method, str(sent.url)) == ("POST", f"{BASE}/c/whatsapp{PATH}?a=1")
     assert sent.headers.get_list("authorization") == [f"Bearer {TOKEN}"]
+    assert sent.headers.get_list("x-agnt5-run-id") == ["run-1"]
     assert sent.headers["x-a"] == "b"
     assert sent.headers["host"] == "credentials.agnt5.test"
     assert json.loads(sent.content) == {"to": "1"}
@@ -360,6 +361,7 @@ async def test_a_provider_library_never_sees_the_token(broker, caplog):
     response = await in_tool(use)
     assert str(broker.requests[0].url) == f"{BASE}/c/whatsapp{PATH}"
     assert broker.requests[0].headers["authorization"] == f"Bearer {TOKEN}"
+    assert broker.requests[0].headers["x-agnt5-run-id"] == "run-1"
     assert "authorization" not in response.request.headers
     assert TOKEN not in caplog.text
 
