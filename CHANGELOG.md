@@ -7,6 +7,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- A workflow resumed by a fired durable timer records `workflow.started` again, under its original correlation ID, before its next step, as the Go and TypeScript SDKs do. It recorded nothing, so after `ctx.sleep` the run's history showed the next step starting under a workflow it last recorded as paused. The run isn't announced again, and a resume from an answer is unchanged: `wait_for_user` still records `workflow.resumed`.
+
 ## [0.19.0] - 2026-12-23
 
 ### Added
