@@ -175,3 +175,26 @@ async def test_a_missing_field_is_a_configuration_error(monkeypatch):
 async def test_a_run_without_a_trace_still_renders(monkeypatch):
     prompt = await prompt_for(monkeypatch, {"prompt_template": "TRACE:{{context}}"}, None)
     assert context_in(prompt) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "value, shown", [("", ""), ([], "[]"), ({}, "{}"), (0, "0"), (False, "false")]
+)
+async def test_an_empty_context_still_shows_in_a_criteria_judge(monkeypatch, value, shown):
+    prompt = await prompt_for(monkeypatch, {"criteria": "Judge the output", "context": value})
+    assert f"## Context\n{shown}\n\n" in prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [0, False])
+async def test_a_configured_zero_or_false_is_a_context(monkeypatch, value):
+    config = {"prompt_template": "TRACE:{{context}}", "context": value}
+    assert context_in(await prompt_for(monkeypatch, config)) is value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("template", ["TRACE:{{{context}}}", 'TRACE:{{"run": {{context}}}}'])
+async def test_braces_around_the_placeholder_do_not_hide_the_trace(monkeypatch, template):
+    prompt = await prompt_for(monkeypatch, {"prompt_template": template})
+    assert "lookup_order" in prompt

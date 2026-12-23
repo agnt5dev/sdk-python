@@ -467,15 +467,15 @@ def _llm_judge_context(request: Any, config: Dict[str, Any]) -> Any:
     """
     from .eval.llm_judge import _template_references_selector, _TraceContext
 
-    for key in ("context_data", "context"):
-        if config.get(key):
-            return config[key]
+    configured = config.get("context_data") or config.get("context")
+    if configured not in (None, "", [], {}):  # 0 and False are values
+        return configured
     template = config.get("prompt_template")
     trace = getattr(request, "trace_eval_context", None)
     if not isinstance(template, str) or not isinstance(trace, dict):
-        return None
+        return configured
     if not _template_references_selector(template, "context"):
-        return None
+        return configured
     max_chars = _max_evidence_chars(config)
 
     def limit(value: Any) -> Any:

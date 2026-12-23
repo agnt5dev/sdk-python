@@ -688,7 +688,7 @@ def _build_judge_prompt(
 
 
 def _template_references_selector(template: str, root: str) -> bool:
-    for match in re.finditer(r"\{\{\s*([^}]+?)\s*\}\}", template):
+    for match in re.finditer(r"\{\{\s*([^{}]+?)\s*\}\}", template):
         selector = match.group(1).strip()
         if selector == root or selector.startswith(f"{root}."):
             return True
