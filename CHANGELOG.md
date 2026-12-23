@@ -7,6 +7,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-12-23
+
+### Added
+
+- `ConnectedAccount(provider="github")` (preview): an agent's tools can call GitHub through `ctx.http` with a token the project added to AGNT5. Comments on issues and pull requests, and a pull request's files, commits, comments and reviews, can be called. An issue, a pull request or a repository itself can't: GitHub's answer for those can hold a token that clones the repository.
+
+- A model call records how many web searches the provider ran and bills for, in streamed and complete responses, so a run's cost can include them. OpenAI, Anthropic and Google are counted. Google's count can be low, because it may leave out queries it didn't cite. The native worker builds on sdk-core 0.7.3.
+
 ### Fixed
 
 - A workflow resumed by a fired durable timer records `workflow.started` again, under its original correlation ID, before its next step, as the Go and TypeScript SDKs do. It recorded nothing, so after `ctx.sleep` the run's history showed the next step starting under a workflow it last recorded as paused. The run isn't announced again, and a resume from an answer is unchanged: `wait_for_user` still records `workflow.resumed`.
