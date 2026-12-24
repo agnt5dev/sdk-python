@@ -10,6 +10,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Added
 
 - `await ctx.now()` returns the run's current time in UTC and records it, so a replay reads the same time.
+- With an SDK Core that supports it, a pull worker can commit `run.started` as soon as it receives a run, and run your code only after the runtime has it. It does so for every attempt, resumed workflows included, with one extra durable append per attempt. If the run's lease has moved or ended, the worker drops the job without running your code. A runtime that doesn't take the record gets the lifecycle it does today. This is off by default; `AGNT5_RUN_STARTED_ON_RECEIPT=enabled` turns it on.
 
 ## [0.19.2] - 2026-12-23
 
