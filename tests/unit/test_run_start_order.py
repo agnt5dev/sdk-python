@@ -1,8 +1,8 @@
 """What sdk-core relies on when it commits ``run.started`` itself.
 
 With that turned on, the native worker commits the run's start before it hands
-the job to Python, then drops the ``run.started`` Python emits so a lease has
-one. That holds only while Python emits its start through the worker before user
+the job to Python, then drops the ``run.started`` Python emits, so the worker
+adds no second one. That holds only while Python emits its start through the worker before user
 code, and while component events name the run by the first 8 characters of its id,
 which is the correlation id sdk-core gives the start.
 """
