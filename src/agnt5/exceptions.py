@@ -168,7 +168,7 @@ class ApproverNotAllowedError(ToolPolicyError):
 
 class CredentialBrokerError(AGNT5Error):
     """A request through ``ctx.http`` that the credential broker didn't forward,
-    or that got no answer.
+    or that got no answer, or a refused call on ``client.principal(user_id)``.
 
     A provider's own error, such as a ``404``, is a response and not one of
     these.
@@ -177,7 +177,7 @@ class CredentialBrokerError(AGNT5Error):
         code: What went wrong, as a stable name.
         retryable: Whether the same request can succeed later, with no risk of
             doing its work twice.
-        label: The connected account's label.
+        label: The connected account's label, for a request through ``ctx.http``.
     """
 
     def __init__(
@@ -255,6 +255,23 @@ class BrokerTimeoutError(CredentialBrokerError):
 
     def __init__(self, message: str, *, label: str = "") -> None:
         super().__init__(message, code="broker_timeout", label=label)
+
+
+class ConnectLinkError(CredentialBrokerError):
+    """A connect link can't be made. Not retryable.
+
+    Attributes:
+        reason: ``"provider_not_supported"`` for a provider AGNT5 doesn't have,
+            or one your users can't connect; ``"no_oauth_app"`` where the
+            project has no OAuth app for the provider; or
+            ``"return_to_not_allowed"`` for an address that isn't on one of
+            the environment's allowed redirect hosts. A newer runtime can
+            answer other reasons.
+    """
+
+    def __init__(self, message: str, *, reason: str) -> None:
+        super().__init__(message, code="CONNECT_LINK_REFUSED")
+        self.reason = reason
 
 
 class AutoDiscoveryError(ConfigurationError):

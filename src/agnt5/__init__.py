@@ -33,6 +33,14 @@ from ._outbox import (
     MessageStatus,
     Outbox,
 )
+from ._principal import (
+    AsyncPrincipalAccounts,
+    AsyncPrincipalProxy,
+    ConnectedAccountInfo,
+    ConnectLink,
+    PrincipalAccounts,
+    PrincipalProxy,
+)
 from ._telemetry import get_logger, set_log_level
 from .activation import (
     ActivationEvidence,
@@ -153,6 +161,7 @@ from .exceptions import (
     ConfigurationError,
     ConnectedAccountNotFoundError,
     ConnectedAccountRequiredError,
+    ConnectLinkError,
     CredentialBrokerError,
     CronLimitError,
     CronNotFoundError,
@@ -650,6 +659,13 @@ __all__ = [
     "BrokerRefusedError",
     "BrokerUnavailableError",
     "BrokerTimeoutError",
+    "PrincipalProxy",
+    "AsyncPrincipalProxy",
+    "PrincipalAccounts",
+    "AsyncPrincipalAccounts",
+    "ConnectLink",
+    "ConnectedAccountInfo",
+    "ConnectLinkError",
     "InvalidDataContentError",
     "UnsupportedFunctionalityError",
     "FileTooLargeError",

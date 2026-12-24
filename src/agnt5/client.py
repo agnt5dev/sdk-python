@@ -15,6 +15,7 @@ from urllib.parse import quote, urljoin
 import httpx
 
 from ._agent_client import AgentProxy, AsyncAgentProxy
+from ._principal import AsyncPrincipalProxy, PrincipalProxy
 from .mappings import AsyncMappings, Mappings
 from .responses import (
     EvalResponse,
@@ -1331,6 +1332,18 @@ class Client:
         gateway accepts it.
         """
         return AgentProxy(self, name)
+
+    def principal(self, user_id: str) -> PrincipalProxy:
+        """One of your users, by your own id for them (preview). Sends nothing.
+
+        ``connect_link(provider)`` makes a link where that person connects
+        their account at a provider, and ``accounts.list()`` lists the ones
+        they connected. Both need an API key with the ``accounts`` scope.
+
+        Raises:
+            ValueError: The user id is empty after trimming.
+        """
+        return PrincipalProxy(self, user_id)
 
     def session(self, session_type: str, key: str) -> "SessionProxy":
         """Get a proxy for a session entity (OpenAI/ADK-style API).
@@ -2700,6 +2713,11 @@ class AsyncClient:
         """A keyed agent, to reach its instances (preview). Sends nothing;
         ``send`` on its handles is awaited."""
         return AsyncAgentProxy(self, name)
+
+    def principal(self, user_id: str) -> AsyncPrincipalProxy:
+        """One of your users (preview), as ``Client.principal``. Sends
+        nothing; the calls on its handles are awaited."""
+        return AsyncPrincipalProxy(self, user_id)
 
     async def stream(
         self,
