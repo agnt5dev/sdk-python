@@ -236,6 +236,20 @@ def _model_activation_input(request: GenerateRequest) -> Dict[str, Any]:
     }
 
 
+def _shown_tool_calls(tool_calls: Optional[List[Dict[str, Any]]]) -> Optional[List[Dict[str, Any]]]:
+    """Tool calls as a trace shows them, without the provider's own state.
+
+    That state, such as encrypted reasoning, says nothing to a reader and can
+    push the record past its size limit.
+    """
+    if not tool_calls:
+        return tool_calls
+    return [
+        {key: value for key, value in call.items() if key != "provider_data"}
+        for call in tool_calls
+    ]
+
+
 def _serialize_request_message(message: Message) -> Dict[str, Any]:
     # Include tool_calls and tool_call_id so the trace shows the
     # OpenAI/Anthropic protocol shape the Rust LM client actually sends: tool
@@ -248,7 +262,7 @@ def _serialize_request_message(message: Message) -> Dict[str, Any]:
     if message.tool_call_id:
         out["tool_call_id"] = message.tool_call_id
     if message.tool_calls:
-        out["tool_calls"] = message.tool_calls
+        out["tool_calls"] = _shown_tool_calls(message.tool_calls)
     return out
 
 
@@ -1320,7 +1334,7 @@ class LMClient(LanguageModel):
             finish_reason=getattr(response, "finish_reason", None),
             output_data={
                 "output": output_text,
-                "tool_calls": getattr(response, "tool_calls", None),
+                "tool_calls": _shown_tool_calls(getattr(response, "tool_calls", None)),
                 "citations": _citation_dicts(getattr(response, "citations", None)),
             },
             duration_ms=latency_ms,

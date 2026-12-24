@@ -1312,3 +1312,36 @@ async def test_a_recorded_tool_error_that_cannot_be_read_back_is_logged(hosted, 
 
     assert not recovered.success
     assert "could not be read back" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_replacement_worker_sends_back_the_reasoning_behind_a_recorded_call(hosted):
+    kept = {"anthropic": {"layout": [{"type": "thinking", "thinking": "", "signature": "sig-1"}]}}
+
+    def reply(n):
+        if n > 1:
+            return GenerateResponse(text="done")
+        response = calls_tool(n, "act")
+        response.tool_calls[0]["provider_data"] = kept
+        return response
+
+    hosted.plan.reply = reply
+    hosted.plan.tool = lambda n: "ok"
+    hosted.transport.crash_before_begin = f"model:{MODEL}:1"
+    agent = hosted.build()
+
+    with pytest.raises(asyncio.CancelledError):
+        await hosted.attempt(agent, 0)
+    hosted.transport.expire_lease()
+
+    recovered = await hosted.attempt(agent, 1)
+    assert recovered.success, recovered.error_message
+    assert (f"model:{MODEL}:0", "REPLAY") in hosted.transport.decisions
+    call = next(m for m in hosted.model_inputs[-1] if m.get("tool_calls"))["tool_calls"][0]
+    assert call["provider_data"] == kept
+    # The record people read shows the call without the opaque reasoning.
+    second = next(
+        s for s in hosted.transport.activations.values() if s["key"] == f"model:{MODEL}:1"
+    )
+    assert b"call-1" in second["input"]
+    assert b"sig-1" not in second["input"]
