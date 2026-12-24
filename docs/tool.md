@@ -375,7 +375,7 @@ async def store_memory(ctx: Context, key: str, value: str) -> Dict[str, str]:
     return {
         "status": "stored",
         "key": key,
-        "timestamp": ctx.now()
+        "timestamp": (await ctx.now()).isoformat()
     }
 
 # Context is automatically injected when tool is called

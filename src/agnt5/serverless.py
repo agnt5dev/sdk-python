@@ -9,7 +9,9 @@ import inspect
 import logging
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import datetime
 from http import HTTPStatus
 from typing import Any, Optional
 from urllib.parse import urlencode
@@ -18,6 +20,7 @@ import httpx
 
 from ._context_param import takes_context
 from ._ids import generate_cid
+from ._run_clock import NOW_KIND, NOW_NAME, RunClock, instant
 from ._serialization import deserialize, serialize
 from .agent import AgentContext, AgentRegistry
 from .context import runtime_context_from_metadata, set_current_context
@@ -96,6 +99,25 @@ class WorkerlessWaitingForUserInput(BaseException):
         self.step_name = step_name
 
 
+class _EnclosingStep:
+    """A step whose body is running. It counts its own ``now`` reads: a resumed
+    invocation skips the body, which must not shift the reads after it."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self._reads = 0
+
+    def next_ordinal(self) -> int:
+        ordinal = self._reads
+        self._reads += 1
+        return ordinal
+
+
+_enclosing_step: ContextVar[_EnclosingStep | None] = ContextVar(
+    "agnt5_workerless_enclosing_step", default=None
+)
+
+
 class WorkerlessContext:
     """Request-scoped context for Python workerless workflows."""
 
@@ -134,6 +156,7 @@ class WorkerlessContext:
         self.parent_correlation_id = ""
         self._correlation_id = self.correlation_id
         self._parent_correlation_id = self.parent_correlation_id
+        self._run_clock = RunClock(self.metadata)
 
     async def get(self, key: str, default: Any = None) -> Any:
         return self._state.get(key, default)
@@ -144,19 +167,44 @@ class WorkerlessContext:
     async def delete(self, key: str) -> bool:
         return self._state.pop(key, None) is not None
 
+    async def now(self) -> datetime:
+        """The run's current time, in UTC to the millisecond.
+
+        Recorded with the invocation's steps, so an invocation that resumes
+        the run returns the same time instead of a new one. Within a run it
+        never returns a time earlier than one it returned before. Like an
+        unnamed step, a read is known by its position in the run: call this
+        before starting parallel branches, not inside them.
+        """
+        # Steps are remembered by name alone, so the name says which read this
+        # is and which step it is inside.
+        enclosing = _enclosing_step.get()
+        if enclosing is None:
+            scope, ordinal = "", self._run_clock.next_ordinal()
+        else:
+            scope, ordinal = f"{enclosing.path}/", enclosing.next_ordinal()
+        name = f"{scope}{NOW_KIND}:{NOW_NAME}:{ordinal}"
+        ns = int(await self.step(name, lambda: str(self._run_clock.read())))
+        self._run_clock.observe(ns)
+        return instant(ns)
+
     async def step(self, name: str, func: Callable[[], Any] | Awaitable[Any]) -> Any:
         checkpoint_key = f"step:{name}"
         if checkpoint_key in self._checkpoints:
             return self._checkpoints[checkpoint_key]
 
-        if inspect.isawaitable(func):
-            result = await func
-        elif callable(func):
-            result = func()
-            if inspect.isawaitable(result):
-                result = await result
-        else:
-            raise TypeError("ctx.step() expects an awaitable or callable")
+        token = _enclosing_step.set(_EnclosingStep(name))
+        try:
+            if inspect.isawaitable(func):
+                result = await func
+            elif callable(func):
+                result = func()
+                if inspect.isawaitable(result):
+                    result = await result
+            else:
+                raise TypeError("ctx.step() expects an awaitable or callable")
+        finally:
+            _enclosing_step.reset(token)
 
         self._checkpoints[checkpoint_key] = result
         return result
@@ -333,6 +381,9 @@ class _WorkerlessFunctionContext(FunctionContext):
         )
         self._workerless_parent = parent
 
+    async def now(self) -> datetime:
+        return await self._workerless_parent.now()
+
     def emit(self, event: Any) -> Any:
         self._workerless_parent._append_event(event)
         return event
@@ -368,6 +419,9 @@ class _WorkerlessAgentContext(AgentContext):
         self._workerless_parent = parent
         self._memo = None
         self.saved_messages: list[Any] = []
+
+    async def now(self) -> datetime:
+        return await self._workerless_parent.now()
 
     async def get_conversation_history(self) -> list[Any]:
         return []
@@ -652,6 +706,7 @@ class ServerlessApp:
         body: bytes,
         url: str,
     ) -> tuple[int, dict[str, Any], dict[str, str]]:
+        arrived_ns = time.monotonic_ns()
         signature_failure = await _verify_signature(
             headers, body, self.signing_secret, allow_unsigned=self.allow_unsigned
         )
@@ -721,6 +776,9 @@ class ServerlessApp:
             ),
             metadata=metadata,
         )
+        # Reading the input can take a while, and the run's time was sent
+        # before it.
+        ctx._run_clock = RunClock(metadata, arrived_ns=arrived_ns)
 
         token = set_current_context(ctx)  # type: ignore[arg-type]
         try:

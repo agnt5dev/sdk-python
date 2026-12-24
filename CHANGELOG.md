@@ -7,6 +7,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- `await ctx.now()` returns the run's current time in UTC and records it, so a replay reads the same time.
+
 ## [0.19.2] - 2026-12-23
 
 ### Added
