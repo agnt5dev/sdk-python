@@ -1413,7 +1413,12 @@ impl PyWorker {
     ) -> Result<Option<ServiceMessage>, agnt5_sdk_core::error::SdkError> {
         let request_route_id = match runtime_message.message_data.as_ref() {
             Some(runtime_message::MessageData::DispatchComponent(request)) => {
-                Some(request.invocation_id.clone())
+                let run = |key: &str| request.metadata.get(key).cloned();
+                Some((
+                    request.invocation_id.clone(),
+                    run("run_id").unwrap_or_else(|| request.invocation_id.clone()),
+                    run(crate::entity_state::SAVED_DATA_METADATA_KEY).unwrap_or_default(),
+                ))
             }
             _ => None,
         };
@@ -1425,9 +1430,14 @@ impl PyWorker {
                 // below because each concurrent parked slot owns its own
                 // short-lived response channel.
                 manager.set_request_sender(tx.clone()).await;
-                if let Some(route_id) = request_route_id.as_ref() {
+                if let Some((route_id, run_id, environment)) = request_route_id.as_ref() {
                     let registration_id = manager
-                        .set_request_sender_for_route(route_id.clone(), tx.clone())
+                        .set_request_sender_for_route(
+                            route_id.clone(),
+                            tx.clone(),
+                            run_id.clone(),
+                            environment.clone(),
+                        )
                         .await;
                     Some((manager.clone(), route_id.clone(), registration_id))
                 } else {
@@ -1463,7 +1473,6 @@ impl PyWorker {
         runtime_message: RuntimeMessage,
         tx: agnt5_sdk_core::flume::Sender<ServiceMessage>,
     ) -> Result<Option<ServiceMessage>, agnt5_sdk_core::error::SdkError> {
-
         // Handle the message based on type
         match runtime_message.message_data {
             Some(runtime_message::MessageData::DispatchComponent(invoke_request)) => {

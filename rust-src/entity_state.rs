@@ -49,8 +49,22 @@ impl CachedState {
     }
 }
 
-/// Key for entity state (type, key, scope, scope_id) - includes scope for proper isolation
-type StateKey = (String, String, String, String);
+/// The runtime sets this on a run: `project`, or the id of an environment that
+/// keeps its own saved data.
+pub(crate) const SAVED_DATA_METADATA_KEY: &str = "agnt5.saved_data";
+
+/// Key for entity state (environment, type, key, scope, scope_id). The
+/// environment is the run's, because this cache outlives a run: resetting a dev
+/// session gives the same worker's next run a new, empty environment.
+type StateKey = (String, String, String, String, String);
+
+/// Where one dispatch's requests go, and the run they are for.
+pub(crate) struct RequestRoute {
+    registration_id: String,
+    sender: agnt5_sdk_core::flume::Sender<ServiceMessage>,
+    run_id: String,
+    environment: String,
+}
 
 /// Result type for entity state operations
 #[derive(Debug)]
@@ -114,7 +128,7 @@ pub struct EntityStateManager {
     /// Tenant ID for multi-tenancy
     pub(crate) tenant_id: String,
 
-    /// In-memory cache: (entity_type, entity_key, scope, scope_id) -> cached state with version
+    /// In-memory cache: [`StateKey`] -> cached state with version
     pub(crate) cache: Arc<RwLock<HashMap<StateKey, CachedState>>>,
 
     /// Pending requests awaiting responses (request_id -> oneshot sender)
@@ -127,8 +141,7 @@ pub struct EntityStateManager {
     /// Per-dispatch response channels used by parked pull slots. Concurrent
     /// handlers cannot share `request_sender`: each slot owns a different
     /// receiver, which is closed as soon as that handler returns.
-    pub(crate) request_senders:
-        Arc<RwLock<HashMap<String, (String, agnt5_sdk_core::flume::Sender<ServiceMessage>)>>>,
+    pub(crate) request_senders: Arc<RwLock<HashMap<String, RequestRoute>>>,
 
     /// Maximum number of retries on version conflict (default: 3)
     pub(crate) max_retries: u32,
@@ -158,24 +171,42 @@ impl EntityStateManager {
         log::debug!("EntityStateManager: Request sender configured");
     }
 
+    /// Register where a dispatch's requests go. `run_id` and `environment` are
+    /// the run's, and empty when the dispatch doesn't say.
     pub async fn set_request_sender_for_route(
         &self,
         route_id: String,
         sender: agnt5_sdk_core::flume::Sender<ServiceMessage>,
+        run_id: String,
+        environment: String,
     ) -> String {
         let registration_id = uuid::Uuid::new_v4().to_string();
-        self.request_senders
-            .write()
-            .await
-            .insert(route_id, (registration_id.clone(), sender));
+        self.request_senders.write().await.insert(
+            route_id,
+            RequestRoute {
+                registration_id: registration_id.clone(),
+                sender,
+                run_id,
+                environment,
+            },
+        );
         registration_id
+    }
+
+    async fn environment_for_route(&self, route_id: &str) -> String {
+        self.request_senders
+            .read()
+            .await
+            .get(route_id)
+            .map(|route| route.environment.clone())
+            .unwrap_or_default()
     }
 
     pub async fn clear_request_sender_for_route(&self, route_id: &str, registration_id: &str) {
         let mut senders = self.request_senders.write().await;
         if senders
             .get(route_id)
-            .is_some_and(|(current_id, _)| current_id == registration_id)
+            .is_some_and(|route| route.registration_id == registration_id)
         {
             senders.remove(route_id);
         }
@@ -230,9 +261,19 @@ impl EntityStateManager {
             pending.insert(request_id.clone(), response_tx);
         }
 
+        let (sender, run_id) = if request_route_id.is_empty() {
+            (self.request_sender.lock().await.clone(), String::new())
+        } else {
+            match self.request_senders.read().await.get(request_route_id) {
+                Some(route) => (Some(route.sender.clone()), route.run_id.clone()),
+                None => (None, String::new()),
+            }
+        };
+
         // Build request message
         let request = RuntimeServiceRequest {
             request_id: request_id.clone(),
+            run_id,
             session_id: String::new(), // Not needed for entity operations
             // Named so the runtime takes the environment from the run.
             run_id: request_route_id.to_string(),
@@ -254,15 +295,6 @@ impl EntityStateManager {
         };
 
         // Send request via worker stream
-        let sender = if request_route_id.is_empty() {
-            self.request_sender.lock().await.clone()
-        } else {
-            self.request_senders
-                .read()
-                .await
-                .get(request_route_id)
-                .map(|(_, sender)| sender.clone())
-        };
         let send_result = match sender {
             Some(sender) => sender.send_async(service_message).await.map_err(|error| {
                 EntityError::PlatformError(format!("Failed to send request: {error}"))
@@ -392,7 +424,8 @@ impl EntityStateManager {
                 );
 
                 // Update cache with new state and version (include scope for isolation)
-                let state_key = (entity_type, entity_key, scope, scope_id);
+                let environment = self.environment_for_route(request_route_id).await;
+                let state_key = (environment, entity_type, entity_key, scope, scope_id);
                 let cached = CachedState::new(state_json, result.new_version);
                 {
                     let mut cache = self.cache.write().await;
@@ -426,6 +459,7 @@ impl EntityStateManager {
     ) -> Result<(Vec<u8>, i64), EntityError> {
         // Cache key includes scope info for proper isolation
         let state_key = (
+            self.environment_for_route(request_route_id).await,
             entity_type.clone(),
             entity_key.clone(),
             scope.clone(),
@@ -622,14 +656,17 @@ impl EntityStateManager {
         scope: &str,
         scope_id: &str,
     ) {
-        let state_key = (
-            entity_type.to_string(),
-            entity_key.to_string(),
-            scope.to_string(),
-            scope_id.to_string(),
-        );
+        // The caller names no run, so forget the entry in every environment.
+        // The cost is one more read.
         let mut cache = self.cache.write().await;
-        cache.remove(&state_key);
+        cache.retain(|(_, kind, key, in_scope, in_scope_id), _| {
+            (
+                kind.as_str(),
+                key.as_str(),
+                in_scope.as_str(),
+                in_scope_id.as_str(),
+            ) != (entity_type, entity_key, scope, scope_id)
+        });
         log::debug!(
             "EntityStateManager: Invalidated cache for {}:{} (scope: {}, scope_id: {})",
             entity_type,
@@ -649,6 +686,7 @@ impl EntityStateManager {
         correlation_id: String,
         message_type: String,
         payload: Vec<u8>,
+        request_route_id: &str,
     ) -> Result<String, EntityError> {
         use agnt5_sdk_core::pb::{runtime_service_request, MessageSendRequest};
 
@@ -659,7 +697,7 @@ impl EntityStateManager {
             from_service: String::new(),
         });
 
-        let response = self.send_request(operation, "").await?;
+        let response = self.send_request(operation, request_route_id).await?;
 
         match response.result {
             Some(runtime_service_response::Result::MessageSend(result)) => Ok(result.message_id),
@@ -674,6 +712,7 @@ impl EntityStateManager {
         &self,
         correlation_id: String,
         limit: i32,
+        request_route_id: &str,
     ) -> Result<Vec<Vec<u8>>, EntityError> {
         use agnt5_sdk_core::pb::{runtime_service_request, MessageListRequest};
 
@@ -683,7 +722,7 @@ impl EntityStateManager {
             after_message_id: String::new(),
         });
 
-        let response = self.send_request(operation, "").await?;
+        let response = self.send_request(operation, request_route_id).await?;
 
         match response.result {
             Some(runtime_service_response::Result::MessageList(result)) => Ok(result.messages),
@@ -699,6 +738,7 @@ impl EntityStateManager {
         session_id: String,
         component_name: String,
         session_type: String,
+        request_route_id: &str,
     ) -> Result<String, EntityError> {
         use agnt5_sdk_core::pb::{runtime_service_request, SessionCreateRequest};
 
@@ -711,7 +751,7 @@ impl EntityStateManager {
             expires_at_ns: 0,
         });
 
-        let response = self.send_request(operation, "").await?;
+        let response = self.send_request(operation, request_route_id).await?;
 
         match response.result {
             Some(runtime_service_response::Result::SessionCreate(result)) => Ok(result.session_id),
@@ -747,10 +787,20 @@ mod tests {
         let (sender_a, receiver_a) = agnt5_sdk_core::flume::unbounded();
         let (sender_b, receiver_b) = agnt5_sdk_core::flume::unbounded();
         manager
-            .set_request_sender_for_route("run-a".to_string(), sender_a)
+            .set_request_sender_for_route(
+                "run-a".to_string(),
+                sender_a,
+                "run-a".to_string(),
+                String::new(),
+            )
             .await;
         manager
-            .set_request_sender_for_route("run-b".to_string(), sender_b)
+            .set_request_sender_for_route(
+                "run-b".to_string(),
+                sender_b,
+                "run-b".to_string(),
+                String::new(),
+            )
             .await;
         drop(receiver_b);
 
@@ -792,16 +842,138 @@ mod tests {
         assert_eq!(request.await.unwrap().unwrap(), (Vec::new(), 0));
     }
 
+    /// One worker process serves both sides of a reset, and its cache outlives
+    /// the runs: the next environment must not be answered from the last one.
+    #[tokio::test]
+    async fn cached_state_stays_in_its_environment_and_each_read_names_its_run() {
+        let manager = Arc::new(EntityStateManager::new("project-1".to_string()));
+        let (sender, receiver) = agnt5_sdk_core::flume::unbounded();
+        for (run, environment) in [("run-a", "env-1"), ("run-b", "env-2"), ("run-c", "env-1")] {
+            manager
+                .set_request_sender_for_route(
+                    run.to_string(),
+                    sender.clone(),
+                    run.to_string(),
+                    environment.to_string(),
+                )
+                .await;
+        }
+        let load = |run: &'static str| {
+            let manager = manager.clone();
+            tokio::spawn(async move {
+                manager
+                    .get_cached_or_load(
+                        "memory".to_string(),
+                        "kv".to_string(),
+                        "user".to_string(),
+                        "alice".to_string(),
+                        run,
+                    )
+                    .await
+                    .unwrap()
+            })
+        };
+        for (run, stored) in [("run-a", "one"), ("run-b", "two")] {
+            let read = load(run);
+            let sent = tokio::time::timeout(Duration::from_secs(5), receiver.recv_async())
+                .await
+                .expect("each environment's first read must reach the runtime")
+                .unwrap();
+            let Some(service_message::MessageType::RuntimeService(request)) = sent.message_type
+            else {
+                panic!("expected runtime service request");
+            };
+            assert_eq!(request.run_id, run);
+            manager
+                .handle_response(RuntimeServiceResponse {
+                    request_id: request.request_id,
+                    success: true,
+                    error_message: String::new(),
+                    result: Some(runtime_service_response::Result::EntityStateLoad(
+                        agnt5_sdk_core::pb::EntityStateLoadResult {
+                            found: true,
+                            state_json: stored.as_bytes().to_vec(),
+                            version: 1,
+                        },
+                    )),
+                })
+                .await;
+            assert_eq!(read.await.unwrap(), (stored.as_bytes().to_vec(), 1));
+        }
+
+        assert_eq!(load("run-c").await.unwrap(), (b"one".to_vec(), 1));
+        assert!(
+            receiver.is_empty(),
+            "the same environment is served from the cache"
+        );
+
+        manager
+            .invalidate_cache("memory", "kv", "user", "alice")
+            .await;
+        assert_eq!(manager.cache_stats().await.0, 0);
+    }
+
+    #[tokio::test]
+    async fn conversation_calls_name_the_run_that_makes_them() {
+        let manager = Arc::new(EntityStateManager::new("project-1".to_string()));
+        let (sender, receiver) = agnt5_sdk_core::flume::unbounded();
+        manager
+            .set_request_sender_for_route(
+                "run-a".to_string(),
+                sender,
+                "run-a".to_string(),
+                "env-1".to_string(),
+            )
+            .await;
+
+        for call in ["create", "send", "list"] {
+            let caller = manager.clone();
+            let request = tokio::spawn(async move {
+                let id = "sess-1".to_string();
+                match call {
+                    "create" => caller
+                        .create_session(id, "assistant".into(), "conversation".into(), "run-a")
+                        .await
+                        .map(drop),
+                    "send" => caller
+                        .send_message(id, "user".into(), Vec::new(), "run-a")
+                        .await
+                        .map(drop),
+                    _ => caller.list_messages(id, 10, "run-a").await.map(drop),
+                }
+            });
+            let sent = tokio::time::timeout(Duration::from_secs(5), receiver.recv_async())
+                .await
+                .expect("the call must go out on its run's route")
+                .unwrap();
+            let Some(service_message::MessageType::RuntimeService(sent)) = sent.message_type else {
+                panic!("expected runtime service request");
+            };
+            assert_eq!(sent.run_id, "run-a", "{call}");
+            request.abort();
+        }
+    }
+
     #[tokio::test]
     async fn clearing_an_old_route_registration_preserves_its_replacement() {
         let manager = Arc::new(EntityStateManager::new("project-1".to_string()));
         let (old_sender, old_receiver) = agnt5_sdk_core::flume::unbounded();
         let old_registration = manager
-            .set_request_sender_for_route("run-a".to_string(), old_sender)
+            .set_request_sender_for_route(
+                "run-a".to_string(),
+                old_sender,
+                "run-a".to_string(),
+                String::new(),
+            )
             .await;
         let (new_sender, new_receiver) = agnt5_sdk_core::flume::unbounded();
         manager
-            .set_request_sender_for_route("run-a".to_string(), new_sender)
+            .set_request_sender_for_route(
+                "run-a".to_string(),
+                new_sender,
+                "run-a".to_string(),
+                String::new(),
+            )
             .await;
 
         manager
@@ -943,18 +1115,25 @@ impl EntityStateManager {
     /// Send a message to a conversation (Python-facing async method)
     ///
     /// Returns message_id
+    #[pyo3(signature = (correlation_id, message_type, payload, request_route_id=None))]
     pub fn py_send_message<'py>(
         &self,
         py: Python<'py>,
         correlation_id: String,
         message_type: String,
         payload: Vec<u8>,
+        request_route_id: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let manager = self.clone_arc();
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let message_id = manager
-                .send_message(correlation_id, message_type, payload)
+                .send_message(
+                    correlation_id,
+                    message_type,
+                    payload,
+                    request_route_id.as_deref().unwrap_or_default(),
+                )
                 .await
                 .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
             Ok(message_id)
@@ -964,17 +1143,23 @@ impl EntityStateManager {
     /// List messages by correlation ID (Python-facing async method)
     ///
     /// Returns list of proto-encoded message bytes
+    #[pyo3(signature = (correlation_id, limit, request_route_id=None))]
     pub fn py_list_messages<'py>(
         &self,
         py: Python<'py>,
         correlation_id: String,
         limit: i32,
+        request_route_id: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let manager = self.clone_arc();
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let messages = manager
-                .list_messages(correlation_id, limit)
+                .list_messages(
+                    correlation_id,
+                    limit,
+                    request_route_id.as_deref().unwrap_or_default(),
+                )
                 .await
                 .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
             Ok(messages)
@@ -984,18 +1169,25 @@ impl EntityStateManager {
     /// Create a session (Python-facing async method)
     ///
     /// Returns session_id
+    #[pyo3(signature = (session_id, component_name, session_type, request_route_id=None))]
     pub fn py_create_session<'py>(
         &self,
         py: Python<'py>,
         session_id: String,
         component_name: String,
         session_type: String,
+        request_route_id: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let manager = self.clone_arc();
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let sid = manager
-                .create_session(session_id, component_name, session_type)
+                .create_session(
+                    session_id,
+                    component_name,
+                    session_type,
+                    request_route_id.as_deref().unwrap_or_default(),
+                )
                 .await
                 .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
             Ok(sid)
