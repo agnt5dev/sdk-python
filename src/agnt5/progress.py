@@ -23,7 +23,11 @@ import contextvars
 import logging
 import math
 import threading
-from typing import Any, Awaitable, Callable, Optional
+import time
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
+
+if TYPE_CHECKING:
+    from ._run_clock import RunClock
 
 logger = logging.getLogger(__name__)
 
@@ -243,6 +247,10 @@ class Execution:
         self._lock = threading.Lock()
         self._reporter: Optional[ProgressReporter] = None
         self._finished = False
+        # ctx.now() counts from when the dispatch arrived, on one clock per
+        # run that all the dispatch's contexts share.
+        self.arrived_ns = time.monotonic_ns()
+        self.run_clocks: dict[str, RunClock] = {}
 
     def reporter(self, send: Send, loop: Optional[asyncio.AbstractEventLoop]) -> ProgressReporter:
         with self._lock:

@@ -9,6 +9,7 @@ import logging
 import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -17,12 +18,15 @@ from typing import (
 )
 
 from ._capture import SpanPayloadPolicy
+from ._run_clock import NOW_KIND, NOW_NAME, instant, run_clock_for
+from ._serialization import deserialize, serialize
 from ._telemetry import ContextLogger, get_execution_logger
 from .events import Event, EventEmitter, EventEnvelope, is_terminal_event
 from .progress import current_execution, drain, progress_payload, reporter_for
 
 if TYPE_CHECKING:
     from ._connected_accounts import BrokerClient
+    from .activation import ActivationClient, StepWrites
     from .memoization import MemoizationManager
     from .sandbox import Sandbox
 
@@ -264,6 +268,7 @@ class Context:
         # The dispatch this context belongs to: its contexts share a
         # reporter, which closes for good when the dispatch ends.
         self._progress_execution = current_execution()
+        self._run_clock = run_clock_for(run_id, trace_metadata, parent)
 
         if enable_memoization:
             from .memoization import MemoizationManager
@@ -357,6 +362,84 @@ class Context:
             self._parent_correlation_id,
         )
         reporter.report(payload, source)
+
+    async def now(self) -> datetime:
+        """The run's current time, in UTC to the millisecond.
+
+        The read is recorded like a step, so a retry or a replay of the run
+        returns the same time instead of a new one::
+
+            opened_at = await ctx.now()
+            due_at = opened_at + timedelta(days=1)
+
+        Within a run it never returns a time earlier than one it returned
+        before. ``datetime.now()`` reads the machine's clock and isn't
+        recorded.
+
+        Like an unnamed step, a read is known by its position in the run:
+        call this before starting parallel branches, not inside them.
+
+        In code run without a worker, such as a unit test, it is the
+        machine's time and isn't recorded.
+
+        Raises ``ActivationError`` when the time can't be recorded.
+        """
+        client = getattr(self, "_activation_client", None)
+        if client is None:
+            if (self._trace_metadata or {}).get("durable_activation_v1") == "true":
+                from .exceptions import ActivationError, ActivationErrorCode
+
+                raise ActivationError(
+                    ActivationErrorCode.DURABILITY_UNAVAILABLE,
+                    "runtime negotiated durable_activation_v1 but no activation client is available",
+                )
+            return instant(self._run_clock.read())
+        return instant(await self._recorded_now(client))
+
+    async def _recorded_now(self, client: "ActivationClient") -> int:
+        from .activation import (
+            ActivationKind,
+            ActivationRecoveryPolicy,
+            activation_request_from_context,
+            next_activation_ordinal,
+        )
+
+        clock = self._run_clock
+        namespace = f"{NOW_KIND}:{NOW_NAME}"
+        # Inside a step the count is the step attempt's own: a retried step
+        # reads its first times again, and a replayed one, which skips its
+        # body, doesn't shift the reads after it.
+        ordinal = next_activation_ordinal(namespace)
+        if ordinal is None:
+            ordinal = clock.next_ordinal()
+        request = activation_request_from_context(
+            self,
+            kind=ActivationKind.STEP,
+            stable_key=f"{namespace}:{ordinal}",
+            input_value=None,
+            recovery_policy=ActivationRecoveryPolicy.DURABLE_STEPS,
+            display_name=NOW_KIND,
+        )
+
+        async def read() -> str:
+            # Text, because nanoseconds don't fit every language's number.
+            return str(clock.read())
+
+        recorded, _receipt = await client.run(
+            request,
+            read,
+            encode_output=serialize,
+            decode_output=deserialize,
+            latency_ms=lambda: 0,
+            step_writes=self._now_step_writes(),
+        )
+        ns = int(recorded)
+        clock.observe(ns)
+        return ns
+
+    def _now_step_writes(self) -> Optional["StepWrites"]:
+        """Step-write bookkeeping for a read, on contexts whose steps have it."""
+        return None
 
     async def _end_progress(self, event: Event) -> None:
         """Write the waiting report, and keep the run's reads of durable

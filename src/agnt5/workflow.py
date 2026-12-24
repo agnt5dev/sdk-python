@@ -10,7 +10,9 @@ import time
 import uuid
 import warnings
 from contextvars import ContextVar
+from datetime import datetime
 from typing import (
+    TYPE_CHECKING,
     Any,
     Awaitable,
     Callable,
@@ -27,6 +29,7 @@ from typing import (
 
 from ._capture import SpanPayloadPolicy
 from ._ids import generate_cid
+from ._run_clock import NOW_KIND, NOW_NAME, instant
 from ._schema_utils import extract_function_metadata, extract_function_schemas
 from ._serialization import serialize_to_str
 from ._state_adapter import StateInterface, _get_state_adapter
@@ -35,6 +38,9 @@ from .activation import RESUME_STATE_BY_REFERENCE_V1
 from .context import Context, set_current_context
 from .function import FunctionContext
 from .types import HandlerFunc, TriggerSpec, WorkflowConfig
+
+if TYPE_CHECKING:
+    from .activation import StepWrites
 
 logger = setup_module_logger(__name__)
 
@@ -201,6 +207,31 @@ class WorkflowContext(Context):
     def _resume_state_by_reference(self) -> bool:
         """Whether this run's session negotiated resume state by reference."""
         return resume_state_by_reference(self._trace_metadata)
+
+    async def now(self) -> datetime:
+        durable = (self._trace_metadata or {}).get("durable_activation_v1") == "true"
+        in_worker = self._worker is not None or self._checkpoint_client is not None
+        if durable or self._activation_client is not None or not in_worker:
+            return await super().now()
+        # A runtime without durable activations records steps by name, so the
+        # name says which read this is and which step it is inside.
+        scope = self.current_memo_namespace()
+        name = f"{NOW_KIND}:{NOW_NAME}:{self._run_clock.next_ordinal(scope)}"
+        name = f"{scope}/{name}" if scope else name
+
+        async def read() -> str:
+            return str(self._run_clock.read())
+
+        ns = int(await self._step_checkpoint(name, read, step_key=name))
+        self._run_clock.observe(ns)
+        return instant(ns)
+
+    now.__doc__ = Context.now.__doc__
+
+    def _now_step_writes(self) -> Optional["StepWrites"]:
+        from .workflow_activation import _step_writes
+
+        return _step_writes(self)
 
     def _next_step_ordinal(self, *, parent_scoped: bool = False) -> int:
         from .activation import next_activation_ordinal
@@ -991,6 +1022,7 @@ class WorkflowContext(Context):
         func_or_awaitable: Union[Callable[..., Awaitable[T]], Awaitable[T]],
         *args: Any,
         activation_key: Optional[str] = None,
+        step_key: Optional[str] = None,
         **kwargs: Any,
     ) -> T:
         """
@@ -1007,6 +1039,8 @@ class WorkflowContext(Context):
             name: Unique name for this checkpoint (used as step_key for memoization)
             func_or_awaitable: Either an async function or awaitable
             *args: Arguments to pass if func_or_awaitable is callable
+            step_key: The finished key of a step that isn't numbered with the
+                workflow's own steps
             **kwargs: Keyword arguments to pass if func_or_awaitable is callable
 
         Returns:
@@ -1019,7 +1053,8 @@ class WorkflowContext(Context):
         from .activation import stable_step_key
 
         # Generate step key for platform memoization
-        step_key = stable_step_key(name, self._next_step_ordinal(), activation_key)
+        if step_key is None:
+            step_key = stable_step_key(name, self._next_step_ordinal(), activation_key)
 
         if self._activation_client is not None:
             from .workflow_activation import execute_checkpoint_callable, run_durable_step
