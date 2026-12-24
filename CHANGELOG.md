@@ -11,6 +11,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - `await ctx.now()` returns the run's current time in UTC and records it, so a replay reads the same time.
 
+### Fixed
+
+- A model keeps its reasoning between the steps of an agent's tool loop. Claude's thinking and OpenAI's reasoning now go back to the model with the result of the call they led to. Before, they were dropped, so the model started each step without the reasoning behind its last call. The earlier reasoning counts as input tokens. A run started on an older version resumes as it would have there. Needs sdk-core with this change.
+- A streamed Claude tool call has its arguments. They were always `{}`.
+- `reasoning_effort` reaches the Claude models that take it. It was dropped before. `none` and `minimal` are sent as `low`, Claude's lowest level.
+
 ## [0.19.2] - 2026-12-23
 
 ### Added
