@@ -1,39 +1,34 @@
 """`run.started` committed before user code, checked against a real runtime.
 
-The native worker does this, so these tests need an sdk-core that has it. They
-start by themselves when the pin in Cargo.toml moves past 0.7.3.
+The native worker does this under a runtime that offers
+``run_started_on_receipt_v1``. Neither the pinned sdk-core nor the pinned runtime
+has it yet, so these tests wait to be asked for.
 """
 
 from __future__ import annotations
 
-import tomllib
+import os
 import uuid
-from pathlib import Path
 
 import httpx
 import pytest
 
-MANIFEST = tomllib.loads((Path(__file__).parents[2] / "Cargo.toml").read_text())
-
 pytestmark = [
     pytest.mark.runtime,
     pytest.mark.skipif(
-        MANIFEST["dependencies"]["agnt5-sdk-core"] == "0.7.3",
-        reason="sdk-core 0.7.3 doesn't commit run.started on receipt",
+        os.environ.get("SDK_TEST_RUN_STARTED_ON_RECEIPT") != "1",
+        reason="needs a runtime and an sdk-core with run_started_on_receipt_v1; "
+        "set SDK_TEST_RUN_STARTED_ON_RECEIPT=1 to run",
     ),
 ]
-
-
-@pytest.fixture(autouse=True)
-def committed_starts(monkeypatch):
-    monkeypatch.setenv("AGNT5_RUN_STARTED_ON_RECEIPT", "enabled")
 
 
 def _events(runtime, run_id: str) -> dict[str, dict]:
     """The run's journal events by type, for types it has once."""
     response = httpx.get(f"{runtime.http_url}/v1/runs/{run_id}/events", timeout=5)
     response.raise_for_status()
-    return {event["event_type"]: event for event in response.json()["events"]}
+    body = response.json()
+    return {event["event_type"]: event for event in body.get("events") or body["items"]}
 
 
 def test_a_run_has_one_start_ahead_of_its_workflow(agnt5_runtime, workers):
