@@ -424,6 +424,17 @@ async def test_a_workflow_without_durable_activations_records_through_its_steps(
 
 
 @pytest.mark.asyncio
+async def test_a_step_still_passes_a_step_key_argument_to_its_handler():
+    entity = WorkflowEntity(run_id="run-args", component_name="workflow")
+    ctx = WorkflowContext(workflow_entity=entity, run_id="run-args", worker=Worker())
+
+    async def save(step_key="unset"):
+        return step_key
+
+    assert await ctx.step("save", save, step_key="abc") == "abc"
+
+
+@pytest.mark.asyncio
 async def test_without_a_worker_it_is_the_machines_time_and_nothing_is_recorded(clocks):
     entity = WorkflowEntity(run_id="local", component_name="workflow")
     contexts = [

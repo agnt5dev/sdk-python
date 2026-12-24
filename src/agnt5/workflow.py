@@ -222,7 +222,7 @@ class WorkflowContext(Context):
         async def read() -> str:
             return str(self._run_clock.read())
 
-        ns = int(await self._step_checkpoint(name, read, step_key=name))
+        ns = int(await self._checkpoint_under_key(name, name, read))
         self._run_clock.observe(ns)
         return instant(ns)
 
@@ -1022,7 +1022,6 @@ class WorkflowContext(Context):
         func_or_awaitable: Union[Callable[..., Awaitable[T]], Awaitable[T]],
         *args: Any,
         activation_key: Optional[str] = None,
-        step_key: Optional[str] = None,
         **kwargs: Any,
     ) -> T:
         """
@@ -1039,22 +1038,32 @@ class WorkflowContext(Context):
             name: Unique name for this checkpoint (used as step_key for memoization)
             func_or_awaitable: Either an async function or awaitable
             *args: Arguments to pass if func_or_awaitable is callable
-            step_key: The finished key of a step that isn't numbered with the
-                workflow's own steps
             **kwargs: Keyword arguments to pass if func_or_awaitable is callable
 
         Returns:
             The result of the function/awaitable
         """
+        from .activation import stable_step_key
+
+        # Generate step key for platform memoization
+        step_key = stable_step_key(name, self._next_step_ordinal(), activation_key)
+        return await self._checkpoint_under_key(name, step_key, func_or_awaitable, args, kwargs)
+
+    async def _checkpoint_under_key(
+        self,
+        name: str,
+        step_key: str,
+        func_or_awaitable: Union[Callable[..., Awaitable[T]], Awaitable[T]],
+        args: tuple[Any, ...] = (),
+        kwargs: Optional[dict[str, Any]] = None,
+    ) -> T:
+        """Checkpoint under a finished key. The callable's own arguments are
+        passed whole, so none of their names can clash with these."""
         import inspect
         import json
         import time
 
-        from .activation import stable_step_key
-
-        # Generate step key for platform memoization
-        if step_key is None:
-            step_key = stable_step_key(name, self._next_step_ordinal(), activation_key)
+        kwargs = kwargs or {}
 
         if self._activation_client is not None:
             from .workflow_activation import execute_checkpoint_callable, run_durable_step
