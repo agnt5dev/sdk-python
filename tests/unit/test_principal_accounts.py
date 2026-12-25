@@ -178,6 +178,26 @@ def test_list_returns_the_principals_accounts(mode, gateway):
 
 
 @pytest.mark.parametrize("mode", MODES)
+def test_list_says_why_an_account_cant_be_used(mode, gateway):
+    lacks_scope = {
+        **GITHUB,
+        "reason": "permission_missing",
+        "reason_since": "2026-12-24T09:30:00Z",
+        "missing_scopes": ["gist"],
+    }
+    works = {**GITHUB, "reason": None, "reason_since": None, "missing_scopes": []}
+    gateway.answers(200, {"accounts": [lacks_scope, works]})
+    first, second = call(mode, gateway, lambda p: p.accounts.list())
+    assert (first.state, first.reason, first.missing_scopes) == (
+        "active",
+        "permission_missing",
+        ("gist",),
+    )
+    assert first.reason_since == datetime(2026, 12, 24, 9, 30, tzinfo=timezone.utc)
+    assert (second.reason, second.reason_since, second.missing_scopes) == (None, None, ())
+
+
+@pytest.mark.parametrize("mode", MODES)
 def test_revoke_ends_one_account(mode, gateway):
     gateway.answers(
         200, {"connected_account_id": "a/b", "state": "revoked", "key_still_valid": True}

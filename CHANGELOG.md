@@ -11,6 +11,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - `client.principal(user_id)` (preview), on `Client` and `AsyncClient`, names one of your own users. `connect_link("github", return_to=...)` makes a one-time link where that person connects their account at a provider, and `accounts.list()` lists the accounts they connected, with each one's state and scopes and never a token. Both need an API key with the new `accounts` scope. The link's `url` is a secret for that person, so its `repr` leaves it out.
 - `client.principal(user_id).accounts.revoke(connected_account_id)` (preview) disconnects one of a person's accounts. AGNT5 stops using it within 30 seconds, deletes its copy of the token and asks the provider to revoke it. A key the person pasted keeps working at its provider until they delete it there. Revoking twice changes nothing, and an id the person has no account with raises `ConnectedAccountNotFoundError`.
+- `accounts.list()` (preview) says why an account can't be used: `reason`, such as `"access_removed"` or `"permission_missing"`, `reason_since` and `missing_scopes`. An account that lacks a scope one agent needs stays `"active"`, because it still works for the others.
 - `ConnectLinkError`, a `CredentialBrokerError` whose `reason` says why a link can't be made: `"provider_not_supported"`, `"no_oauth_app"` or `"return_to_not_allowed"`. Any other refusal of these calls raises `CredentialBrokerError`, with `code="scope_required"` for a key without the `accounts` scope.
 
 ## [0.19.2] - 2026-12-23

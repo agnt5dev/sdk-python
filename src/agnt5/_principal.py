@@ -77,6 +77,21 @@ class ConnectedAccountInfo:
     connected_at: datetime
     """When the person last connected it."""
 
+    reason: str | None = None
+    """Why it can't be used now, or ``None``: ``"access_removed"``,
+    ``"access_lost"`` or ``"permission_missing"``, which connecting again fixes;
+    ``"setup_broken"``, when your OAuth app has to be fixed in Studio first; or
+    ``"revoked"``. An ``"active"`` account can have one: with
+    ``"permission_missing"`` it still works for agents that need less. A newer
+    runtime can answer other reasons."""
+
+    reason_since: datetime | None = None
+    """When that began; ``None`` with no ``reason``."""
+
+    missing_scopes: tuple[str, ...] = ()
+    """The scopes your agents need and the person hasn't granted, for
+    ``"permission_missing"``."""
+
 
 def _text(body: Any, name: str) -> str:
     value = body[name]
@@ -98,6 +113,11 @@ def _accounts(body: Any) -> list[ConnectedAccountInfo]:
             scopes=tuple(account.get("scopes") or ()),
             provider_account_id=account.get("provider_account_id") or None,
             connected_at=_created_at(_text(account, "connected_at")),
+            reason=account.get("reason") or None,
+            reason_since=_created_at(account["reason_since"])
+            if account.get("reason_since")
+            else None,
+            missing_scopes=tuple(account.get("missing_scopes") or ()),
         )
         for account in body["accounts"]
     ]
