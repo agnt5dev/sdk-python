@@ -191,13 +191,18 @@ class CredentialBrokerError(AGNT5Error):
 
 class ConnectedAccountRequiredError(CredentialBrokerError):
     """The connected account has nothing to use, such as a project credential
-    nobody has added in Studio. Nothing was sent. Not retryable.
+    nobody has added in Studio, or a user who hasn't connected their account.
+    Nothing was sent. Not retryable.
 
     Attributes:
         provider: The service, such as ``"whatsapp"``.
-        owner: Whose account it is: ``"project"`` for the project's.
-        connect_url: Where to connect the account. ``None`` for a project
-            credential, which a project member adds in Studio.
+        owner: Whose account it is: ``"project"`` for the project's, and the
+            user's id for a user's own.
+        reason: Why a user's account can't be used: ``"not_connected"``.
+            ``None`` for a project credential.
+        connect_url: Always ``None``. A project member adds a project's
+            credential in Studio, and a user's connect link reaches only your
+            backend.
     """
 
     def __init__(
@@ -208,10 +213,12 @@ class ConnectedAccountRequiredError(CredentialBrokerError):
         provider: str = "",
         owner: str = "",
         connect_url: Optional[str] = None,
+        reason: Optional[str] = None,
     ) -> None:
         super().__init__(message, code="connected_account_required", label=label)
         self.provider = provider
         self.owner = owner
+        self.reason = reason
         self.connect_url = connect_url
 
 

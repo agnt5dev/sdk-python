@@ -1,8 +1,9 @@
 """Connected accounts: what an agent declares, and the client its tools use.
 
 A tool calls an outside service through AGNT5's credential broker, which adds
-the project's key to the request. The worker shows the broker its own
-short-lived token instead, and only the transport here ever holds that token.
+the project's key, or the token of the user the run acts for, to the request.
+The worker shows the broker its own short-lived token instead, and the run's
+signed lease for a user's account. Only the transport here ever holds those.
 """
 
 from __future__ import annotations
@@ -28,8 +29,11 @@ from .exceptions import (
 )
 
 # The services AGNT5 publishes. Each takes a static key that a project member
-# adds in Studio, so it has no scopes and is always the project's.
+# adds in Studio, which has no scopes.
 _PUBLISHED_PROVIDERS = frozenset({"github", "linear", "notion", "resend", "slack", "whatsapp"})
+
+# The services where a user can connect an account of their own.
+_CONNECTABLE_PROVIDERS = frozenset({"github", "linear", "resend", "slack"})
 
 # The broker serves model calls at /c/<provider> beside accounts at /c/<label>,
 # so an account can't take one of these names.
@@ -58,6 +62,10 @@ _BROKER_ERROR_HEADER = "x-agnt5-broker-error"
 # it from the service.
 _RUN_ID_HEADER = b"X-Agnt5-Run-Id"
 
+# The run's signed lease, which says whose run it is. The broker keeps it from
+# the service.
+_RUN_LEASE_HEADER = b"X-Agnt5-Run-Lease"
+
 # The broker gives a provider 30 seconds and then answers itself, so this only
 # has to outlast it.
 _TIMEOUT = httpx.Timeout(45.0, connect=10.0)
@@ -79,6 +87,9 @@ class ConnectedAccount:
             itself and everything under it: ``"/v21.0/1055"`` covers
             ``/v21.0/1055/messages`` and not ``/v21.0/10556``.
         owner: ``"project"`` for a key the project added in Studio.
+            ``"principal"`` for the account of the user the run acts for, which
+            they connected at ``"github"``, ``"linear"``, ``"resend"`` or
+            ``"slack"``. Only an agent declared ``per="user"`` has such a user.
     """
 
     label: str
@@ -151,14 +162,24 @@ def _check_account(agent: str, account: ConnectedAccount) -> None:
             f"{where} names the provider {account.provider!r}, which AGNT5 doesn't publish. "
             f"The providers are: {names}"
         )
-    if account.scopes:
+    if account.owner not in ("project", "principal"):
+        raise ConfigurationError(
+            f"{where} has owner={account.owner!r}. It must be \"project\" or \"principal\""
+        )
+    if account.owner == "principal" and account.provider not in _CONNECTABLE_PROVIDERS:
+        names = ", ".join(sorted(_CONNECTABLE_PROVIDERS))
+        raise ConfigurationError(
+            f"{where} needs owner=\"project\": a user can't connect their own "
+            f"{account.provider} account. They can at: {names}"
+        )
+    if account.scopes and account.owner == "project":
         raise ConfigurationError(
             f"{where} lists scopes, but {account.provider} takes a static key, which has none"
         )
-    if account.owner != "project":
+    if account.scopes:
         raise ConfigurationError(
-            f"{where} needs owner=\"project\": {account.provider} takes a key that belongs to the "
-            f"project, got owner={account.owner!r}"
+            f"{where} lists scopes, which AGNT5 doesn't check yet. Leave them out: a user's "
+            "account has the scopes of the project's OAuth app"
         )
     if not account.paths:
         raise ConfigurationError(
@@ -194,7 +215,21 @@ def _with_nested(agents: Iterable[Any]) -> list[Any]:
 
 def check_deployment_accounts(agents: Iterable[Any]) -> None:
     """A label is the whole deployment's, so agents that share one must mean
-    the same account and paths by it."""
+    the same account and paths by it. And a user's account needs a run that
+    acts for a user, which only a ``per="user"`` agent's does, for itself and
+    for the agents it reaches."""
+    agents = list(agents)
+    for agent in agents:
+        if getattr(agent, "per", None) == "user":
+            continue
+        for reached in _with_nested([agent]):
+            for account in reached.accounts:
+                if account.owner == "principal":
+                    raise ConfigurationError(
+                        f"agent {agent.name!r} uses the connected account {account.label!r}, which "
+                        f"is a user's own, but its runs act for no user. Declare {agent.name!r} "
+                        "with per=\"user\", or the account with owner=\"project\""
+                    )
     first: dict[str, tuple[str, ConnectedAccount]] = {}
     for agent in _with_nested(agents):
         for account in agent.accounts:
@@ -267,11 +302,13 @@ def client_for(label: str, run_id: str) -> "BrokerClient":
         )
     from .agent import AgentRegistry
 
-    declaring = sorted(
-        agent.name
+    declarations = {
+        agent.name: account
         for agent in AgentRegistry.all().values()
-        if any(account.label == label for account in getattr(agent, "accounts", ()))
-    )
+        for account in getattr(agent, "accounts", ())
+        if account.label == label
+    }
+    declaring = sorted(declarations)
     if not declaring:
         raise ConfigurationError(
             f"no agent declares the connected account {label!r}. Add "
@@ -285,7 +322,9 @@ def client_for(label: str, run_id: str) -> "BrokerClient":
             f"the connected account {label!r} isn't registered, because the worker doesn't list "
             f"the agent that declares it. Add {names} to Worker(agents=[...])"
         )
-    return BrokerClient(label, run_id)
+    # Every agent of a deployment means the same owner by a label.
+    acts_as_user = any(account.owner == "principal" for account in declarations.values())
+    return BrokerClient(label, run_id, acts_as_user)
 
 
 @dataclass(frozen=True)
@@ -311,9 +350,10 @@ class BrokerClient:
     nor this object holds one.
     """
 
-    def __init__(self, label: str, run_id: str = "") -> None:
+    def __init__(self, label: str, run_id: str = "", acts_as_user: bool = False) -> None:
         self._label = label
         self._run_id = run_id
+        self._acts_as_user = acts_as_user
 
     def __repr__(self) -> str:
         return f"BrokerClient({self._label!r})"
@@ -339,7 +379,7 @@ class BrokerClient:
         methods here for the broker's refusals. A failed connection raises
         ``httpx``'s own errors.
         """
-        return _BrokerTransport(self._label, self._run_id)
+        return _BrokerTransport(self._label, self._run_id, self._acts_as_user)
 
     async def request(
         self,
@@ -418,12 +458,14 @@ class BrokerClient:
 
 
 class _BrokerTransport(httpx.AsyncBaseTransport):
-    """Adds the worker's token to requests for one account, and refuses any
-    other address, so a redirect or an absolute URL can't carry the token away."""
+    """Adds the worker's token, and the run's lease for a user's account, to
+    requests for one account. Refuses any other address, so a redirect or an
+    absolute URL can't carry them away."""
 
-    def __init__(self, label: str, run_id: str) -> None:
+    def __init__(self, label: str, run_id: str, acts_as_user: bool) -> None:
         self._label = label
         self._run_id = run_id
+        self._acts_as_user = acts_as_user
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         try:
@@ -443,12 +485,18 @@ class _BrokerTransport(httpx.AsyncBaseTransport):
         headers = [
             (name, value)
             for name, value in request.headers.raw
-            if name.lower() not in (b"authorization", b"host", _RUN_ID_HEADER.lower())
+            if name.lower()
+            not in (b"authorization", b"host", _RUN_ID_HEADER.lower(), _RUN_LEASE_HEADER.lower())
         ]
         headers.append((b"Host", request.url.netloc))
         headers.append((b"Authorization", f"Bearer {token}".encode()))
         if self._run_id:
             headers.append((_RUN_ID_HEADER, self._run_id.encode()))
+        # Read for each request, since a renewal replaces it. Without one the
+        # broker refuses the request and says why.
+        lease = _run_lease(self._run_id) if self._acts_as_user else None
+        if lease:
+            headers.append((_RUN_LEASE_HEADER, lease.encode()))
         response = await _shared_transport().handle_async_request(
             httpx.Request(
                 request.method,
@@ -479,6 +527,7 @@ def _broker_error(code: str, body: bytes, label: str) -> CredentialBrokerError:
             label=label,
             provider=error.get("provider") or "",
             owner=error.get("owner") or "",
+            reason=error.get("reason") or None,
         )
     if code == "connected_account_not_found":
         return ConnectedAccountNotFoundError(message, label=label)
@@ -541,6 +590,12 @@ async def _broker_access() -> Optional[tuple[str, str]]:
     from . import _core
 
     return await _core.credential_broker_access()
+
+
+def _run_lease(run_id: str) -> Optional[str]:
+    from . import _core
+
+    return _core.credential_broker_run_lease(run_id)
 
 
 # Connections to the broker, kept open between requests. They belong to the

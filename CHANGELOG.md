@@ -10,6 +10,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Added
 
 - `await ctx.now()` returns the run's current time in UTC and records it, so a replay reads the same time.
+- `ConnectedAccount(owner="principal")` (preview): the tools of an agent declared `per="user"` call GitHub, Linear, Resend or Slack through `ctx.http` as the user the run acts for, with the account that user connected. Your code never holds their token. A user who hasn't connected one raises `ConnectedAccountRequiredError` with `reason="not_connected"`. GitHub's `/user` can be called too.
 
 ## [0.19.2] - 2026-12-23
 

@@ -47,9 +47,19 @@ def whatsapp(label="whatsapp", **changes):
     return ConnectedAccount(label, **fields)
 
 
-def make_agent(name="support", accounts=(), tools=()):
+def users_github(label="github", **changes):
+    fields = {"provider": "github", "paths": ["/user"], "owner": "principal", **changes}
+    return ConnectedAccount(label, **fields)
+
+
+def make_agent(name="support", accounts=(), tools=(), **options):
     return Agent(
-        name=name, model="openai/gpt-5-mini", instructions="Help.", tools=list(tools), accounts=accounts
+        name=name,
+        model="openai/gpt-5-mini",
+        instructions="Help.",
+        tools=list(tools),
+        accounts=accounts,
+        **options,
     )
 
 
@@ -118,6 +128,9 @@ async def in_tool(use, label="whatsapp"):
         ([whatsapp(paths=["v21.0/1055"])], 'start with "/"'),
         ([whatsapp(scopes=["messages"])], "static key"),
         ([whatsapp(owner="principal")], 'owner="project"'),
+        ([users_github(provider="notion")], 'owner="project"'),
+        ([users_github(owner="anyone")], '"project" or "principal"'),
+        ([users_github(scopes=["repo"])], "doesn't check yet"),
         ([whatsapp("")], "needs a label"),
         ([whatsapp("..")], "needs a label"),
         (whatsapp(), "must be a list"),
@@ -496,3 +509,95 @@ async def test_the_native_module_answers_none_outside_a_worker(monkeypatch):
 def test_the_public_names_are_exported():
     for name in ("ConnectedAccount", "BrokerClient", "BrokerResponse", "CredentialBrokerError"):
         assert name in agnt5.__all__
+
+
+# A user's own account
+
+
+LEASE = "signed-run-lease"
+
+
+@pytest.fixture
+def leases(monkeypatch):
+    held = {"run-1": LEASE}
+    monkeypatch.setattr(accounts_module, "_run_lease", held.get)
+    return held
+
+
+async def as_user(use):
+    """Run ``use(client)`` in a tool that calls GitHub as the run's user."""
+
+    async def handler(ctx):
+        return await use(ctx.http("github"))
+
+    send = tool_using(handler, "github")
+    make_agent(accounts=[users_github()], tools=[send], per="user")
+    return await send.invoke(context())
+
+
+async def test_a_users_request_carries_the_runs_newest_lease(broker, leases):
+    async def twice(client):
+        await client.get("/user", headers={"X-Agnt5-Run-Lease": "the-tools-own"})
+        leases["run-1"] = "renewed"
+        async with httpx.AsyncClient(transport=client.transport()) as library:
+            await library.get(client.base_url + "/user")
+        return repr(client) + repr(vars(client))
+
+    shown = await as_user(twice)
+    sent = [request.headers.get_list("x-agnt5-run-lease") for request in broker.requests]
+    assert sent == [[LEASE], ["renewed"]]
+    assert LEASE not in shown and "renewed" not in shown
+
+
+async def test_the_lease_goes_nowhere_but_the_users_account(broker, leases):
+    async def elsewhere(client):
+        async with httpx.AsyncClient(transport=client.transport()) as library:
+            with pytest.raises(BrokerRefusedError):
+                await library.get("https://evil.example/user")
+            request = library.build_request("GET", client.base_url + "/user")
+            await library.send(request)
+        return request
+
+    request = await as_user(elsewhere)
+    assert len(broker.requests) == 1
+    assert "x-agnt5-run-lease" not in request.headers
+
+
+async def test_a_projects_account_is_never_sent_a_lease(broker, leases):
+    await in_tool(lambda client: client.get(PATH))
+    assert "x-agnt5-run-lease" not in broker.requests[0].headers
+
+
+async def test_a_run_without_a_lease_still_asks_and_is_told_why(broker, leases):
+    leases.clear()
+    broker.refuses(403, "broker_refused", reason="lease")
+    with pytest.raises(BrokerRefusedError) as refused:
+        await as_user(lambda client: client.get("/user"))
+    assert refused.value.reason == "lease"
+    assert "x-agnt5-run-lease" not in broker.requests[0].headers
+
+
+async def test_a_user_who_never_connected_is_named_with_the_reason(broker, leases):
+    broker.refuses(
+        403, "connected_account_required", reason="not_connected", provider="github", owner="alice"
+    )
+    with pytest.raises(ConnectedAccountRequiredError) as refused:
+        await as_user(lambda client: client.get("/user"))
+    error = refused.value
+    assert (error.reason, error.provider, error.owner) == ("not_connected", "github", "alice")
+    assert error.connect_url is None and not error.retryable
+
+
+@pytest.mark.parametrize("per", [None, "group"])
+def test_a_users_account_needs_an_agent_kept_for_each_user(per):
+    agent = make_agent(accounts=[users_github()], **({"per": per} if per else {}))
+    with pytest.raises(ConfigurationError, match='per="user"'):
+        accounts_module.check_deployment_accounts([agent])
+
+
+def test_a_per_user_agents_helper_may_use_its_users_account():
+    helper = make_agent("helper", accounts=[users_github()])
+    front = make_agent("front", tools=[helper], per="user")
+    accounts_module.check_deployment_accounts([front])
+    with pytest.raises(ConfigurationError, match="'helper'"):
+        accounts_module.check_deployment_accounts([front, helper])
