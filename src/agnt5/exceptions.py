@@ -2,7 +2,7 @@
 
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional
 
 if TYPE_CHECKING:
     from ._approvals import ApprovalOutcome
@@ -168,7 +168,7 @@ class ApproverNotAllowedError(ToolPolicyError):
 
 class CredentialBrokerError(AGNT5Error):
     """A request through ``ctx.http`` that the credential broker didn't forward,
-    or that got no answer.
+    or that got no answer, or a refused call on ``client.principal(user_id)``.
 
     A provider's own error, such as a ``404``, is a response and not one of
     these.
@@ -177,7 +177,7 @@ class CredentialBrokerError(AGNT5Error):
         code: What went wrong, as a stable name.
         retryable: Whether the same request can succeed later, with no risk of
             doing its work twice.
-        label: The connected account's label.
+        label: The connected account's label, for a request through ``ctx.http``.
     """
 
     def __init__(
@@ -191,13 +191,24 @@ class CredentialBrokerError(AGNT5Error):
 
 class ConnectedAccountRequiredError(CredentialBrokerError):
     """The connected account has nothing to use, such as a project credential
-    nobody has added in Studio. Nothing was sent. Not retryable.
+    nobody has added in Studio, or a user who hasn't connected their account.
+    Nothing was sent. Not retryable.
 
     Attributes:
         provider: The service, such as ``"whatsapp"``.
-        owner: Whose account it is: ``"project"`` for the project's.
-        connect_url: Where to connect the account. ``None`` for a project
-            credential, which a project member adds in Studio.
+        owner: Whose account it is: ``"project"`` for the project's, and the
+            user's id for a user's own.
+        reason: Why a user's account can't be used: ``"not_connected"``;
+            ``"access_removed"`` when the service no longer accepts it;
+            ``"access_lost"`` when AGNT5 can no longer renew it;
+            ``"permission_missing"`` when it lacks a scope the agent declares;
+            or ``"setup_broken"`` when the project's OAuth app has to be fixed,
+            which the user can't do. Connecting helps with the first four.
+            ``None`` for a project credential.
+        missing_scopes: The scopes that are missing, when they are the reason.
+        connect_url: Deprecated, and always ``None``. A project member adds a project's
+            credential in Studio, and a user's connect link reaches only your
+            backend.
     """
 
     def __init__(
@@ -208,19 +219,45 @@ class ConnectedAccountRequiredError(CredentialBrokerError):
         provider: str = "",
         owner: str = "",
         connect_url: Optional[str] = None,
+        reason: Optional[str] = None,
+        missing_scopes: Iterable[str] = (),
     ) -> None:
         super().__init__(message, code="connected_account_required", label=label)
+        self.missing_scopes = tuple(missing_scopes)
         self.provider = provider
         self.owner = owner
+        self.reason = reason
         self.connect_url = connect_url
 
 
-class ConnectedAccountNotFoundError(CredentialBrokerError):
-    """The deployment declares no such connected account. Nothing was sent.
-    Not retryable."""
+class ConnectedAccountRevokedError(CredentialBrokerError):
+    """The user's connected account was disconnected, through your backend.
+    Nothing was sent. Not retryable.
 
-    def __init__(self, message: str, *, label: str = "") -> None:
+    Attributes:
+        provider: The service, such as ``"github"``.
+        reason: ``"revoked"``.
+    """
+
+    def __init__(self, message: str, *, label: str = "", provider: str = "") -> None:
+        super().__init__(message, code="connected_account_revoked", label=label)
+        self.provider = provider
+        self.reason = "revoked"
+
+
+class ConnectedAccountNotFoundError(CredentialBrokerError):
+    """There is no such connected account: the deployment declares none with the
+    label, or the person has none with the id. Nothing was sent. Not
+    retryable.
+
+    Attributes:
+        connected_account_id: The id that names no account, from a principal's
+            ``accounts``. Empty for a label.
+    """
+
+    def __init__(self, message: str, *, label: str = "", connected_account_id: str = "") -> None:
         super().__init__(message, code="connected_account_not_found", label=label)
+        self.connected_account_id = connected_account_id
 
 
 class BrokerRefusedError(CredentialBrokerError):
@@ -240,10 +277,17 @@ class BrokerRefusedError(CredentialBrokerError):
 
 class BrokerUnavailableError(CredentialBrokerError):
     """The credential broker can't be reached or can't answer now. Nothing was
-    sent to the provider. Retryable."""
+    sent to the provider. Retryable.
 
-    def __init__(self, message: str, *, label: str = "") -> None:
+    Attributes:
+        reason: For a user's account, ``"provider_unavailable"`` when the
+            service is down, or ``"agnt5_unavailable"`` when AGNT5 is. ``None``
+            for a project credential.
+    """
+
+    def __init__(self, message: str, *, label: str = "", reason: Optional[str] = None) -> None:
         super().__init__(message, code="broker_unavailable", retryable=True, label=label)
+        self.reason = reason
 
 
 class BrokerTimeoutError(CredentialBrokerError):
@@ -251,10 +295,31 @@ class BrokerTimeoutError(CredentialBrokerError):
 
     The request may have reached the provider, so a write's outcome is
     unknown. Not retryable for that reason.
+
+    Attributes:
+        reason: For a user's account, as for ``BrokerUnavailableError``.
     """
 
-    def __init__(self, message: str, *, label: str = "") -> None:
+    def __init__(self, message: str, *, label: str = "", reason: Optional[str] = None) -> None:
         super().__init__(message, code="broker_timeout", label=label)
+        self.reason = reason
+
+
+class ConnectLinkError(CredentialBrokerError):
+    """A connect link can't be made. Not retryable.
+
+    Attributes:
+        reason: ``"provider_not_supported"`` for a provider AGNT5 doesn't have,
+            or one your users can't connect; ``"no_oauth_app"`` where the
+            project has no OAuth app for the provider; or
+            ``"return_to_not_allowed"`` for an address that isn't on one of
+            the environment's allowed redirect hosts. A newer runtime can
+            answer other reasons.
+    """
+
+    def __init__(self, message: str, *, reason: str) -> None:
+        super().__init__(message, code="CONNECT_LINK_REFUSED")
+        self.reason = reason
 
 
 class AutoDiscoveryError(ConfigurationError):
@@ -1185,10 +1250,29 @@ class _RecordedError(AGNT5Error):
     message, so the caller sees the error it saw the first time.
     """
 
-    def __init__(self, message: str, *, error_type: str = "") -> None:
+    def __init__(
+        self, message: str, *, error_type: str = "", account: Optional[dict[str, Any]] = None
+    ) -> None:
         super().__init__(message)
         # The class name of the error first raised.
         self.error_type = error_type
+        # What _account_failure said of it.
+        self.account = account or {}
+
+
+def _account_failure(error: BaseException) -> dict[str, Any]:
+    """Why a user's connected account couldn't be used, as a failed call's event
+    names it, or nothing for any other error."""
+    if isinstance(error, _RecordedError):
+        return dict(error.account)
+    if not isinstance(error, CredentialBrokerError) or isinstance(error, BrokerRefusedError):
+        return {}
+    failure = {
+        "reason": getattr(error, "reason", None),
+        "provider": getattr(error, "provider", None),
+        "missing_scopes": list(getattr(error, "missing_scopes", ())),
+    }
+    return {name: value for name, value in failure.items() if value} if failure["reason"] else {}
 
 
 class _RunFailedEarlierError(ActivationError):
@@ -1264,10 +1348,9 @@ def _fails_the_run(error: BaseException) -> bool:
     record and the agent's handling can't disagree.
     """
 
-    return (
-        isinstance(error, (ActivationError, ToolCannotPauseError, _RunFailedEarlierError))
-        or _is_checkpoint_failure(error)
-    )
+    return isinstance(
+        error, (ActivationError, ToolCannotPauseError, _RunFailedEarlierError)
+    ) or _is_checkpoint_failure(error)
 
 
 class NotImplementedError(AGNT5Error):

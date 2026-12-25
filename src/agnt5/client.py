@@ -15,6 +15,7 @@ from urllib.parse import quote, urljoin
 import httpx
 
 from ._agent_client import AgentProxy, AsyncAgentProxy
+from ._principal import AsyncPrincipalProxy, PrincipalProxy
 from .mappings import AsyncMappings, Mappings
 from .responses import (
     EvalResponse,
@@ -58,6 +59,22 @@ def _calling_run() -> tuple[Optional[str], Optional[str]]:
     return run_id, root_run_id
 
 
+def _with_run_lease(headers: Dict[str, str]) -> Dict[str, str]:
+    """Send the calling run's signed lease, so a run it starts acts for the
+    same user.
+
+    The parent's run id is only a claim, which anyone with the project's key
+    can make. A run that acts for nobody has no lease.
+    """
+    from ._connected_accounts import _run_lease
+
+    run_id, _ = _calling_run()
+    lease = _run_lease(run_id) if run_id else None
+    if lease and "x-agnt5-run-lease" not in {name.lower() for name in headers}:
+        headers["X-Agnt5-Run-Lease"] = lease
+    return headers
+
+
 def _with_calling_run(headers: Dict[str, str]) -> Dict[str, str]:
     """Name the run a call is made from, as the gateway reads it.
 
@@ -74,7 +91,7 @@ def _with_calling_run(headers: Dict[str, str]) -> Dict[str, str]:
         headers["X-Parent-Run-ID"] = run_id
     if root_run_id and "x-root-run-id" not in present:
         headers["X-Root-Run-ID"] = root_run_id
-    return headers
+    return _with_run_lease(headers)
 
 
 def _response_wait_ms(seconds: float) -> int:
@@ -1332,6 +1349,18 @@ class Client:
         """
         return AgentProxy(self, name)
 
+    def principal(self, user_id: str) -> PrincipalProxy:
+        """One of your users, by your own id for them (preview). Sends nothing.
+
+        ``connect_link(provider)`` makes a link where that person connects
+        their account at a provider, and ``accounts.list()`` lists the ones
+        they connected. Both need an API key with the ``accounts`` scope.
+
+        Raises:
+            ValueError: The user id is empty after trimming.
+        """
+        return PrincipalProxy(self, user_id)
+
     def session(self, session_type: str, key: str) -> "SessionProxy":
         """Get a proxy for a session entity (OpenAI/ADK-style API).
 
@@ -1479,6 +1508,7 @@ class Client:
             ),
             idempotency_key,
         )
+        _with_run_lease(headers)
         response = self._client.post(url, json=request_body, headers=headers, timeout=timeout)
         response.raise_for_status()
 
@@ -2701,6 +2731,11 @@ class AsyncClient:
         ``send`` on its handles is awaited."""
         return AsyncAgentProxy(self, name)
 
+    def principal(self, user_id: str) -> AsyncPrincipalProxy:
+        """One of your users (preview), as ``Client.principal``. Sends
+        nothing; the calls on its handles are awaited."""
+        return AsyncPrincipalProxy(self, user_id)
+
     async def stream(
         self,
         component: str,
@@ -3076,6 +3111,7 @@ class AsyncClient:
             ),
             idempotency_key,
         )
+        _with_run_lease(headers)
         response = await client.post(url, json=request_body, headers=headers, timeout=timeout)
         response.raise_for_status()
 

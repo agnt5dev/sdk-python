@@ -8,6 +8,7 @@ a real runtime would return for work the first attempt left behind.
 import asyncio
 import base64
 import copy
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -21,10 +22,20 @@ from agnt5.activation import (
     ActivationFailureReceipt,
     ActivationRecoveryPolicy,
     NativeActivationTransport,
+    _recorded_failure,
     activation_id,
 )
-from agnt5.agent import Agent, AgentContext, handoff
-from agnt5.exceptions import ActivationError, ActivationErrorCode, AgentInstanceError
+from agnt5.agent import Agent, AgentContext, ToolCallFailed, handoff
+from agnt5.exceptions import (
+    ActivationError,
+    ActivationErrorCode,
+    AgentInstanceError,
+    BrokerRefusedError,
+    BrokerUnavailableError,
+    ConnectedAccountRequiredError,
+    ConnectedAccountRevokedError,
+    _account_failure,
+)
 from agnt5.lm import GenerateRequest, GenerateResponse, LMClient, Message, TokenUsage
 from agnt5.tool import tool
 from agnt5.worker._executors import ExecutorMixin
@@ -321,6 +332,74 @@ async def test_a_model_call_keeps_a_recovery_policy_a_callback_set(hosted):
     assert not refused.success
     assert "UNKNOWN_OUTCOME" in refused.error_message
     assert hosted.counts["model"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error,account",
+    [
+        (
+            ConnectedAccountRequiredError(
+                "They need to connect it again.",
+                label="code",
+                provider="github",
+                owner="alice",
+                reason="permission_missing",
+                missing_scopes=["gist"],
+            ),
+            {"reason": "permission_missing", "provider": "github", "missing_scopes": ["gist"]},
+        ),
+        (
+            ConnectedAccountRevokedError("It was disconnected.", provider="github"),
+            {"reason": "revoked", "provider": "github"},
+        ),
+        (
+            BrokerUnavailableError("Try later.", reason="agnt5_unavailable"),
+            {"reason": "agnt5_unavailable"},
+        ),
+        (BrokerRefusedError("Not declared.", reason="path"), {}),
+        (ConnectedAccountRequiredError("Add a credential.", provider="github"), {}),
+        (ValueError("boom"), {}),
+    ],
+    ids=["a missing scope", "revoked", "an outage", "refused", "a project's credential", "another"],
+)
+async def test_a_failed_call_records_why_the_users_account_couldnt_be_used(hosted, error, account):
+    def run_tool(n):
+        raise error
+
+    hosted.plan.reply = lambda n: calls_tool(n, "act") if n == 1 else GenerateResponse(text="done")
+    hosted.plan.tool = run_tool
+    result = await hosted.attempt(hosted.build(), 0)
+    assert result.success, result.error_message
+
+    [recorded] = [
+        json.loads(state["error_data"])
+        for state in hosted.transport.activations.values()
+        if "error_data" in state
+    ]
+    assert recorded.get("account", {}) == account
+    # The person is named nowhere in it, and a replay says the same.
+    assert "alice" not in json.dumps(recorded)
+    decision = ActivationDecision(
+        kind=ActivationDecisionKind.UNKNOWN_OUTCOME,
+        activation_id="a",
+        attempt=1,
+        accepted_journal_offset=1,
+        error_code="TOOL",
+        error_data=json.dumps(recorded).encode(),
+    )
+    replayed = _recorded_failure(decision, "TOOL")
+    event = ToolCallFailed(
+        name="act",
+        correlation_id="c",
+        parent_correlation_id="p",
+        error_code=replayed.error_type,
+        error_message=str(replayed),
+        **_account_failure(replayed),
+    )
+    shown = event.to_dict()
+    names = ("reason", "provider", "missing_scopes")
+    assert {name: shown[name] for name in names if name in shown} == account
 
 
 @pytest.mark.asyncio

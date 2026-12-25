@@ -80,6 +80,27 @@ streaming events, batches, cancellation, workflow resume, chat, and evaluation.
 Configuration can be supplied explicitly or through `AGNT5_GATEWAY_URL`,
 `AGNT5_API_KEY`, and `AGNT5_DEPLOYMENT_ID`.
 
+## Connect a user's accounts (preview)
+
+Your backend can ask for a link where one of your users connects their own
+account at a provider, and list what they connected. Both calls need an API key
+with the `accounts` scope.
+
+```python
+from agnt5 import Client
+
+sam = Client().principal("u_sam")
+
+link = sam.connect_link("github", return_to="https://app.example.com/settings")
+# Send Sam to link.url. It is a secret for Sam alone, so don't log it.
+
+for account in sam.accounts.list():
+    print(account.provider, account.state, account.scopes)
+```
+
+`ConnectLinkError.reason` says why a link can't be made. Any other refusal is a
+`CredentialBrokerError` with a `code`. On `AsyncClient` the calls are awaited.
+
 ## Durable steps
 
 Use `@step` for an operation inside a durable workflow. Its handler starts

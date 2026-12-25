@@ -9,7 +9,20 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `client.principal(user_id)` (preview), on `Client` and `AsyncClient`, names one of your own users. `connect_link("github", return_to=...)` makes a one-time link where that person connects their account at a provider, and `accounts.list()` lists the accounts they connected, with each one's state and scopes and never a token. Both need an API key with the new `accounts` scope. The link's `url` is a secret for that person, so its `repr` leaves it out.
+- `client.principal(user_id).accounts.revoke(connected_account_id)` (preview) disconnects one of a person's accounts. AGNT5 stops using it within 30 seconds, deletes its copy of the token and asks the provider to revoke it. A key the person pasted keeps working at its provider until they delete it there. Revoking twice changes nothing, and an id the person has no account with raises `ConnectedAccountNotFoundError`.
+- `accounts.list()` (preview) says why an account can't be used: `reason`, such as `"access_removed"` or `"permission_missing"`, `reason_since` and `missing_scopes`. An account that lacks a scope one agent needs stays `"active"`, because it still works for the others.
+- `ConnectLinkError`, a `CredentialBrokerError` whose `reason` says why a link can't be made: `"provider_not_supported"`, `"no_oauth_app"` or `"return_to_not_allowed"`. Any other refusal of these calls raises `CredentialBrokerError`, with `code="scope_required"` for a key without the `accounts` scope.
 - `await ctx.now()` returns the run's current time in UTC and records it, so a replay reads the same time.
+- `ConnectedAccount(owner="principal")` (preview): the tools of an agent declared `per="user"` call GitHub, Linear, Resend or Slack through `ctx.http` as the user the run acts for, with the account that user connected. Your code never holds their token. A user who hasn't connected one raises `ConnectedAccountRequiredError` with `reason="not_connected"`. GitHub's `/user` can be called too.
+- `ConnectedAccount(scopes=[...])` (preview) names the access an agent needs at a user's own GitHub, Linear or Slack account. A request with an account that lacks one is refused before it is sent. Two agents that share a label must list the same scopes.
+- When a user's account can't be used, the error says why (preview). `ConnectedAccountRequiredError.reason` can also be `"access_removed"`, `"access_lost"`, `"permission_missing"` or `"setup_broken"`, and `missing_scopes` lists the missing access. `ConnectedAccountRevokedError` is raised for an account you disconnected. `BrokerUnavailableError` and `BrokerTimeoutError` have a `reason` that says whether the service or AGNT5 didn't answer. If a tool doesn't handle the error, the model reads the reason and one sentence about what would help.
+- A tool call that failed because a user's account can't be used has `reason`, `provider` and `missing_scopes` on its `ToolCallFailed` event, and Studio shows them on the call (preview).
+- A run that a user's agent starts with `Client` acts for the same user, so its tools can use that user's connected accounts too (preview).
+
+### Changed
+
+- Update the native worker to SDK Core 0.7.4. A run is named when it reads saved state, as it already was when writing it. A finished run's result is kept and sent again while the runtime can't take it, instead of being dropped after about 9 seconds and the run executed again. A run carries on when the worker's session expires, which happens once an hour.
 
 ## [0.19.2] - 2026-12-23
 
