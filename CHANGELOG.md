@@ -20,6 +20,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - A tool call that failed because a user's account can't be used has `reason`, `provider` and `missing_scopes` on its `ToolCallFailed` event, and Studio shows them on the call (preview).
 - A run that a user's agent starts with `Client` acts for the same user, so its tools can use that user's connected accounts too (preview).
 
+### Changed
+
+- Update the native worker to SDK Core 0.7.4. A run is named when it reads saved state, as it already was when writing it. A finished run's result is kept and sent again while the runtime can't take it, instead of being dropped after about 9 seconds and the run executed again. A run carries on when the worker's session expires, which happens once an hour.
+
 ## [0.19.2] - 2026-12-23
 
 ### Added
