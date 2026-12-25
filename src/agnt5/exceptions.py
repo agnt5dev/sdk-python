@@ -2,7 +2,7 @@
 
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional
 
 if TYPE_CHECKING:
     from ._approvals import ApprovalOutcome
@@ -198,9 +198,15 @@ class ConnectedAccountRequiredError(CredentialBrokerError):
         provider: The service, such as ``"whatsapp"``.
         owner: Whose account it is: ``"project"`` for the project's, and the
             user's id for a user's own.
-        reason: Why a user's account can't be used: ``"not_connected"``.
+        reason: Why a user's account can't be used: ``"not_connected"``;
+            ``"access_removed"`` when the service no longer accepts it;
+            ``"access_lost"`` when AGNT5 can no longer renew it;
+            ``"permission_missing"`` when it lacks a scope the agent declares;
+            or ``"setup_broken"`` when the project's OAuth app has to be fixed,
+            which the user can't do. Connecting helps with the first four.
             ``None`` for a project credential.
-        connect_url: Always ``None``. A project member adds a project's
+        missing_scopes: The scopes that are missing, when they are the reason.
+        connect_url: Deprecated, and always ``None``. A project member adds a project's
             credential in Studio, and a user's connect link reaches only your
             backend.
     """
@@ -214,12 +220,29 @@ class ConnectedAccountRequiredError(CredentialBrokerError):
         owner: str = "",
         connect_url: Optional[str] = None,
         reason: Optional[str] = None,
+        missing_scopes: Iterable[str] = (),
     ) -> None:
         super().__init__(message, code="connected_account_required", label=label)
+        self.missing_scopes = tuple(missing_scopes)
         self.provider = provider
         self.owner = owner
         self.reason = reason
         self.connect_url = connect_url
+
+
+class ConnectedAccountRevokedError(CredentialBrokerError):
+    """The user's connected account was disconnected, through your backend.
+    Nothing was sent. Not retryable.
+
+    Attributes:
+        provider: The service, such as ``"github"``.
+        reason: ``"revoked"``.
+    """
+
+    def __init__(self, message: str, *, label: str = "", provider: str = "") -> None:
+        super().__init__(message, code="connected_account_revoked", label=label)
+        self.provider = provider
+        self.reason = "revoked"
 
 
 class ConnectedAccountNotFoundError(CredentialBrokerError):
@@ -247,10 +270,17 @@ class BrokerRefusedError(CredentialBrokerError):
 
 class BrokerUnavailableError(CredentialBrokerError):
     """The credential broker can't be reached or can't answer now. Nothing was
-    sent to the provider. Retryable."""
+    sent to the provider. Retryable.
 
-    def __init__(self, message: str, *, label: str = "") -> None:
+    Attributes:
+        reason: For a user's account, ``"provider_unavailable"`` when the
+            service is down, or ``"agnt5_unavailable"`` when AGNT5 is. ``None``
+            for a project credential.
+    """
+
+    def __init__(self, message: str, *, label: str = "", reason: Optional[str] = None) -> None:
         super().__init__(message, code="broker_unavailable", retryable=True, label=label)
+        self.reason = reason
 
 
 class BrokerTimeoutError(CredentialBrokerError):
@@ -258,10 +288,14 @@ class BrokerTimeoutError(CredentialBrokerError):
 
     The request may have reached the provider, so a write's outcome is
     unknown. Not retryable for that reason.
+
+    Attributes:
+        reason: For a user's account, as for ``BrokerUnavailableError``.
     """
 
-    def __init__(self, message: str, *, label: str = "") -> None:
+    def __init__(self, message: str, *, label: str = "", reason: Optional[str] = None) -> None:
         super().__init__(message, code="broker_timeout", label=label)
+        self.reason = reason
 
 
 class AutoDiscoveryError(ConfigurationError):

@@ -8,7 +8,6 @@ import httpx
 import pytest
 
 import agnt5
-from agnt5 import _connected_accounts as accounts_module
 from agnt5 import (
     Agent,
     AgentRegistry,
@@ -19,11 +18,13 @@ from agnt5 import (
     ConnectedAccount,
     ConnectedAccountNotFoundError,
     ConnectedAccountRequiredError,
+    ConnectedAccountRevokedError,
     Context,
     CredentialBrokerError,
     Tool,
     tool,
 )
+from agnt5 import _connected_accounts as accounts_module
 from agnt5.worker import Worker
 
 BASE = "https://credentials.agnt5.test"
@@ -130,7 +131,7 @@ async def in_tool(use, label="whatsapp"):
         ([whatsapp(owner="principal")], 'owner="project"'),
         ([users_github(provider="notion")], 'owner="project"'),
         ([users_github(owner="anyone")], '"project" or "principal"'),
-        ([users_github(scopes=["repo"])], "doesn't check yet"),
+        ([users_github(provider="resend", scopes=["send"])], "static key"),
         ([whatsapp("")], "needs a label"),
         ([whatsapp("..")], "needs a label"),
         (whatsapp(), "must be a list"),
@@ -575,6 +576,56 @@ async def test_a_run_without_a_lease_still_asks_and_is_told_why(broker, leases):
         await as_user(lambda client: client.get("/user"))
     assert refused.value.reason == "lease"
     assert "x-agnt5-run-lease" not in broker.requests[0].headers
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "reason", "expected"),
+    [
+        (403, "connected_account_required", "not_connected", ConnectedAccountRequiredError),
+        (403, "connected_account_required", "access_removed", ConnectedAccountRequiredError),
+        (403, "connected_account_required", "access_lost", ConnectedAccountRequiredError),
+        (403, "connected_account_required", "permission_missing", ConnectedAccountRequiredError),
+        (403, "connected_account_required", "setup_broken", ConnectedAccountRequiredError),
+        (403, "connected_account_revoked", "revoked", ConnectedAccountRevokedError),
+        (503, "broker_unavailable", "provider_unavailable", BrokerUnavailableError),
+        (503, "broker_unavailable", "agnt5_unavailable", BrokerUnavailableError),
+        (504, "broker_timeout", "provider_unavailable", BrokerTimeoutError),
+    ],
+)
+async def test_every_reason_is_on_the_error_and_in_its_text(
+    broker, leases, status, code, reason, expected
+):
+    broker.refuses(status, code, reason=reason, provider="github", missing_scopes=["repo"])
+    with pytest.raises(expected) as refused:
+        await as_user(lambda client: client.get("/user"))
+    error = refused.value
+    assert (error.code, error.reason) == (code, reason)
+    # The model reads this text.
+    assert str(error) == f"{reason}: because {code}"
+    if expected is ConnectedAccountRequiredError:
+        assert error.missing_scopes == ("repo",)
+
+
+@pytest.mark.parametrize("failure", [httpx.ConnectError("no route"), httpx.ReadTimeout("slow")])
+async def test_a_broker_that_cannot_be_reached_is_agnt5s_fault(broker, leases, failure):
+    broker.answer = failure
+    with pytest.raises(CredentialBrokerError) as users:
+        await as_user(lambda client: client.get("/user"))
+    with pytest.raises(CredentialBrokerError) as projects:
+        await in_tool(lambda client: client.get(PATH))
+    assert (users.value.reason, projects.value.reason) == ("agnt5_unavailable", None)
+
+
+def test_scopes_are_registered_and_shared_by_a_label(monkeypatch):
+    monkeypatch.delenv("AGNT5_WORKER_MODE", raising=False)
+    first = make_agent("first", accounts=[users_github(scopes=["repo", "gist"])], per="user")
+    same = make_agent("same", accounts=[users_github(scopes=["gist", "repo"])], per="user")
+    worker = Worker(service_name="svc", agents=[first, same])
+    [declared] = json.loads(registered(worker)["first"].metadata["connected_accounts"])
+    assert declared["scopes"] == ["repo", "gist"]
+    other = make_agent("other", accounts=[users_github(scopes=["repo"])], per="user")
+    with pytest.raises(ConfigurationError, match="'first' and 'other'.*scopes"):
+        registered(Worker(service_name="svc", agents=[first, other]))
 
 
 async def test_a_user_who_never_connected_is_named_with_the_reason(broker, leases):

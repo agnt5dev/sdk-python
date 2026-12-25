@@ -25,6 +25,7 @@ from .exceptions import (
     ConfigurationError,
     ConnectedAccountNotFoundError,
     ConnectedAccountRequiredError,
+    ConnectedAccountRevokedError,
     CredentialBrokerError,
 )
 
@@ -34,6 +35,9 @@ _PUBLISHED_PROVIDERS = frozenset({"github", "linear", "notion", "resend", "slack
 
 # The services where a user can connect an account of their own.
 _CONNECTABLE_PROVIDERS = frozenset({"github", "linear", "resend", "slack"})
+
+# Of those, the ones where the user pastes a key, which has no scopes.
+_PASTED_KEY_PROVIDERS = frozenset({"resend"})
 
 # The broker serves model calls at /c/<provider> beside accounts at /c/<label>,
 # so an account can't take one of these names.
@@ -81,8 +85,11 @@ class ConnectedAccount:
             the same way.
         provider: The service, which fixes the host: ``"github"``, ``"linear"``,
             ``"notion"``, ``"resend"``, ``"slack"`` or ``"whatsapp"``.
-        scopes: The access an OAuth account needs. A service with a static key,
-            such as WhatsApp, has none.
+        scopes: The access the tools need at a user's own account, by the
+            service's names for it, such as ``["repo"]`` at GitHub. A user whose
+            account lacks one gets ``ConnectedAccountRequiredError``. The
+            project's OAuth app has to ask for them too. A service with a
+            static key, such as WhatsApp or Resend, has none.
         paths: The paths of the service's API the tools may call. Each covers
             itself and everything under it: ``"/v21.0/1055"`` covers
             ``/v21.0/1055/messages`` and not ``/v21.0/10556``.
@@ -172,14 +179,11 @@ def _check_account(agent: str, account: ConnectedAccount) -> None:
             f"{where} needs owner=\"project\": a user can't connect their own "
             f"{account.provider} account. They can at: {names}"
         )
-    if account.scopes and account.owner == "project":
+    if account.scopes and (
+        account.owner == "project" or account.provider in _PASTED_KEY_PROVIDERS
+    ):
         raise ConfigurationError(
             f"{where} lists scopes, but {account.provider} takes a static key, which has none"
-        )
-    if account.scopes:
-        raise ConfigurationError(
-            f"{where} lists scopes, which AGNT5 doesn't check yet. Leave them out: a user's "
-            "account has the scopes of the project's OAuth app"
         )
     if not account.paths:
         raise ConfigurationError(
@@ -215,7 +219,7 @@ def _with_nested(agents: Iterable[Any]) -> list[Any]:
 
 def check_deployment_accounts(agents: Iterable[Any]) -> None:
     """A label is the whole deployment's, so agents that share one must mean
-    the same account and paths by it. And a user's account needs a run that
+    the same account, scopes and paths by it. And a user's account needs a run that
     acts for a user, which only a ``per="user"`` agent's does, for itself and
     for the agents it reaches."""
     agents = list(agents)
@@ -234,15 +238,16 @@ def check_deployment_accounts(agents: Iterable[Any]) -> None:
     for agent in _with_nested(agents):
         for account in agent.accounts:
             seen_by, seen = first.setdefault(account.label, (agent.name, account))
-            if (seen.provider, seen.owner, set(seen.paths)) != (
+            if (seen.provider, seen.owner, set(seen.scopes), set(seen.paths)) != (
                 account.provider,
                 account.owner,
+                set(account.scopes),
                 set(account.paths),
             ):
                 raise ConfigurationError(
                     f"agents {seen_by!r} and {agent.name!r} declare the connected account "
                     f"{account.label!r} differently. A label is shared by the whole deployment: "
-                    "give both the same provider, owner and paths, or use two labels"
+                    "give both the same provider, owner, scopes and paths, or use two labels"
                 )
 
 
@@ -274,6 +279,7 @@ def accounts_metadata(agent: Any) -> dict[str, str]:
                     "provider": account.provider,
                     "owner": account.owner,
                     "paths": list(account.paths),
+                    **({"scopes": list(account.scopes)} if account.scopes else {}),
                 }
                 for account in accounts.values()
             ]
@@ -425,16 +431,22 @@ class BrokerClient:
                     f"The credential broker can't be reached for {self._label!r}. "
                     "Nothing was sent; try again",
                     label=self._label,
+                    reason=self._agnt5_unavailable(),
                 ) from error
             except httpx.TransportError as error:
                 raise BrokerTimeoutError(
                     f"No answer came for the request to {self._label!r}. It may have reached "
                     "the service, so check before sending a write again",
                     label=self._label,
+                    reason=self._agnt5_unavailable(),
                 ) from error
         return BrokerResponse(
             status=response.status_code, headers=response.headers, content=response.content
         )
+
+    def _agnt5_unavailable(self) -> Optional[str]:
+        """Why a user's account didn't answer when the broker itself didn't."""
+        return "agnt5_unavailable" if self._acts_as_user else None
 
     async def get(self, path: str, **kw: Any) -> BrokerResponse:
         """``request("GET", path, ...)``."""
@@ -475,6 +487,7 @@ class _BrokerTransport(httpx.AsyncBaseTransport):
                 f"This worker's credential for the credential broker isn't ready, so nothing was "
                 f"sent to {self._label!r}. Try again",
                 label=self._label,
+                reason="agnt5_unavailable" if self._acts_as_user else None,
             ) from error
         if access is None:
             raise _no_worker(self._label)
@@ -521,22 +534,30 @@ def _broker_error(code: str, body: bytes, label: str) -> CredentialBrokerError:
         message = str(error["message"])
     except (ValueError, KeyError, TypeError):
         error, message = {}, f"The credential broker refused the request to {label!r}: {code}"
+    reason = error.get("reason") or None
+    provider = error.get("provider") or ""
+    if reason and code != "broker_refused":
+        # The text is all the model reads when the tool doesn't handle this.
+        message = f"{reason}: {message}"
     if code == "connected_account_required":
         return ConnectedAccountRequiredError(
             message,
             label=label,
-            provider=error.get("provider") or "",
+            provider=provider,
             owner=error.get("owner") or "",
-            reason=error.get("reason") or None,
+            reason=reason,
+            missing_scopes=error.get("missing_scopes") or (),
         )
+    if code == "connected_account_revoked":
+        return ConnectedAccountRevokedError(message, label=label, provider=provider)
     if code == "connected_account_not_found":
         return ConnectedAccountNotFoundError(message, label=label)
     if code == "broker_refused":
-        return BrokerRefusedError(message, reason=error.get("reason") or "", label=label)
+        return BrokerRefusedError(message, reason=reason or "", label=label)
     if code == "broker_unavailable":
-        return BrokerUnavailableError(message, label=label)
+        return BrokerUnavailableError(message, label=label, reason=reason)
     if code == "broker_timeout":
-        return BrokerTimeoutError(message, label=label)
+        return BrokerTimeoutError(message, label=label, reason=reason)
     return CredentialBrokerError(
         message, code=code, retryable=error.get("retryable") is True, label=label
     )
