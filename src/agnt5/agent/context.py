@@ -1,11 +1,14 @@
 """Agent execution context with conversation state management."""
 
+import copy
 import logging
 import time
 import warnings
+import weakref
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from .._ids import generate_cid
+from .._telemetry import ContextLogger
 from ..context import Context
 from ..lm import Message
 
@@ -46,6 +49,11 @@ class AgentContext(Context):
             # Agent has access to workflow state via inherited context
         ```
     """
+
+    # Whether an agent is running on this context.
+    _agent_running = False
+    # What a child agent started beside others reads as its history.
+    _starting_history: Optional[List[Message]] = None
 
     def __init__(
         self,
@@ -173,6 +181,26 @@ class AgentContext(Context):
                 f"Agent '{agent_name}' using workflow storage mode "
                 f"(workflow entity: {self._workflow_entity.key})"
             )
+
+    def _for_nested_agent(self) -> "AgentContext":
+        """This context for an agent that runs inside the agent using it.
+
+        A running agent marks its place in the run, its sandbox and its
+        conversation on its context. Several nested agents can run at once,
+        so each marks its own copy. The counts that name records stay shared.
+        """
+
+        self.__dict__.setdefault("_eval_tool_fault_counts", {})
+        nested = copy.copy(self)
+        nested._agent_running = False
+        nested._starting_history = None
+        nested._agent_data = dict(getattr(self, "_agent_data", {}))
+        # Log lines name the correlation of the context they are bound to.
+        nested._logger = ContextLogger(
+            self._logger.logger,
+            {**self._logger.extra, "_agnt5_context_ref": weakref.ref(nested)},
+        )
+        return nested
 
     @property
     def timers(self) -> "_RunTimers":
@@ -442,7 +470,7 @@ class AgentContext(Context):
         if getattr(self, "_session_history_managed", False):
             return []
         if (self._trace_metadata or {}).get("durable_activation_v1") != "true":
-            return await self.get_conversation_history()
+            return await self._read_starting_history()
 
         from .._serialization import deserialize, serialize
         from ..activation import (
@@ -494,7 +522,7 @@ class AgentContext(Context):
         # receipt prevents session writes or model calls after an unknown outcome.
         messages, _receipt = await self._activation_client.run(
             request,
-            self.get_conversation_history,
+            self._read_starting_history,
             encode_output=serialize,
             decode_output=decode_history,
             latency_ms=lambda: int((time.monotonic() - started) * 1000),
@@ -506,6 +534,11 @@ class AgentContext(Context):
             failure_external_outcome_certainty="UNKNOWN",
         )
         return messages
+
+    async def _read_starting_history(self) -> List[Message]:
+        if self._starting_history is not None:
+            return list(self._starting_history)
+        return await self.get_conversation_history()
 
     async def get_conversation_history(self) -> List[Message]:
         """

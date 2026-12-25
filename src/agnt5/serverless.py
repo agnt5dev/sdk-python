@@ -404,6 +404,9 @@ class _WorkerlessFunctionContext(FunctionContext):
 class _WorkerlessAgentContext(AgentContext):
     """Agent context that keeps conversation state inside the invoke checkpoint."""
 
+    # Its reads of the clock and its pauses replay by position.
+    _workerless_replay = True
+
     def __init__(self, parent: WorkerlessContext, agent_name: str, session_id: str) -> None:
         super().__init__(
             run_id=parent.run_id,

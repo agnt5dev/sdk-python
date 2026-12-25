@@ -8,6 +8,7 @@ a real runtime would return for work the first attempt left behind.
 import asyncio
 import base64
 import copy
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -381,6 +382,263 @@ async def test_a_tool_result_that_was_not_recorded_fails_the_run(hosted):
     assert not response.success
     assert "UNKNOWN_OUTCOME" in response.error_message
     assert hosted.counts == {"model": 1, "tool": 1}
+
+
+def reply_with(*calls):
+    """A model reply that asks for ``(id, tool, arguments)`` calls."""
+    return GenerateResponse(
+        text="",
+        tool_calls=[
+            {"id": call_id, "name": name, "arguments": json.dumps(arguments)}
+            for call_id, name, arguments in calls
+        ],
+    )
+
+
+class Meeting:
+    """Calls that finish only once ``size`` of them run at the same time."""
+
+    def __init__(self, size):
+        self.size = size
+        self.arrived = 0
+        self.all_here = asyncio.Event()
+
+    async def join(self):
+        self.arrived += 1
+        if self.arrived >= self.size:
+            self.all_here.set()
+        await asyncio.wait_for(self.all_here.wait(), 1)
+
+
+def overlap_recorder(log):
+    async def record(name):
+        log.append(f"{name} start")
+        await asyncio.sleep(0.01)
+        log.append(f"{name} end")
+
+    return record
+
+
+@pytest.mark.asyncio
+async def test_a_replys_calls_run_together_and_reach_the_model_in_call_order(hosted):
+    meeting = Meeting(3)
+
+    @tool(name="look")
+    async def look(ctx, x: str) -> str:
+        """Look something up."""
+        await meeting.join()
+        # The last call finishes first.
+        await asyncio.sleep({"a": 0.03, "b": 0.02, "c": 0.0}[x])
+        return x
+
+    hosted.plan.reply = lambda n: (
+        reply_with(*((f"call-{x}", "look", {"x": x}) for x in "abc"))
+        if n == 1
+        else GenerateResponse(text="done")
+    )
+    result = await hosted.attempt(hosted.build(tools=[look]), 0)
+
+    assert result.success, result.error_message
+    assert tool_messages(hosted.model_inputs[-1]) == ['"a"', '"b"', '"c"']
+    assert [c["key"] for c in hosted.transport.completions if c["key"].startswith("tool:")] == [
+        "tool:look:call-c",
+        "tool:look:call-b",
+        "tool:look:call-a",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_replacement_worker_replays_finished_calls_and_runs_only_the_lost_one(hosted):
+    ran = []
+    recorded = asyncio.Event()
+    crash = True
+
+    @tool(name="look", recovery_policy="idempotent_retry")
+    async def look(ctx, x: str) -> str:
+        """Look something up."""
+        ran.append(x)
+        if x == "b" and crash:
+            await recorded.wait()
+            raise asyncio.CancelledError("worker died")
+        return x
+
+    complete = hosted.transport.complete
+
+    async def completing(**request):
+        receipt = await complete(**request)
+        if sum(c["key"].startswith("tool:") for c in hosted.transport.completions) == 2:
+            recorded.set()
+        return receipt
+
+    hosted.transport.complete = completing
+    hosted.plan.reply = lambda n: (
+        reply_with(*((f"call-{x}", "look", {"x": x}) for x in "abc"))
+        if n == 1
+        else GenerateResponse(text="done")
+    )
+    agent = hosted.build(tools=[look])
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(hosted.attempt(agent, 0), 2)
+    hosted.transport.expire_lease()
+    crash = False
+
+    recovered = await hosted.attempt(agent, 1)
+    assert recovered.success, recovered.error_message
+    assert ran == ["a", "b", "c", "b"]
+    assert tool_messages(hosted.model_inputs[-1]) == ['"a"', '"b"', '"c"']
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_fails_the_run_lets_the_others_finish_and_be_recorded(hosted):
+    @tool(name="act")
+    async def act(ctx, x: str) -> str:
+        """Do one thing."""
+        await asyncio.sleep(0.02 if x == "slow" else 0)
+        return x
+
+    hosted.plan.reply = lambda n: reply_with(
+        ("call-1", "act", {"x": "lost"}), ("call-2", "act", {"x": "slow"})
+    )
+    hosted.transport.fail_complete_of = "tool:act:call-1"
+    result = await hosted.attempt(hosted.build(tools=[act]), 0)
+
+    assert not result.success
+    assert hosted.counts["model"] == 1, "the model never hears of the lost result"
+    assert hosted.transport.status_of("tool:act:call-2") == "COMPLETED"
+
+
+@pytest.mark.asyncio
+async def test_one_call_failing_leaves_the_others_results(hosted):
+    meeting = Meeting(2)
+
+    @tool(name="look")
+    async def look(ctx, x: str) -> str:
+        """Look something up."""
+        await meeting.join()
+        if x == "a":
+            raise ValueError("no such page")
+        return x
+
+    hosted.plan.reply = lambda n: (
+        reply_with(("call-1", "look", {"x": "a"}), ("call-2", "look", {"x": "b"}))
+        if n == 1
+        else GenerateResponse(text="done")
+    )
+    result = await hosted.attempt(hosted.build(tools=[look]), 0)
+
+    assert result.success, result.error_message
+    assert tool_messages(hosted.model_inputs[-1]) == ["Error: no such page", '"b"']
+
+
+@pytest.mark.asyncio
+async def test_two_calls_to_one_agent_replay_their_own_answers(hosted, monkeypatch):
+    """The child records are numbered, so the numbers must follow call order."""
+    meeting = Meeting(2)
+    ran = []
+    seen = []
+
+    async def answer(self, message, context=None, history=None, prompt_context=None):
+        ran.append(message)
+        seen.append(context)
+        await meeting.join()
+        return type("Result", (), {
+            "output": f"about {message}", "tool_calls": [], "citations": [],
+        })()
+
+    specialist = Agent(name="specialist", model=MODEL, instructions="Answer")
+    monkeypatch.setattr(Agent, "run", answer)
+    ask = "ask_specialist"
+    hosted.plan.reply = lambda n: (
+        reply_with(("call-1", ask, {"message": "cats"}), ("call-2", ask, {"message": "dogs"}))
+        if n == 1
+        else GenerateResponse(text="done")
+    )
+    hosted.transport.crash_before_begin = f"model:{MODEL}:1"
+    begin = hosted.transport.begin
+    slow = "cats"
+
+    async def begin_out_of_order(request):
+        if request.stable_key.startswith("child:") and slow in str(request.input_data):
+            await asyncio.sleep(0.02)
+        return await begin(request)
+
+    hosted.transport.begin = begin_out_of_order
+    agent = hosted.build(tools=[specialist])
+
+    with pytest.raises(asyncio.CancelledError):
+        await hosted.attempt(agent, 0)
+    slow = "dogs"
+    hosted.transport.expire_lease()
+
+    recovered = await hosted.attempt(agent, 1)
+    assert recovered.success, recovered.error_message
+    assert sorted(ran) == ["cats", "dogs"], "neither ran a second time"
+    assert tool_messages(hosted.model_inputs[-1]) == ['"about cats"', '"about dogs"']
+    keys = {
+        deserialize(record["input"])["message"]: record["key"]
+        for record in hosted.transport.activations.values()
+        if record["key"].startswith("child:")
+    }
+    assert keys == {"cats": "child:specialist:0", "dogs": "child:specialist:1"}
+    assert seen[0] is not seen[1], "each child marks its own place in the run"
+
+
+@pytest.mark.asyncio
+async def test_before_tool_runs_in_call_order_before_the_calls_start(hosted):
+    log = []
+    record = overlap_recorder(log)
+
+    @tool(name="look")
+    async def look(ctx, x: str) -> str:
+        """Look something up."""
+        await record(x)
+        return x
+
+    async def before(callback):
+        # The first callback is the slowest: order can't come from timing.
+        await asyncio.sleep(0.01 if callback.arguments["x"] == "a" else 0)
+        log.append(f"before {callback.arguments['x']}")
+        return "blocked" if callback.arguments["x"] == "b" else None
+
+    hosted.plan.reply = lambda n: (
+        reply_with(*((f"call-{x}", "look", {"x": x}) for x in "abc"))
+        if n == 1
+        else GenerateResponse(text="done")
+    )
+    agent = hosted.build(tools=[look], before_tool_callback=before)
+    result = await hosted.attempt(agent, 0)
+
+    assert result.success, result.error_message
+    assert log == ["before a", "before b", "before c", "a start", "c start", "a end", "c end"]
+    assert tool_messages(hosted.model_inputs[-1]) == ['"a"', '"blocked"', '"c"']
+
+
+@pytest.mark.asyncio
+async def test_a_repeated_call_id_never_runs_beside_the_first(hosted):
+    running = 0
+    ran = []
+
+    @tool(name="look")
+    async def look(ctx, x: str) -> str:
+        """Look something up."""
+        nonlocal running
+        running += 1
+        assert running == 1
+        ran.append(x)
+        await asyncio.sleep(0.01)
+        running -= 1
+        return x
+
+    hosted.plan.reply = lambda n: (
+        reply_with(("same", "look", {"x": "a"}), ("same", "look", {"x": "a"}))
+        if n == 1
+        else GenerateResponse(text="done")
+    )
+    result = await hosted.attempt(hosted.build(tools=[look]), 0)
+
+    assert result.success, result.error_message
+    assert ran == ["a"], "the second call has the first one's record"
 
 
 @pytest.mark.asyncio

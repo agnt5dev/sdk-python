@@ -1,0 +1,234 @@
+"""Running the tool calls of one model reply together."""
+
+import asyncio
+import contextvars
+import time
+from collections import Counter
+from dataclasses import dataclass
+from typing import (
+    Any,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Optional,
+    Set,
+    Tuple,
+)
+
+from ..tool import tool_policy_decides
+
+
+@dataclass
+class ChildReservation:
+    """What a child agent started beside others would otherwise settle for
+    itself, in whichever order the children got there."""
+
+    agent: Any
+    #: The key of the child's record. Children of one name are numbered.
+    stable_key: Optional[str]
+    #: The conversation the child starts from. The children save theirs in the
+    #: same place, so one could read what another just wrote.
+    history: Optional[List[Any]] = None
+
+
+_reservation: contextvars.ContextVar[Optional[ChildReservation]] = contextvars.ContextVar(
+    "agnt5_child_reservation", default=None
+)
+
+
+def take_reservation(agent: Any) -> Optional[ChildReservation]:
+    """What was reserved for this run of ``agent``, once: an agent nested
+    inside it settles its own."""
+
+    reserved = _reservation.get()
+    if reserved is None or reserved.agent is not agent:
+        return None
+    _reservation.set(None)
+    return reserved
+
+
+@dataclass
+class ToolCallRun:
+    """One tool call of a reply, from its start to how it ended."""
+
+    index: int
+    call: Dict[str, Any]
+    tool: Any
+    correlation_id: str
+    emit_lifecycle: bool
+    started_at: float
+    #: Runs the tool. None when there is no tool to run or the call failed first.
+    start: Optional[Callable[[], Awaitable[Any]]] = None
+    #: What the tool is called with, or None when it is not.
+    arguments: Any = None
+    reservation: Optional[ChildReservation] = None
+    result: Any = None
+    error: Optional[BaseException] = None
+    duration_ms: int = 0
+
+    async def finish(self) -> None:
+        """Run the call and keep how it ended."""
+        try:
+            if self.start is not None and self.error is None:
+                if self.reservation is not None:
+                    _reservation.set(self.reservation)
+                self.result = await self.start()
+        except BaseException as error:
+            self.error = error
+        self.duration_ms = int((time.time() - self.started_at) * 1000)
+
+    @property
+    def hands_off(self) -> bool:
+        return isinstance(self.result, dict) and bool(self.result.get("_handoff"))
+
+
+def _replays_by_position(context: Any) -> bool:
+    """Whether a replay matches this run's work by the order it happened in.
+
+    Without a record for each tool call, what a tool does is counted along
+    with the rest of the run, so calls that overlap could swap places.
+    """
+
+    seen: Set[int] = set()
+    while context is not None and id(context) not in seen:
+        seen.add(id(context))
+        if getattr(context, "_worker", None) is not None or getattr(
+            context, "_workerless_replay", False
+        ):
+            return True
+        context = getattr(context, "parent_context", None)
+    return False
+
+
+def _agents_under(agent: Any, seen: Optional[Set[int]] = None) -> Iterator[Any]:
+    """``agent`` and every agent it can run."""
+
+    seen = set() if seen is None else seen
+    if id(agent) in seen:
+        return
+    seen.add(id(agent))
+    yield agent
+    for tool in agent.tools.values():
+        if tool.wrapped_agent is not None:
+            yield from _agents_under(tool.wrapped_agent, seen)
+    for handoff in agent.handoffs:
+        yield from _agents_under(handoff.agent, seen)
+
+
+def _agent_can_overlap(agent: Any) -> bool:
+    for nested in _agents_under(agent):
+        for tool in nested.tools.values():
+            if tool.waits_for_user or tool.confirmation:
+                return False  # Answers are matched to pauses by position.
+            if tool._runs_in_order and nested.sandbox is None:
+                return False  # It works in the workspace of the agent calling it.
+    return True
+
+
+def _sandboxes(tool: Any) -> Set[int]:
+    """The sandboxes a call to ``tool`` brings, each closed when its agent ends."""
+
+    if tool is None or tool.wrapped_agent is None:
+        return set()
+    return {
+        id(agent.sandbox)
+        for agent in _agents_under(tool.wrapped_agent)
+        if agent.sandbox is not None
+    }
+
+
+def _can_overlap(call: Dict[str, Any], tool: Any, context: Any, ids: Counter) -> bool:
+    if tool is None:
+        return True  # Only gives the model an error.
+    if tool.waits_for_user or tool._runs_in_order:
+        return False
+    metadata = getattr(context, "_trace_metadata", None) or {}
+    if metadata.get("agnt5.eval.tool_faults") or metadata.get("agnt5_eval_tool_faults"):
+        return False  # An eval places its faults by counting calls.
+    recorded = (
+        metadata.get("durable_activation_v1") == "true"
+        and getattr(context, "_activation_client", None) is not None
+    )
+    if not recorded and _replays_by_position(context):
+        return False
+    if tool.wrapped_agent is not None:
+        # The child agent has its own record. One that brings the caller's own
+        # sandbox works in the files the other calls use, then closes it.
+        return _agent_can_overlap(tool.wrapped_agent) and (
+            id(getattr(context, "sandbox", None)) not in _sandboxes(tool)
+        )
+    if not tool.durable or (tool.confirmation and not tool_policy_decides(tool, context)):
+        return False
+    # The id names the record, so two calls that share one share a record.
+    return not recorded or ids[call.get("id")] == 1
+
+
+def group_tool_calls(
+    calls: List[Dict[str, Any]], tools: Dict[str, Any], context: Any
+) -> List[List[Tuple[int, Dict[str, Any]]]]:
+    """Split a reply's calls into groups that run one after another.
+
+    The calls of a group run together. A call that must keep its place, such
+    as one that asks a person or hands off, is a group of its own, so the
+    calls before it have finished and those after it haven't started.
+    """
+
+    ids = Counter(call["id"] for call in calls if call.get("id"))
+    groups: List[List[Tuple[int, Dict[str, Any]]]] = []
+    # The sandboxes in use in the last group, or None if nothing may join it.
+    in_use: Optional[Set[int]] = None
+    for index, call in enumerate(calls):
+        tool = tools.get(call["name"])
+        sandboxes = _sandboxes(tool)
+        together = _can_overlap(call, tool, context, ids)
+        if together and in_use is not None and not (in_use & sandboxes):
+            groups[-1].append((index, call))
+            in_use |= sandboxes
+        else:
+            groups.append([(index, call)])
+            in_use = sandboxes if together else None
+    return groups
+
+
+async def finished_calls(
+    runs: List[ToolCallRun], *, in_order: bool
+) -> AsyncIterator[ToolCallRun]:
+    """Run the calls together and give each as it finishes, or, ``in_order``,
+    once it and every call before it has.
+
+    One call failing doesn't stop the others: a call cut short may have done
+    its work, and a retry of the run couldn't tell. Closing this stops them.
+    """
+
+    if len(runs) == 1:
+        await runs[0].finish()
+        yield runs[0]
+        return
+    tasks = {asyncio.create_task(run.finish()): run for run in runs}
+    # A handoff ends the run, so it comes after every other call.
+    handoffs: List[ToolCallRun] = []
+    try:
+        waiting = set(tasks)
+        while waiting:
+            if in_order:
+                next_task = next(task for task in tasks if task in waiting)
+                await asyncio.wait([next_task])
+                done = {next_task}
+            else:
+                done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+            waiting -= done
+            for run in sorted((tasks[task] for task in done), key=lambda run: run.index):
+                if run.hands_off:
+                    handoffs.append(run)
+                else:
+                    yield run
+        for run in sorted(handoffs, key=lambda run: run.index):
+            yield run
+    finally:
+        left = [task for task in tasks if not task.done()]
+        for task in left:
+            task.cancel()
+        await asyncio.gather(*left, return_exceptions=True)
