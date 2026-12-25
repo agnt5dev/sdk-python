@@ -3,6 +3,7 @@ answer keeps the id of the message it accepted."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import httpx
@@ -198,3 +199,30 @@ def test_a_call_from_a_users_run_carries_its_lease_and_no_other_call_does(monkey
         client.close()
     leases = [request.headers.get("X-Agnt5-Run-Lease") for request in seen]
     assert leases == ["signed-lease"] * 3 + [None] * 6
+
+
+def test_a_batch_from_a_users_run_carries_its_lease(monkeypatch) -> None:
+    """Quality: high. A batch's runs act for the user too, and only for theirs."""
+    from agnt5 import _connected_accounts
+    from agnt5.batch import BatchResult
+
+    monkeypatch.setattr(_connected_accounts, "_run_lease", {"run-1": "signed-lease"}.get)
+    monkeypatch.setattr(BatchResult, "from_dict", lambda body: body)
+    seen: list[httpx.Request] = []
+    client = _sync_client(seen)
+
+    async def async_batch() -> None:
+        async_client = AsyncClient("http://gateway.test")
+        async_client._client = httpx.AsyncClient(transport=httpx.MockTransport(_gateway(seen)))
+        await async_client.batch("add", [{}])
+        await async_client.close()
+
+    try:
+        for run_id in ("run-1", "run-2"):
+            with _InRun(run_id):
+                client.batch("add", [{}])
+                asyncio.run(async_batch())
+    finally:
+        client.close()
+    leases = [request.headers.get("X-Agnt5-Run-Lease") for request in seen]
+    assert leases == ["signed-lease"] * 2 + [None] * 2
