@@ -74,6 +74,15 @@ def _with_calling_run(headers: Dict[str, str]) -> Dict[str, str]:
         headers["X-Parent-Run-ID"] = run_id
     if root_run_id and "x-root-run-id" not in present:
         headers["X-Root-Run-ID"] = root_run_id
+    # The run's signed lease, so a run it starts acts for the same user. The
+    # header above is only a claim, which anyone with the project's key can
+    # make. A run that acts for nobody has none.
+    if run_id and "x-agnt5-run-lease" not in present:
+        from ._connected_accounts import _run_lease
+
+        lease = _run_lease(run_id)
+        if lease:
+            headers["X-Agnt5-Run-Lease"] = lease
     return headers
 
 

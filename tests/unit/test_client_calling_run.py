@@ -178,3 +178,23 @@ def test_a_per_user_agents_answer_keeps_its_message_id() -> None:
 
     plain = parse_run_response(json.loads(json.dumps(RUN_ANSWER)))
     assert plain.item_id is None
+
+
+def test_a_call_from_a_users_run_carries_its_lease_and_no_other_call_does(monkeypatch) -> None:
+    """Quality: high. Without the lease a child run acts for nobody, and one sent
+    from another run would make it act for somebody else."""
+    from agnt5 import _connected_accounts
+
+    monkeypatch.setattr(_connected_accounts, "_run_lease", {"run-1": "signed-lease"}.get)
+    seen: list[httpx.Request] = []
+    client = _sync_client(seen)
+    try:
+        with _InRun("run-1"):
+            _calls(client)
+        with _InRun("run-2"):
+            _calls(client)
+        _calls(client)
+    finally:
+        client.close()
+    leases = [request.headers.get("X-Agnt5-Run-Lease") for request in seen]
+    assert leases == ["signed-lease"] * 3 + [None] * 6
