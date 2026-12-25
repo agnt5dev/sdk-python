@@ -216,11 +216,18 @@ class ConnectedAccountRequiredError(CredentialBrokerError):
 
 
 class ConnectedAccountNotFoundError(CredentialBrokerError):
-    """The deployment declares no such connected account. Nothing was sent.
-    Not retryable."""
+    """There is no such connected account: the deployment declares none with the
+    label, or the person has none with the id. Nothing was sent. Not
+    retryable.
 
-    def __init__(self, message: str, *, label: str = "") -> None:
+    Attributes:
+        connected_account_id: The id that names no account, from a principal's
+            ``accounts``. Empty for a label.
+    """
+
+    def __init__(self, message: str, *, label: str = "", connected_account_id: str = "") -> None:
         super().__init__(message, code="connected_account_not_found", label=label)
+        self.connected_account_id = connected_account_id
 
 
 class BrokerRefusedError(CredentialBrokerError):
@@ -1281,10 +1288,9 @@ def _fails_the_run(error: BaseException) -> bool:
     record and the agent's handling can't disagree.
     """
 
-    return (
-        isinstance(error, (ActivationError, ToolCannotPauseError, _RunFailedEarlierError))
-        or _is_checkpoint_failure(error)
-    )
+    return isinstance(
+        error, (ActivationError, ToolCannotPauseError, _RunFailedEarlierError)
+    ) or _is_checkpoint_failure(error)
 
 
 class NotImplementedError(AGNT5Error):

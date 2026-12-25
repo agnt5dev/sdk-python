@@ -2,8 +2,8 @@
 
 ``client.principal(user_id)`` names one of your own users. ``connect_link``
 makes a link where that person connects their account at a provider, such as
-GitHub, and ``accounts`` lists the accounts they connected. Getting a handle
-sends nothing. Both calls need an API key with the ``accounts`` scope.
+GitHub, and ``accounts`` lists and revokes the accounts they connected. Getting
+a handle sends nothing. Every call needs an API key with the ``accounts`` scope.
 
 The sync and async handles share everything but the HTTP call: the request is
 built and the answer read in ``_PrincipalRequests``, so the two can't drift.
@@ -19,7 +19,11 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar
 import httpx
 
 from ._agent_client import _created_at, _error_body, _segment, _trimmed
-from .exceptions import ConnectLinkError, CredentialBrokerError
+from .exceptions import (
+    ConnectedAccountNotFoundError,
+    ConnectLinkError,
+    CredentialBrokerError,
+)
 
 if TYPE_CHECKING:
     from .client import AsyncClient, Client
@@ -111,9 +115,13 @@ def _refusal(response: httpx.Response, what: str) -> CredentialBrokerError:
             said or "The gateway refused to make the connect link",
             reason=str(body.get("reason") or ""),
         )
+    if code == "CONNECTED_ACCOUNT_NOT_FOUND":
+        return ConnectedAccountNotFoundError(
+            said or "This person has no connected account with that id"
+        )
     if code == "INSUFFICIENT_SCOPES":
         return CredentialBrokerError(
-            "This API key can't make connect links or list connected accounts. "
+            "This API key can't make connect links, or list or revoke connected accounts. "
             "Use a key with the `accounts` scope.",
             code="scope_required",
         )
@@ -142,6 +150,11 @@ def _read(response: httpx.Response, what: str, parse: Callable[[Any], _T]) -> _T
     raise CredentialBrokerError(
         f"The gateway's answer to {what} can't be read", code="invalid_response"
     )
+
+
+def _check_revoked(body: Any) -> None:
+    if body["state"] != "revoked":
+        raise ValueError("the account isn't revoked")
 
 
 class _PrincipalRequests:
@@ -174,6 +187,17 @@ class _PrincipalRequests:
     def _listed(self, response: httpx.Response) -> list[ConnectedAccountInfo]:
         return _read(response, "the list of connected accounts", _accounts)
 
+    def _revoke_request(self, connected_account_id: str) -> dict[str, Any]:
+        account = _segment(_trimmed(connected_account_id, "connected_account_id"))
+        return {"url": self._url(f"accounts/{account}"), "headers": self._headers()}
+
+    def _revoked(self, connected_account_id: str, response: httpx.Response) -> None:
+        try:
+            _read(response, "revoking the connected account", _check_revoked)
+        except ConnectedAccountNotFoundError as error:
+            error.connected_account_id = connected_account_id.strip()
+            raise
+
 
 class PrincipalAccounts(_PrincipalRequests):
     """The accounts a person connected, through ``Client`` (preview)."""
@@ -193,6 +217,26 @@ class PrincipalAccounts(_PrincipalRequests):
                 ``accounts`` scope. ``retryable`` for a 429 or a 5xx.
         """
         return self._listed(self._client._client.get(**self._list_request()))
+
+    def revoke(self, connected_account_id: str) -> None:
+        """Disconnect one of the person's accounts.
+
+        AGNT5 stops using the account within 30 seconds, in runs under way
+        too, deletes its copy of the token and asks the provider to revoke it.
+        A key the person pasted keeps working at its provider until they
+        delete it there. Revoking a revoked account changes nothing, and
+        connecting again makes a new account with a new id.
+
+        Args:
+            connected_account_id: The id, from ``list``.
+
+        Raises:
+            ConnectedAccountNotFoundError: The person has no connected account
+                with this id.
+            CredentialBrokerError: Any other refusal, as for ``list``.
+        """
+        request = self._revoke_request(connected_account_id)
+        self._revoked(connected_account_id, self._client._client.delete(**request))
 
 
 class PrincipalProxy(_PrincipalRequests):
@@ -235,6 +279,12 @@ class AsyncPrincipalAccounts(_PrincipalRequests):
         """The person's connected accounts, as ``PrincipalAccounts.list``."""
         http = await self._client._ensure_client()
         return self._listed(await http.get(**self._list_request()))
+
+    async def revoke(self, connected_account_id: str) -> None:
+        """Disconnect one of the person's accounts, as ``PrincipalAccounts.revoke``."""
+        http = await self._client._ensure_client()
+        request = self._revoke_request(connected_account_id)
+        self._revoked(connected_account_id, await http.delete(**request))
 
 
 class AsyncPrincipalProxy(_PrincipalRequests):

@@ -1,4 +1,4 @@
-"""The customer's backend asks for connect links and lists connected accounts
+"""The customer's backend asks for connect links, and lists and revokes accounts
 through ``client.principal(user_id)``, against a local gateway."""
 
 from __future__ import annotations
@@ -17,7 +17,12 @@ import pytest
 
 import agnt5
 from agnt5 import AsyncClient, Client, ConnectedAccountInfo, ConnectLink
-from agnt5.exceptions import AGNT5Error, ConnectLinkError, CredentialBrokerError
+from agnt5.exceptions import (
+    AGNT5Error,
+    ConnectedAccountNotFoundError,
+    ConnectLinkError,
+    CredentialBrokerError,
+)
 
 MODES = ["sync", "async"]
 KEY = "agnt5_sk_test"
@@ -43,6 +48,7 @@ RESEND = {
 PRINCIPAL_CALLS = [
     lambda principal: principal.connect_link("github"),
     lambda principal: principal.accounts.list(),
+    lambda principal: principal.accounts.revoke("account-1"),
 ]
 
 
@@ -64,7 +70,7 @@ class Gateway:
                 self.end_headers()
                 self.wfile.write(gateway.body)
 
-            do_GET = do_POST = answer  # noqa: N815
+            do_GET = do_POST = do_DELETE = answer  # noqa: N815
 
             def log_message(self, *args: Any) -> None:
                 pass
@@ -169,6 +175,43 @@ def test_list_returns_the_principals_accounts(mode, gateway):
     [(method, path, headers, _)] = gateway.requests
     assert (method, path) == ("GET", "/v1/principals/u_sam/accounts")
     assert headers["x-api-key"] == KEY
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_revoke_ends_one_account(mode, gateway):
+    gateway.answers(
+        200, {"connected_account_id": "a/b", "state": "revoked", "key_still_valid": True}
+    )
+    assert call(mode, gateway, lambda p: p.accounts.revoke(" a/b ")) is None
+    [(method, path, headers, sent)] = gateway.requests
+    assert (method, path, sent) == ("DELETE", "/v1/principals/u_sam/accounts/a%2Fb", b"")
+    assert headers["x-api-key"] == KEY
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_revoking_an_account_the_person_doesnt_have_raises_not_found(mode, gateway):
+    gateway.answers(404, {"error": "No such account.", "error_code": "CONNECTED_ACCOUNT_NOT_FOUND"})
+    with pytest.raises(ConnectedAccountNotFoundError, match="No such account") as refused:
+        call(mode, gateway, lambda p: p.accounts.revoke("someone-elses"))
+    assert refused.value.code == "connected_account_not_found"
+    assert refused.value.connected_account_id == "someone-elses"
+    assert not refused.value.retryable
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("body", [b"{", {}, {"state": "active"}, []])
+def test_an_answer_that_doesnt_say_revoked_raises(mode, gateway, body):
+    gateway.answers(200, body)
+    with pytest.raises(CredentialBrokerError) as refused:
+        call(mode, gateway, lambda p: p.accounts.revoke("account-1"))
+    assert refused.value.code == "invalid_response"
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_revoke_needs_an_id(mode, gateway):
+    with pytest.raises(ValueError):
+        call(mode, gateway, lambda p: p.accounts.revoke(" "))
+    assert gateway.requests == []
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -384,4 +427,4 @@ def test_the_handles_are_exported_and_typed_per_client():
     }
     assert names <= set(agnt5.__all__)
     for accounts in (sync.accounts, waiting.accounts):
-        assert not hasattr(accounts, "revoke") and not hasattr(accounts, "audit")
+        assert not hasattr(accounts, "audit")
