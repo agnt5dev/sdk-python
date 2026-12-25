@@ -7,10 +7,22 @@ import json
 import logging
 import secrets
 import time as _time
+from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, AsyncGenerator, Dict, List, Optional, Sequence, Tuple, Union
+from typing import (
+    Any,
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 from .. import lm
 from .._connected_accounts import ConnectedAccount, check_accounts
@@ -80,6 +92,13 @@ from ..lm.types import add_unique_citations, citations_from_dicts
 from ..state import is_durable_run
 from ..tool import Tool, ToolRegistry, _AgentCallbacks, require_agent_can_pause
 from ..types import TriggerSpec
+from ._tool_calls import (
+    ChildReservation,
+    ToolCallRun,
+    finished_calls,
+    group_tool_calls,
+    take_reservation,
+)
 from .agents_md import AgentsMdSource, load_agents_md, render_guidance
 from .context import AgentContext
 from .events import (
@@ -1121,27 +1140,24 @@ class Agent:
         """Run or replay this agent as one logical durable child."""
 
         self._admit_as_child(ctx)
-        metadata = getattr(ctx, "_trace_metadata", None) or {}
-        activation_client = getattr(ctx, "_activation_client", None)
-        if metadata.get("durable_activation_v1") != "true" or activation_client is None:
+        reserved = take_reservation(self)
+        run_ctx = ctx
+        if isinstance(ctx, AgentContext):
+            # The calling agent and its other children keep their own.
+            run_ctx = ctx._for_nested_agent()
+            if reserved is not None:
+                run_ctx._starting_history = reserved.history
+        stable_key = (
+            reserved.stable_key
+            if reserved is not None
+            else self._allocate_child_key(ctx, message, history)
+        )
+        if stable_key is None:
             with enclosing_frame(kind=ActivationKind.CHILD, step=f"child:{self.name}"):
-                result = await self.run(message, context=ctx, history=history)
+                result = await self.run(message, context=run_ctx, history=history)
             return _child_result(result)
 
-        if is_durable_run(metadata):
-            # Two children of one name run together can reach this in either
-            # order on a later attempt. With durable state, swapped keys
-            # would replay each other's changes, so the key names the input
-            # and counts only identical children.
-            input_hash = hashlib.sha256(
-                json.dumps(
-                    [self.name, message, serialize_to_str(history) if history else None],
-                    separators=(",", ":"),
-                ).encode("utf-8")
-            ).hexdigest()[:16]
-            stable_key = ctx.allocate_activation_key("child", f"{self.name}:{input_hash}")
-        else:
-            stable_key = ctx.allocate_activation_key("child", self.name)
+        activation_client = ctx._activation_client
         request = child_activation_request_from_context(
             ctx,
             child_name=self.name,
@@ -1171,17 +1187,17 @@ class Agent:
         async def execute() -> Dict[str, Any]:
             # The CHILD activation is this agent's agent.* record: the run loop
             # skips its own lifecycle events and parents iterations to it.
-            previous_managed = getattr(ctx, "_activation_managed_agent", None)
-            ctx._activation_managed_agent = self.name
+            previous_managed = getattr(run_ctx, "_activation_managed_agent", None)
+            run_ctx._activation_managed_agent = self.name
             original_parent = (
-                ctx.set_as_parent(admitted.activation_id) if admitted is not None else None
+                run_ctx.set_as_parent(admitted.activation_id) if admitted is not None else None
             )
             try:
-                result = await self.run(message, context=ctx, history=history)
+                result = await self.run(message, context=run_ctx, history=history)
             finally:
-                ctx._activation_managed_agent = previous_managed
+                run_ctx._activation_managed_agent = previous_managed
                 if original_parent is not None:
-                    ctx.restore_parent(original_parent)
+                    run_ctx.restore_parent(original_parent)
             return _child_result(result)
 
         try:
@@ -1206,6 +1222,63 @@ class Agent:
         finally:
             if activation_token is not None:
                 _reset_current_activation(activation_token)
+
+    def _allocate_child_key(
+        self, ctx: Context, message: str, history: Optional[List[Message]]
+    ) -> Optional[str]:
+        """The key of the record this agent gets as a child of ``ctx``'s run,
+        or None where children have no record."""
+
+        metadata = getattr(ctx, "_trace_metadata", None) or {}
+        if (
+            metadata.get("durable_activation_v1") != "true"
+            or getattr(ctx, "_activation_client", None) is None
+        ):
+            return None
+        if not is_durable_run(metadata):
+            return ctx.allocate_activation_key("child", self.name)
+        # Two children of one name run together can reach this in either
+        # order on a later attempt. With durable state, swapped keys
+        # would replay each other's changes, so the key names the input
+        # and counts only identical children.
+        input_hash = hashlib.sha256(
+            json.dumps(
+                [self.name, message, serialize_to_str(history) if history else None],
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()[:16]
+        return ctx.allocate_activation_key("child", f"{self.name}:{input_hash}")
+
+    async def _reserve_children(self, context: Context, runs: List[ToolCallRun]) -> None:
+        """Settle, in call order, what the child agents among ``runs`` would
+        settle for themselves in whichever order they started."""
+
+        children = [
+            run
+            for run in runs
+            if run.start is not None and run.tool is not None and run.tool.wrapped_agent is not None
+        ]
+        if not children:
+            return
+        history = None
+        if len(children) > 1 and isinstance(context, AgentContext):
+            try:
+                history = await context.get_conversation_history()
+            except Exception:
+                # Each child reads it again, and its error is that call's result.
+                self.logger.debug("Child agents will read their own history", exc_info=True)
+        for run in children:
+            child = run.tool.wrapped_agent
+            arguments = run.arguments
+            # A child the call can't start takes no key, as when it runs alone.
+            if not isinstance(arguments, dict) or set(arguments) != {"message"}:
+                continue
+            try:
+                child._admit_as_child(context)
+                key = child._allocate_child_key(context, arguments["message"], None)
+            except Exception:
+                continue
+            run.reservation = ChildReservation(child, key, history)
 
     def _admit_as_child(self, ctx: Context) -> None:
         """Refuse this agent as a child agent of ``ctx``'s run before it runs.
@@ -1492,12 +1565,17 @@ class Agent:
         has_value, value = self._callback_value(raw_result)
         return self._validate_model_response(value) if has_value else response
 
-    async def _invoke_tool_with_callbacks(
+    async def _prepare_tool_call(
         self,
         callback_context: ToolCallbackContext,
         display_parent_correlation_id: str = "",
-    ) -> Any:
-        """Run one tool call the model made, with the agent's tool callbacks.
+    ) -> Tuple[Callable[[], Awaitable[Any]], bool]:
+        """Run ``before_tool`` for one tool call the model made, and give what
+        runs the call, and whether that runs the tool itself.
+
+        Calls run together are all prepared first, one at a time in the order
+        the model made them: ``before_tool`` can make durable calls of its
+        own, which a replay matches by their order.
 
         ``before_tool`` runs before the call begins, so arguments it changes
         are the ones the person approves, the tool policy checks and the
@@ -1564,17 +1642,20 @@ class Agent:
         else:
             callbacks = None
 
-        # A durable tool, and any agent it hands off to, is shown under the
-        # iteration that called it.
-        with display_parent_scope(display_parent_correlation_id):
-            return await tool.invoke_with_stable_key(
-                callback_context.context,
-                callback_context.arguments,
-                stable_key=callback_context.tool_call_id or None,
-                tool_call_id=callback_context.tool_call_id or None,
-                iteration=callback_context.iteration,
-                _callbacks=callbacks,
-            )
+        async def start() -> Any:
+            # A durable tool, and any agent it hands off to, is shown under the
+            # iteration that called it.
+            with display_parent_scope(display_parent_correlation_id):
+                return await tool.invoke_with_stable_key(
+                    callback_context.context,
+                    callback_context.arguments,
+                    stable_key=callback_context.tool_call_id or None,
+                    tool_call_id=callback_context.tool_call_id or None,
+                    iteration=callback_context.iteration,
+                    _callbacks=callbacks,
+                )
+
+        return start, callbacks is None or callbacks.decided is None
 
     async def _run_core(
         self,
@@ -1623,7 +1704,9 @@ class Agent:
                 agent_name=self.name,
             )
         elif isinstance(context, AgentContext):
-            pass
+            if context._agent_running:
+                # A tool of the agent using this context runs this agent on it.
+                context = context._for_nested_agent()
         elif hasattr(context, '_workflow_entity'):
             entity_key, scope = self._detect_memory_scope(context)
             detected_session_id = entity_key.split(":", 1)[1] if ":" in entity_key else context.run_id
@@ -1643,6 +1726,8 @@ class Agent:
                 runtime_context=getattr(context, '_runtime_context', None),
                 trace_metadata=getattr(context, '_trace_metadata', None),
             )
+
+        context._agent_running = True
 
         if self.sandbox is not None:
             setattr(context, "sandbox", self.sandbox)
@@ -1950,180 +2035,273 @@ class Agent:
                         context._agent_data["_current_conversation"] = messages
 
                         # Execute tool calls
-                        tool_results = []
+                        tool_results: Dict[int, Dict[str, Any]] = {}
                         # Calls the platform holds for approval. The others in
                         # this response still run, so one wait names them all.
-                        pending_approvals: list = []
-                        for tool_idx, tool_call in enumerate(response_tool_calls):
-                            tool_name = tool_call["name"]
-                            tool_args_str = tool_call["arguments"]
-                            tool_call_id = tool_call.get("id")  # From LLM response
+                        pending_approvals: Dict[int, tuple] = {}
+                        for group in group_tool_calls(response_tool_calls, run_tools, context):
+                            # A group's calls run together. Each is announced and
+                            # prepared in the order the model made them.
+                            runs: List[ToolCallRun] = []
+                            for tool_idx, tool_call in group:
+                                tool_name = tool_call["name"]
+                                tool_args_str = tool_call["arguments"]
+                                tool_call_id = tool_call.get("id")  # From LLM response
 
-                            all_tool_calls.append({
-                                "name": tool_name,
-                                "arguments": tool_args_str,
-                                "iteration": iteration + 1,
-                                "id": tool_call_id,
-                            })
-
-                            # Yield tool call started event with unique content_index
-                            tool_correlation_id = f"tool-{secrets.token_hex(5)}"
-                            tool_start_time = _time.time()
-                            # A tool that runs through a TOOL activation is
-                            # journaled by the runtime; only yield to stream
-                            # consumers in that case.
-                            emit_tool_lifecycle = self._emits_tool_lifecycle(context, tool_name, run_tools)
-                            tool_started_event = ToolCallStarted(
-                                name=tool_name,
-                                correlation_id=tool_correlation_id,
-                                parent_correlation_id=iteration_correlation_id,
-                                tool_name=tool_name,
-                                tool_call_id=tool_call_id or "",
-                                input_data={"arguments": tool_args_str},
-                                index=tool_idx,
-                            )
-                            # Emit to platform for persistence
-                            self.logger.debug(f"Emitting ToolCallStarted: tool={tool_name}")
-                            if context and emit_tool_lifecycle:
-                                self.logger.debug(f"context.emit(ToolCallStarted) for {tool_name}")
-                                await context._emit_checkpoint_async(tool_started_event)
-                            yield tool_started_event
-                            sequence += 1
-
-                            try:
-                                tool_args = json.loads(tool_args_str)
-                                tool = run_tools.get(tool_name)
-
-                                if not tool:
-                                    result_text = f"Error: Tool '{tool_name}' not found"
-                                else:
-                                    result = await self._invoke_tool_with_callbacks(
-                                        ToolCallbackContext(
-                                            agent=self,
-                                            context=context,
-                                            iteration=iteration + 1,
-                                            tool_name=tool_name,
-                                            tool_call_id=tool_call_id or "",
-                                            tool_call=tool_call,
-                                            arguments=tool_args,
-                                            tool=tool,
-                                        ),
-                                        display_parent_correlation_id=iteration_correlation_id,
-                                    )
-
-                                    if isinstance(result, dict) and result.get("_handoff"):
-                                        if pending_approvals:
-                                            # An earlier call in this response waits
-                                            # for approval, so commit the wait (after
-                                            # the loop) instead of handing off. On
-                                            # resume the handoff's child replays.
-                                            break
-                                        self.logger.info(f"Handoff to '{result['to_agent']}'")
-                                        if isinstance(context, AgentContext):
-                                            await context.save_conversation_history(messages)
-
-                                        # Yield tool completed and final result
-                                        tool_duration_ms = int((_time.time() - tool_start_time) * 1000)
-                                        tool_completed_event = ToolCallCompleted(
-                                            name=tool_name,
-                                            correlation_id=tool_correlation_id,
-                                            parent_correlation_id=iteration_correlation_id,
-                                            tool_name=tool_name,
-                                            tool_call_id=tool_call_id or "",
-                                            output_data={"result": _serialize_tool_result(result["output"])},
-                                            duration_ms=tool_duration_ms,
-                                            index=tool_idx,
-                                        )
-                                        # Emit to platform for persistence
-                                        if context and emit_tool_lifecycle:
-                                            await context._emit_checkpoint_async(tool_completed_event)
-                                        yield tool_completed_event
-                                        sequence += 1
-
-                                        # Add output data to span for trace visibility
-                                        span.set_attribute("output.data", _serialize_span_data(result["output"]))
-
-                                        agent_result = AgentResult(
-                                            output=result["output"],
-                                            tool_calls=all_tool_calls + result.get("tool_calls", []),
-                                            context=context,
-                                            citations=_handoff_citations(all_citations, result),
-                                            handoff_to=result["to_agent"],
-                                            handoff_metadata=result,
-                                        )
-                                        agent_result = await self._run_after_agent_callback(
-                                            context,
-                                            user_message,
-                                            history,
-                                            prompt_context,
-                                            agent_result,
-                                        )
-
-                                        # A handoff ends this router iteration and
-                                        # agent just like a direct answer. Close both
-                                        # lifecycles after the delegated child and
-                                        # transfer tool have settled.
-                                        context.restore_parent(original_iteration_parent)
-                                        iteration_duration_ms = int(
-                                            (_time.time() - iteration_start_time) * 1000
-                                        )
-                                        if context:
-                                            await context._emit_checkpoint_async(AgentIterationCompleted(
-                                                name=self.name,
-                                                correlation_id=iteration_correlation_id,
-                                                parent_correlation_id=agent_correlation_id,
-                                                iteration=iteration + 1,
-                                                duration_ms=iteration_duration_ms,
-                                                has_tool_calls=True,
-                                                tool_calls_count=tool_idx + 1,
-                                                metadata={"name": self.name},
-                                            ))
-
-                                        context.restore_parent(original_agent_parent)
-                                        if context and not self._lifecycle_managed(context):
-                                            await context._emit_checkpoint_async(AgentCompleted(
-                                                name=self.name,
-                                                correlation_id=agent_correlation_id,
-                                                parent_correlation_id=context._parent_correlation_id,
-                                                iterations=iteration + 1,
-                                                tool_calls_count=len(all_tool_calls),
-                                                handoff_to=agent_result.handoff_to,
-                                                output_length=len(agent_result.output),
-                                                metadata={"name": self.name},
-                                            ))
-                                        yield agent_result
-                                        return
-
-                                    result_text = self._tool_result_text(tool_name, result, memory_run)
-
-                                tool_results.append({
-                                    "tool": tool_name,
-                                    "tool_call_id": tool_call_id,
-                                    "result": await self._model_result_text(
-                                        memory_run, tool_name, tool_call_id, result_text
-                                    ),
-                                    "error": None,
+                                all_tool_calls.append({
+                                    "name": tool_name,
+                                    "arguments": tool_args_str,
+                                    "iteration": iteration + 1,
+                                    "id": tool_call_id,
                                 })
 
-                                # Yield tool completed event
-                                tool_duration_ms = int((_time.time() - tool_start_time) * 1000)
-                                tool_completed_event = ToolCallCompleted(
+                                # Yield tool call started event with unique content_index
+                                tool_correlation_id = f"tool-{secrets.token_hex(5)}"
+                                # A tool that runs through a TOOL activation is
+                                # journaled by the runtime; only yield to stream
+                                # consumers in that case.
+                                emit_tool_lifecycle = self._emits_tool_lifecycle(context, tool_name, run_tools)
+                                tool_started_event = ToolCallStarted(
                                     name=tool_name,
                                     correlation_id=tool_correlation_id,
                                     parent_correlation_id=iteration_correlation_id,
                                     tool_name=tool_name,
                                     tool_call_id=tool_call_id or "",
-                                    output_data={"result": result_text},
-                                    duration_ms=tool_duration_ms,
+                                    input_data={"arguments": tool_args_str},
                                     index=tool_idx,
                                 )
                                 # Emit to platform for persistence
+                                self.logger.debug(f"Emitting ToolCallStarted: tool={tool_name}")
                                 if context and emit_tool_lifecycle:
-                                    await context._emit_checkpoint_async(tool_completed_event)
-                                yield tool_completed_event
+                                    self.logger.debug(f"context.emit(ToolCallStarted) for {tool_name}")
+                                    await context._emit_checkpoint_async(tool_started_event)
+                                yield tool_started_event
                                 sequence += 1
 
-                            except WaitingForUserInputException as e:
+                                call_run = ToolCallRun(
+                                    index=tool_idx,
+                                    call=tool_call,
+                                    tool=run_tools.get(tool_name),
+                                    correlation_id=tool_correlation_id,
+                                    emit_lifecycle=emit_tool_lifecycle,
+                                    started_at=_time.time(),
+                                )
+                                runs.append(call_run)
+                                try:
+                                    call_run.arguments = json.loads(tool_args_str)
+                                    if call_run.tool is None:
+                                        continue
+                                    callback_context = ToolCallbackContext(
+                                        agent=self,
+                                        context=context,
+                                        iteration=iteration + 1,
+                                        tool_name=tool_name,
+                                        tool_call_id=tool_call_id or "",
+                                        tool_call=tool_call,
+                                        arguments=call_run.arguments,
+                                        tool=call_run.tool,
+                                    )
+                                    call_run.start, runs_tool = await self._prepare_tool_call(
+                                        callback_context,
+                                        display_parent_correlation_id=iteration_correlation_id,
+                                    )
+                                    # before_tool may have replaced them.
+                                    call_run.arguments = (
+                                        callback_context.arguments if runs_tool else None
+                                    )
+                                except Exception as error:
+                                    call_run.error = error
+                                    if _fails_the_run(error):
+                                        break
+                                except _ApprovalPending as error:
+                                    call_run.error = error
+                                except WaitingForUserInputException as error:
+                                    # The calls after a pause wait for it, so
+                                    # only those before it run now.
+                                    call_run.error = error
+                                    break
+                            if len(runs) > 1:
+                                await self._reserve_children(context, runs)
+
+                            # Calls that stop the run, by index. The others
+                            # finish first: their work is done or under way,
+                            # and only a finished call is recorded.
+                            stopping: Dict[int, BaseException] = {}
+                            async with aclosing(
+                                # Memory saves large results in the order the
+                                # model made the calls, which a replay repeats.
+                                finished_calls(runs, in_order=memory_run is not None)
+                            ) as finished:
+                                async for call_run in finished:
+                                    tool_name = call_run.call["name"]
+                                    tool_call_id = call_run.call.get("id")
+                                    try:
+                                        if call_run.error is not None:
+                                            if not isinstance(call_run.error, (Exception, _ApprovalPending)):
+                                                stopping[call_run.index] = call_run.error
+                                                continue
+                                            raise call_run.error
+
+                                        if call_run.tool is None:
+                                            result_text = f"Error: Tool '{tool_name}' not found"
+                                        else:
+                                            result = call_run.result
+
+                                            if call_run.hands_off:
+                                                if pending_approvals or stopping:
+                                                    # An earlier call in this response waits
+                                                    # for approval, so commit the wait (after
+                                                    # the loop) instead of handing off. On
+                                                    # resume the handoff's child replays.
+                                                    break
+                                                self.logger.info(f"Handoff to '{result['to_agent']}'")
+                                                if isinstance(context, AgentContext):
+                                                    await context.save_conversation_history(messages)
+
+                                                # Yield tool completed and final result
+                                                tool_completed_event = ToolCallCompleted(
+                                                    name=tool_name,
+                                                    correlation_id=call_run.correlation_id,
+                                                    parent_correlation_id=iteration_correlation_id,
+                                                    tool_name=tool_name,
+                                                    tool_call_id=tool_call_id or "",
+                                                    output_data={"result": _serialize_tool_result(result["output"])},
+                                                    duration_ms=call_run.duration_ms,
+                                                    index=call_run.index,
+                                                )
+                                                # Emit to platform for persistence
+                                                if context and call_run.emit_lifecycle:
+                                                    await context._emit_checkpoint_async(tool_completed_event)
+                                                yield tool_completed_event
+                                                sequence += 1
+
+                                                # Add output data to span for trace visibility
+                                                span.set_attribute("output.data", _serialize_span_data(result["output"]))
+
+                                                agent_result = AgentResult(
+                                                    output=result["output"],
+                                                    tool_calls=all_tool_calls + result.get("tool_calls", []),
+                                                    context=context,
+                                                    citations=_handoff_citations(all_citations, result),
+                                                    handoff_to=result["to_agent"],
+                                                    handoff_metadata=result,
+                                                )
+                                                agent_result = await self._run_after_agent_callback(
+                                                    context,
+                                                    user_message,
+                                                    history,
+                                                    prompt_context,
+                                                    agent_result,
+                                                )
+
+                                                # A handoff ends this router iteration and
+                                                # agent just like a direct answer. Close both
+                                                # lifecycles after the delegated child and
+                                                # transfer tool have settled.
+                                                context.restore_parent(original_iteration_parent)
+                                                iteration_duration_ms = int(
+                                                    (_time.time() - iteration_start_time) * 1000
+                                                )
+                                                if context:
+                                                    await context._emit_checkpoint_async(AgentIterationCompleted(
+                                                        name=self.name,
+                                                        correlation_id=iteration_correlation_id,
+                                                        parent_correlation_id=agent_correlation_id,
+                                                        iteration=iteration + 1,
+                                                        duration_ms=iteration_duration_ms,
+                                                        has_tool_calls=True,
+                                                        tool_calls_count=call_run.index + 1,
+                                                        metadata={"name": self.name},
+                                                    ))
+
+                                                context.restore_parent(original_agent_parent)
+                                                if context and not self._lifecycle_managed(context):
+                                                    await context._emit_checkpoint_async(AgentCompleted(
+                                                        name=self.name,
+                                                        correlation_id=agent_correlation_id,
+                                                        parent_correlation_id=context._parent_correlation_id,
+                                                        iterations=iteration + 1,
+                                                        tool_calls_count=len(all_tool_calls),
+                                                        handoff_to=agent_result.handoff_to,
+                                                        output_length=len(agent_result.output),
+                                                        metadata={"name": self.name},
+                                                    ))
+                                                yield agent_result
+                                                return
+
+                                            result_text = self._tool_result_text(tool_name, result, memory_run)
+
+                                        tool_results[call_run.index] = {
+                                            "tool": tool_name,
+                                            "tool_call_id": tool_call_id,
+                                            "result": await self._model_result_text(
+                                                memory_run, tool_name, tool_call_id, result_text
+                                            ),
+                                            "error": None,
+                                        }
+
+                                        # Yield tool completed event
+                                        tool_completed_event = ToolCallCompleted(
+                                            name=tool_name,
+                                            correlation_id=call_run.correlation_id,
+                                            parent_correlation_id=iteration_correlation_id,
+                                            tool_name=tool_name,
+                                            tool_call_id=tool_call_id or "",
+                                            output_data={"result": result_text},
+                                            duration_ms=call_run.duration_ms,
+                                            index=call_run.index,
+                                        )
+                                        # Emit to platform for persistence
+                                        if context and call_run.emit_lifecycle:
+                                            await context._emit_checkpoint_async(tool_completed_event)
+                                        yield tool_completed_event
+                                        sequence += 1
+
+                                    except _ApprovalPending as pending:
+                                        pending_approvals[call_run.index] = pending.request_ids
+
+                                    except Exception as e:
+                                        if _fails_the_run(e):
+                                            stopping[call_run.index] = e
+                                            continue
+                                        self.logger.error(f"Tool execution error: {e}")
+                                        tool_results[call_run.index] = {
+                                            "tool": tool_name,
+                                            "tool_call_id": tool_call_id,
+                                            "result": None,
+                                            "error": str(e),
+                                        }
+                                        tool_failed_event = ToolCallFailed(
+                                            name=tool_name,
+                                            correlation_id=call_run.correlation_id,
+                                            parent_correlation_id=iteration_correlation_id,
+                                            tool_name=tool_name,
+                                            tool_call_id=tool_call_id or "",
+                                            # A replayed failure names the error first raised.
+                                            error_code=(
+                                                e.error_type
+                                                if isinstance(e, _RecordedError) and e.error_type
+                                                else type(e).__name__
+                                            ),
+                                            error_message=str(e),
+                                        )
+                                        # Emit to platform for persistence
+                                        if context and call_run.emit_lifecycle:
+                                            await context._emit_checkpoint_async(tool_failed_event)
+                                        yield tool_failed_event
+                                        sequence += 1
+
+                            if stopping:
+                                # A pause outranks a failure: the run comes back
+                                # to the failure once the pause is over.
+                                index = min(
+                                    stopping,
+                                    key=lambda i: (isinstance(stopping[i], Exception), i),
+                                )
+                                e = stopping[index]
+                                if not isinstance(e, WaitingForUserInputException):
+                                    raise e
+                                call_run = next(run for run in runs if run.index == index)
                                 self.logger.info(f"Agent pausing for user input at iteration {iteration}")
                                 messages_dict = [_message_to_dict(msg) for msg in messages]
                                 raise WaitingForUserInputException(
@@ -2141,64 +2319,41 @@ class Agent:
                                         "agent_name": self.name,
                                         "iteration": iteration,
                                         "messages": messages_dict,
-                                        "tool_results": tool_results,
+                                        "tool_results": [
+                                            result
+                                            for index, result in sorted(tool_results.items())
+                                            if index < call_run.index
+                                        ],
                                         "pending_tool_call": {
-                                            "id": tool_call_id,
-                                            "name": tool_call["name"],
-                                            "arguments": tool_call["arguments"],
-                                            "tool_call_index": response_tool_calls.index(tool_call),
+                                            "id": call_run.call.get("id"),
+                                            "name": call_run.call["name"],
+                                            "arguments": call_run.call["arguments"],
+                                            "tool_call_index": call_run.index,
                                         },
                                         "all_tool_calls": all_tool_calls,
                                         "all_citations": [c.to_dict() for c in all_citations],
                                         "model_config": self._model_config_snapshot(),
                                     },
                                 ) from e
-
-                            except _ApprovalPending as pending:
-                                pending_approvals.extend(pending.request_ids)
-
-                            except Exception as e:
-                                if _fails_the_run(e):
-                                    raise
-                                self.logger.error(f"Tool execution error: {e}")
-                                tool_results.append({
-                                    "tool": tool_name,
-                                    "tool_call_id": tool_call_id,
-                                    "result": None,
-                                    "error": str(e),
-                                })
-                                tool_failed_event = ToolCallFailed(
-                                    name=tool_name,
-                                    correlation_id=tool_correlation_id,
-                                    parent_correlation_id=iteration_correlation_id,
-                                    tool_name=tool_name,
-                                    tool_call_id=tool_call_id or "",
-                                    # A replayed failure names the error first raised.
-                                    error_code=(
-                                        e.error_type
-                                        if isinstance(e, _RecordedError) and e.error_type
-                                        else type(e).__name__
-                                    ),
-                                    error_message=str(e),
-                                )
-                                # Emit to platform for persistence
-                                if context and emit_tool_lifecycle:
-                                    await context._emit_checkpoint_async(tool_failed_event)
-                                yield tool_failed_event
-                                sequence += 1
+                            if pending_approvals and any(run.hands_off for run in runs):
+                                break
 
                         if pending_approvals:
                             # The worker commits the wait and ends this attempt;
                             # the run resumes, and replays to here, once every
                             # request is answered.
-                            raise _ApprovalPending(tuple(pending_approvals))
+                            raise _ApprovalPending(tuple(
+                                request_id
+                                for _, request_ids in sorted(pending_approvals.items())
+                                for request_id in request_ids
+                            ))
 
                         # Append one tool message per result, keyed by
                         # tool_call_id so OpenAI/Anthropic can map each result
                         # back to the assistant message's tool_use block.
                         # The Rust LM client (openai_common.rs:179) routes
                         # messages with tool_call_id to role="tool".
-                        for tr in tool_results:
+                        for _, tr in sorted(tool_results.items()):
                             tool_content = (
                                 tr["result"] if tr["error"] is None
                                 else f"Error: {tr['error']}"
@@ -2306,6 +2461,7 @@ class Agent:
             raise
         finally:
             context.restore_parent(original_agent_parent)
+            context._agent_running = False
             if self.sandbox is not None:
                 close = getattr(self.sandbox, "close", None)
                 if close is not None:

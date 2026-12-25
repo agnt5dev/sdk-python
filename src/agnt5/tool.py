@@ -437,6 +437,11 @@ class Tool:
     # every later pause would read the answer meant for the one before it.
     waits_for_user: bool = False
 
+    # An agent runs one reply's tool calls together. A tool that changes a
+    # workspace its other calls read, such as a sandbox's files, keeps its
+    # place instead: "write the file" then "run it" only works in that order.
+    _runs_in_order: bool = False
+
     def __init__(
         self,
         name: str,

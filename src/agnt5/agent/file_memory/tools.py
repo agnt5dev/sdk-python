@@ -217,7 +217,7 @@ def build_tools(roots: Sequence[str]) -> List[Tool]:
     async def memory_delete(ctx, path: str) -> str:
         return await files.delete(ctx, path)
 
-    return [
+    tools = [
         Tool(
             "memory_read",
             text.READ_DESCRIPTION,
@@ -281,3 +281,7 @@ def build_tools(roots: Sequence[str]) -> List[Tool]:
             input_schema=_schema({"path": _string(text.PATH_PARAMETER)}, ["path"]),
         ),
     ]
+    for memory_tool in tools:
+        # They share the same files.
+        memory_tool._runs_in_order = True
+    return tools
