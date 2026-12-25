@@ -26,6 +26,7 @@ from .exceptions import (
     ToolCannotPauseError,
     ToolPolicyError,
     UnpricedModelError,
+    _account_failure,
     _ApprovalPending,
     _fails_the_run,
     _is_checkpoint_failure,
@@ -2324,6 +2325,8 @@ def failure_error_data(error: BaseException) -> dict[str, Any]:
     data: dict[str, Any] = {"message": str(error), "type": type(error).__name__}
     if isinstance(error, _ModelInputError):
         data.update(error.error_data())
+    if account := _account_failure(error):
+        data["account"] = account
     return data
 
 
@@ -2509,7 +2512,12 @@ def _recorded_failure(decision: ActivationDecision, error_code: str) -> _Recorde
             error_code,
         )
         return None
-    return _RecordedError(data["message"], error_type=str(data.get("type") or ""))
+    account = data.get("account")
+    return _RecordedError(
+        data["message"],
+        error_type=str(data.get("type") or ""),
+        account=account if isinstance(account, dict) else None,
+    )
 
 
 def _decision_error(

@@ -52,6 +52,7 @@ from ..exceptions import (
     ExecutionError,
     MaxIterationsExceededError,
     WaitingForUserInputException,
+    _account_failure,
     _ApprovalPending,
     _fails_the_run,
     _failure_code,
@@ -2180,6 +2181,7 @@ class Agent:
                                         else type(e).__name__
                                     ),
                                     error_message=str(e),
+                                    **_account_failure(e),
                                 )
                                 # Emit to platform for persistence
                                 if context and emit_tool_lifecycle:

@@ -31,6 +31,7 @@ from ..agent.events import (
     ToolCallFailed,
     ToolCallStarted,
 )
+from ..exceptions import _account_failure
 from ._common import (
     ambient_context,
     build_lm_completed,
@@ -484,6 +485,7 @@ class CapturePlugin(BasePlugin):  # type: ignore[misc]
                 error_message=capture_error_message(error),
                 duration_ms=int((time.monotonic() - span.start) * 1000),
                 metadata=observed_metadata(SOURCE, span.name),
+                **_account_failure(error),
             ),
         )
         return None
