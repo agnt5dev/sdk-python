@@ -12,6 +12,7 @@ pytest.importorskip("google.adk")
 
 import agnt5.integrations as integrations  # noqa: E402
 from agnt5.context import Context, _current_context, set_current_context  # noqa: E402
+from agnt5.exceptions import ConnectedAccountRequiredError
 from agnt5.integrations import google_adk  # noqa: E402
 from agnt5.integrations.google_adk import CapturePlugin  # noqa: E402
 
@@ -252,6 +253,20 @@ async def test_tool_error(ctx, plugin):
     assert failed.event_type == "tool_call.failed"
     assert failed.error_code == "ValueError"
     assert failed.correlation_id == started.correlation_id
+
+
+async def test_a_tool_whose_users_account_cant_be_used_says_why(ctx, plugin):
+    tool = SimpleNamespace(name="search")
+    tool_cb = FakeToolContext()
+    await plugin.before_tool_callback(tool=tool, tool_args={}, tool_context=tool_cb)
+    await plugin.on_tool_error_callback(
+        tool=tool,
+        tool_args={},
+        tool_context=tool_cb,
+        error=ConnectedAccountRequiredError("m", provider="github", reason="access_removed"),
+    )
+    _, failed = ctx._emitter.events
+    assert (failed.reason, failed.provider, failed.missing_scopes) == ("access_removed", "github", None)
 
 
 async def test_tool_without_function_call_id_still_closes(ctx, plugin):

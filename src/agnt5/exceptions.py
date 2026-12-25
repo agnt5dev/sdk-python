@@ -1226,10 +1226,29 @@ class _RecordedError(AGNT5Error):
     message, so the caller sees the error it saw the first time.
     """
 
-    def __init__(self, message: str, *, error_type: str = "") -> None:
+    def __init__(
+        self, message: str, *, error_type: str = "", account: Optional[dict[str, Any]] = None
+    ) -> None:
         super().__init__(message)
         # The class name of the error first raised.
         self.error_type = error_type
+        # What _account_failure said of it.
+        self.account = account or {}
+
+
+def _account_failure(error: BaseException) -> dict[str, Any]:
+    """Why a user's connected account couldn't be used, as a failed call's event
+    names it, or nothing for any other error."""
+    if isinstance(error, _RecordedError):
+        return dict(error.account)
+    if not isinstance(error, CredentialBrokerError) or isinstance(error, BrokerRefusedError):
+        return {}
+    failure = {
+        "reason": getattr(error, "reason", None),
+        "provider": getattr(error, "provider", None),
+        "missing_scopes": list(getattr(error, "missing_scopes", ())),
+    }
+    return {name: value for name, value in failure.items() if value} if failure["reason"] else {}
 
 
 class _RunFailedEarlierError(ActivationError):
