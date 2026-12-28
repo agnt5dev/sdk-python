@@ -1289,3 +1289,82 @@ def test_a_redelivered_answer_is_saved_once():
     assert [event["step_name"] for event in entity.resume_step_events()] == [
         "user_response:run-1:0"
     ]
+
+
+class RememberingTransport(WorkflowActivationTransport):
+    """A runtime that answers a step that failed for good with that failure."""
+
+    def __init__(self):
+        super().__init__()
+        self.failed = {}
+
+    async def begin(self, request):
+        from dataclasses import replace
+
+        decision = await super().begin(request)
+        recorded = self.failed.get(decision.activation_id)
+        if recorded is None:
+            return decision
+        return replace(
+            decision,
+            kind=ActivationDecisionKind.UNKNOWN_OUTCOME,
+            fence_token=b"",
+            message=recorded["error_code"],
+            error_code=recorded["error_code"],
+            error_data=recorded["error_data"],
+        )
+
+    async def fail(self, **request):
+        assert not request["retryable"]
+        self.failed[request["activation_id"]] = request
+        return await super().fail(**request)
+
+
+class PaymentRefusedError(Exception):
+    pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("form", ["callable", "function"])
+async def test_a_steps_error_is_caught_again_when_the_workflow_is_replayed(form):
+    transport = RememberingTransport()
+    runs = []
+
+    async def charge(*_args):
+        runs.append(1)
+        raise PaymentRefusedError("card declined")
+
+    registered = function(name="charge")(charge) if form == "function" else None
+
+    async def workflow():
+        context, _, _ = activation_context(transport)
+        try:
+            if registered is not None:
+                await context.step(registered)
+            else:
+                await context.step("charge", charge)
+        except PaymentRefusedError as error:
+            return f"refused: {error}"
+
+    assert await workflow() == "refused: card declined"
+    assert await workflow() == "refused: card declined"
+    assert runs == [1]
+
+
+@pytest.mark.asyncio
+async def test_a_step_lost_with_its_worker_is_still_an_unknown_outcome():
+    transport = RememberingTransport()
+    context, _, _ = activation_context(transport)
+
+    async def charge():
+        raise PaymentRefusedError("card declined")
+
+    with pytest.raises(PaymentRefusedError):
+        await context.step("charge", charge)
+    for recorded in transport.failed.values():
+        recorded.update(error_code="WORKER_LOST", error_data=b"")
+
+    context, _, _ = activation_context(transport)
+    with pytest.raises(ActivationError) as caught:
+        await context.step("charge", charge)
+    assert caught.value.code is ActivationErrorCode.UNKNOWN_OUTCOME

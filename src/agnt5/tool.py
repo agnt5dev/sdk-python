@@ -1011,6 +1011,8 @@ def tool(
         recovery_policy: Interrupted-work policy. Ordinary tools default to
             ``unknown_outcome``; explicitly idempotent or nested durable tools
             may opt into ``idempotent_retry`` or ``durable_steps``.
+            A tool with either runs again when a run is replayed past a call
+            that failed, so that call can succeed the second time.
         durable: Whether this callable is itself a tool activation. Delegation
             adapters use a child activation instead.
         accounts: (Preview) Labels of the connected accounts the tool calls

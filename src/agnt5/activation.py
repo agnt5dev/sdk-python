@@ -1509,7 +1509,7 @@ class ActivationClient:
         the caller acts on the same error both times.
 
         ``failure_is_raised_again`` is for work that code can call and catch
-        the error of, such as a tool. A replay of a failure recorded as final
+        the error of, such as a tool or a step. A replay of a failure recorded as final
         raises the class of error the first run raised, so the caller's
         ``except`` catches it again. The record then names that class.
 
