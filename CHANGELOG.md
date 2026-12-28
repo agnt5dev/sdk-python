@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.20.1] - 2026-12-28
+
 ### Added
 
 - `ConnectedAccountNotOwnedError` (preview), a `CredentialBrokerError` raised when a request names, by its id, another connected account than the run's own. `connected_account_id` is the id it named.
@@ -23,6 +25,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - An error your workflow catches from `ctx.step` is caught again when the run is replayed, for example after a wait. The replay raised `ActivationError` (`UNKNOWN_OUTCOME`) instead, so the `except` missed it and the run failed. This covers a step whose tries are used up; it still isn't run again.
 - A request through `ctx.http` (preview) that can't be sent, such as one with a line break in a header, raises `CredentialBrokerError` with `code="invalid_request"` and says that nothing was sent. It raised `BrokerTimeoutError`, which says the service may have received it.
 - `params` of a `ctx.http` request (preview) are added to a query already in the path instead of replacing it.
+- Semantic memory works in a project whose model keys AGNT5 holds, from sdk-core 0.7.5: its embeddings go through AGNT5's credential broker, as model calls do. Before, it needed `OPENAI_API_KEY` in the worker and was off without it. A key in the environment is still used first.
 - Semantic memory that is turned on but can't be used, such as without an embedding key, logs one warning that says why. It was silent.
 
 ## [0.20.0] - 2026-12-25
