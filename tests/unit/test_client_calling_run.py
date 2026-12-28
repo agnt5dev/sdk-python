@@ -226,3 +226,38 @@ def test_a_batch_from_a_users_run_carries_its_lease(monkeypatch) -> None:
         client.close()
     leases = [request.headers.get("X-Agnt5-Run-Lease") for request in seen]
     assert leases == ["signed-lease"] * 2 + [None] * 2
+
+
+@pytest.mark.parametrize("kind", ["tool", "function", "scorer"])
+async def test_a_call_from_a_plain_def_handler_names_its_run_and_carries_the_lease(
+    monkeypatch, kind
+) -> None:
+    from agnt5 import _connected_accounts, scorer, tool
+    from agnt5.function import FunctionRegistry, function
+    from agnt5.scorer import ScorerRegistry
+
+    monkeypatch.setattr(_connected_accounts, "_run_lease", {"run-1": "signed-lease"}.get)
+    seen: list[httpx.Request] = []
+    client = _sync_client(seen)
+    name = f"plain_{kind}"
+
+    def starts_a_child(ctx):
+        client.run("child", {})
+
+    if kind == "tool":
+        handler = tool(name=name, durable=False)(starts_a_child).handler
+    elif kind == "function":
+        function(name=name)(starts_a_child)
+        handler = FunctionRegistry.get(name).handler
+    else:
+        scorer(name=name)(starts_a_child)
+        handler = ScorerRegistry.get(name).handler
+
+    try:
+        with _InRun("run-1"):
+            await handler(None)
+    finally:
+        client.close()
+    assert seen
+    for request in seen:
+        assert request.headers.get("X-Agnt5-Run-Lease") == "signed-lease", request.url

@@ -7,6 +7,23 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- `ConnectedAccountNotOwnedError` (preview), a `CredentialBrokerError` raised when a request names, by its id, another connected account than the run's own. `connected_account_id` is the id it named.
+- `BrokerUnavailableError` and `BrokerTimeoutError` have a `provider` (preview), as the other connected account errors do.
+
+### Changed
+
+- A connected account's `label` (preview) can't contain `/`, `\`, `?`, `#`, `%` or control characters. The agent that declares one is refused with a message that says so. Before, it registered and then every request was refused.
+
+### Fixed
+
+- A plain `def` tool, function or scorer that starts a run with `Client` names its own run as the parent and acts for the same user. Before, only an `async def` one did, so the new run couldn't use the user's connected accounts. `ctx.http` still needs an async tool.
+- An error your code catches from a tool it calls directly is caught again when the run is replayed. The replay raised `ActivationError` (`UNKNOWN_OUTCOME`) instead. Connected account errors come back with their `reason`, `provider`, `missing_scopes` and `retryable`, except that `owner` is empty for a user's account, which isn't recorded. Any other error comes back as its own class with its message; a field its constructor would have set is missing. Runs recorded by 0.20.0 are read too, where a class of your own comes back as an `AGNT5Error` with the same message.
+- A request through `ctx.http` (preview) that can't be sent, such as one with a line break in a header, raises `CredentialBrokerError` with `code="invalid_request"` and says that nothing was sent. It raised `BrokerTimeoutError`, which says the service may have received it.
+- `params` of a `ctx.http` request (preview) are added to a query already in the path instead of replacing it.
+- Semantic memory that is turned on but can't be used, such as without an embedding key, logs one warning that says why. It was silent.
+
 ## [0.20.0] - 2026-12-25
 
 ### Added

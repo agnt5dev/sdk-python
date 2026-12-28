@@ -260,6 +260,19 @@ class ConnectedAccountNotFoundError(CredentialBrokerError):
         self.connected_account_id = connected_account_id
 
 
+class ConnectedAccountNotOwnedError(CredentialBrokerError):
+    """The request names, by its id, a connected account other than the one the
+    label is for this run. Nothing was sent. Not retryable.
+
+    Attributes:
+        connected_account_id: The id the request named.
+    """
+
+    def __init__(self, message: str, *, label: str = "", connected_account_id: str = "") -> None:
+        super().__init__(message, code="connected_account_not_owned", label=label)
+        self.connected_account_id = connected_account_id
+
+
 class BrokerRefusedError(CredentialBrokerError):
     """The request isn't allowed, so nothing was sent. Not retryable.
 
@@ -283,11 +296,20 @@ class BrokerUnavailableError(CredentialBrokerError):
         reason: For a user's account, ``"provider_unavailable"`` when the
             service is down, or ``"agnt5_unavailable"`` when AGNT5 is. ``None``
             for a project credential.
+        provider: The service, such as ``"github"``.
     """
 
-    def __init__(self, message: str, *, label: str = "", reason: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        label: str = "",
+        reason: Optional[str] = None,
+        provider: str = "",
+    ) -> None:
         super().__init__(message, code="broker_unavailable", retryable=True, label=label)
         self.reason = reason
+        self.provider = provider
 
 
 class BrokerTimeoutError(CredentialBrokerError):
@@ -298,11 +320,20 @@ class BrokerTimeoutError(CredentialBrokerError):
 
     Attributes:
         reason: For a user's account, as for ``BrokerUnavailableError``.
+        provider: The service, such as ``"github"``.
     """
 
-    def __init__(self, message: str, *, label: str = "", reason: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        label: str = "",
+        reason: Optional[str] = None,
+        provider: str = "",
+    ) -> None:
         super().__init__(message, code="broker_timeout", label=label)
         self.reason = reason
+        self.provider = provider
 
 
 class ConnectLinkError(CredentialBrokerError):
@@ -1309,10 +1340,10 @@ class _RunFailedEarlierError(ActivationError):
 
 def _failure_code(error: BaseException) -> str:
     """The code a failed run or call reports for ``error``: its class name,
-    or for a replayed run failure the class of the error it first failed
-    with, so both attempts of one failure report the same code."""
+    or for a replayed failure the class of the error it first failed with, so
+    both attempts of one failure report the same code."""
 
-    if isinstance(error, _RunFailedEarlierError) and error.error_type:
+    if isinstance(error, (_RunFailedEarlierError, _RecordedError)) and error.error_type:
         return error.error_type
     return type(error).__name__
 
