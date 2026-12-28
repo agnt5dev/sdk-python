@@ -273,10 +273,9 @@ impl EntityStateManager {
         // Build request message
         let request = RuntimeServiceRequest {
             request_id: request_id.clone(),
+            // Named so the runtime takes the environment from the run.
             run_id,
             session_id: String::new(), // Not needed for entity operations
-            // Named so the runtime takes the environment from the run.
-            run_id: request_route_id.to_string(),
             operation: Some(operation),
         };
 

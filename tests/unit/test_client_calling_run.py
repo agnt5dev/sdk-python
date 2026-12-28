@@ -100,6 +100,28 @@ def test_a_batchs_own_parent_wins() -> None:
         assert "run-9" in request.content.decode()
 
 
+def test_a_batch_items_own_parent_leaves_the_others_the_calling_run() -> None:
+    seen: list[httpx.Request] = []
+    client = _sync_client(seen)
+    kept = BatchItemInput(input={}, metadata={"tag": "a"})
+    try:
+        with _InRun("run-1", "run-0"):
+            client.batch(
+                "support",
+                [BatchItemInput(input={}, metadata={"parent_run_id": "run-9"}), kept, {}],
+            )
+    finally:
+        client.close()
+    assert "X-Parent-Run-ID" not in seen[0].headers
+    calling = {"parent_run_id": "run-1", "root_run_id": "run-0"}
+    assert [item.get("metadata") for item in json.loads(seen[0].content)["items"]] == [
+        {"parent_run_id": "run-9"},
+        {"tag": "a", **calling},
+        calling,
+    ]
+    assert kept.metadata == {"tag": "a"}
+
+
 def test_a_run_with_no_known_root_is_its_own_root() -> None:
     seen: list[httpx.Request] = []
     client = _sync_client(seen)
