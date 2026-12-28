@@ -497,6 +497,7 @@ async def run_durable_step(
             failure_retryable=max_attempts > 1,
             max_attempts=max_attempts,
             retry_delay=retry_delay if retry_policy is not None else None,
+            failure_is_raised_again=True,
             step_writes=_step_writes(context),
         )
     finally:
