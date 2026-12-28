@@ -94,6 +94,19 @@ def _with_calling_run(headers: Dict[str, str]) -> Dict[str, str]:
     return _with_run_lease(headers)
 
 
+def _with_batch_calling_run(
+    headers: Dict[str, str],
+    metadata: Optional[Dict[str, str]],
+    items: List[Dict[str, Any]],
+) -> Dict[str, str]:
+    """Name the calling run on a batch, unless the caller named a parent in the
+    batch's or an item's metadata: a header would win over all of them."""
+    named = [metadata or {}, *(item.get("metadata") or {} for item in items)]
+    if any(own.get("parent_run_id") for own in named):
+        return _with_run_lease(headers)
+    return _with_calling_run(headers)
+
+
 def _response_wait_ms(seconds: float) -> int:
     import math
 
@@ -1508,7 +1521,7 @@ class Client:
             ),
             idempotency_key,
         )
-        _with_run_lease(headers)
+        _with_batch_calling_run(headers, metadata, batch_items)
         response = self._client.post(url, json=request_body, headers=headers, timeout=timeout)
         response.raise_for_status()
 
@@ -3111,7 +3124,7 @@ class AsyncClient:
             ),
             idempotency_key,
         )
-        _with_run_lease(headers)
+        _with_batch_calling_run(headers, metadata, batch_items)
         response = await client.post(url, json=request_body, headers=headers, timeout=timeout)
         response.raise_for_status()
 

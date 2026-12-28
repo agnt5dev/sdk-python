@@ -10,12 +10,14 @@ import httpx
 import pytest
 
 from agnt5._telemetry import run_scope
+from agnt5.batch import BatchItemInput
 from agnt5.client import AsyncClient, Client
 from agnt5.context import Context, _current_context, set_current_context
 from agnt5.responses import RunStatus, parse_run_response
 
 RUN_ANSWER = {"run_id": "run-2", "status": "completed", "output": "ok"}
 SUBMIT_ANSWER = {"run_id": "run-2", "status": "queued"}
+BATCH_ANSWER = {"batch_id": "batch-1", "status": "queued", "run_ids": ["run-2"]}
 STREAM_BODY = 'event: run.completed\nid: done\ndata: {"output_data": "ok"}\n\n'
 
 
@@ -25,6 +27,8 @@ def _gateway(seen: list[httpx.Request]):
         path = request.url.path
         if path.endswith("/submit"):
             return httpx.Response(202, json=SUBMIT_ANSWER)
+        if path.endswith("/batch"):
+            return httpx.Response(202, json=BATCH_ANSWER)
         if path.endswith("/stream"):
             return httpx.Response(
                 200, text=STREAM_BODY, headers={"content-type": "text/event-stream"}
@@ -45,6 +49,7 @@ def _calls(client: Client) -> None:
     client.run("support", {"message": "hi"}, component_type="agent")
     client.submit("support", {"message": "hi"}, component_type="agent")
     list(client.stream_events("support", {"message": "hi"}, component_type="agent"))
+    client.batch("support", [{"message": "hi"}])
 
 
 class _InRun:
@@ -74,10 +79,25 @@ def test_a_call_from_inside_a_run_names_the_run_and_its_root() -> None:
             _calls(client)
     finally:
         client.close()
-    assert len(seen) == 3
+    assert len(seen) == 4
     for request in seen:
         assert request.headers["X-Parent-Run-ID"] == "run-1", request.url
         assert request.headers["X-Root-Run-ID"] == "run-0", request.url
+
+
+def test_a_batchs_own_parent_wins() -> None:
+    seen: list[httpx.Request] = []
+    client = _sync_client(seen)
+    named = {"parent_run_id": "run-9"}
+    try:
+        with _InRun("run-1"):
+            client.batch("support", [{"message": "hi"}], metadata=named)
+            client.batch("support", [{}, BatchItemInput(input={}, metadata=named)])
+    finally:
+        client.close()
+    for request in seen:
+        assert "X-Parent-Run-ID" not in request.headers
+        assert "run-9" in request.content.decode()
 
 
 def test_a_run_with_no_known_root_is_its_own_root() -> None:
@@ -198,7 +218,7 @@ def test_a_call_from_a_users_run_carries_its_lease_and_no_other_call_does(monkey
     finally:
         client.close()
     leases = [request.headers.get("X-Agnt5-Run-Lease") for request in seen]
-    assert leases == ["signed-lease"] * 3 + [None] * 6
+    assert leases == ["signed-lease"] * 4 + [None] * 8
 
 
 def test_a_batch_from_a_users_run_carries_its_lease(monkeypatch) -> None:
