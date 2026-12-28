@@ -24,6 +24,7 @@ from agnt5.activation import (
     NativeActivationTransport,
     _recorded_failure,
     activation_id,
+    failure_error_data,
 )
 from agnt5.agent import Agent, AgentContext, ToolCallFailed, handoff
 from agnt5.exceptions import (
@@ -31,10 +32,14 @@ from agnt5.exceptions import (
     ActivationErrorCode,
     AgentInstanceError,
     BrokerRefusedError,
+    BrokerTimeoutError,
     BrokerUnavailableError,
     ConnectedAccountRequiredError,
     ConnectedAccountRevokedError,
+    CredentialBrokerError,
+    ToolPolicyError,
     _account_failure,
+    _failure_code,
 )
 from agnt5.lm import GenerateRequest, GenerateResponse, LMClient, Message, TokenUsage
 from agnt5.tool import tool
@@ -1391,3 +1396,157 @@ async def test_a_recorded_tool_error_that_cannot_be_read_back_is_logged(hosted, 
 
     assert not recovered.success
     assert "could not be read back" in caplog.text
+
+
+class OrderRefusedError(Exception):
+    """An error of the application's own, whose text isn't what it was given."""
+
+    def __init__(self, order):
+        super().__init__(f"order {order} was refused")
+        self.order = order
+
+
+def _seen(error):
+    """What code that catches a broker's error can read on it, except whose
+    account it was, which the record leaves out."""
+    return {name: value for name, value in vars(error).items() if name != "owner"}
+
+
+async def _caught_twice(hosted, first_error, *, edit_record=None):
+    """What a caller catches from a direct tool call, on the first attempt and
+    on a replay by another worker."""
+
+    transport = hosted.transport
+    calls = []
+
+    @tool(name="act")
+    async def act(ctx) -> str:
+        calls.append(1)
+        raise first_error
+
+    caught = []
+    for number in (0, 1):
+        ctx = AgentContext(
+            run_id="run-fixture",
+            agent_name="assistant",
+            session_id="session",
+            state_manager=_SessionState(),
+            trace_metadata=_metadata(number),
+        )
+        ctx._activation_client = ActivationClient(transport)
+        with pytest.raises(Exception) as raised:
+            await act(ctx)
+        caught.append(raised.value)
+        if edit_record is not None and number == 0:
+            for state in transport.activations.values():
+                state["error_data"] = json.dumps(
+                    edit_record(json.loads(state["error_data"]))
+                ).encode()
+    assert calls == [1]
+    return caught
+
+
+BROKER_ERRORS = [
+    ConnectedAccountRequiredError(
+        "Connect it again.",
+        label="code",
+        provider="github",
+        owner="alice",
+        reason="permission_missing",
+        missing_scopes=["gist"],
+    ),
+    ConnectedAccountRevokedError("It was disconnected.", label="code", provider="github"),
+    BrokerRefusedError("Not declared.", reason="not_declared", label="code"),
+    BrokerUnavailableError("Try later.", reason="provider_unavailable", label="code"),
+    BrokerTimeoutError("No answer.", label="code"),
+    CredentialBrokerError("Slow down.", code="rate_limited", retryable=True, label="code"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", BROKER_ERRORS, ids=lambda error: type(error).__name__)
+async def test_a_replay_raises_the_brokers_error_a_direct_call_raised(hosted, error):
+    first, second = await _caught_twice(hosted, error)
+    assert first is error
+    assert type(second) is type(error)
+    assert str(second) == str(error)
+    assert _seen(second) == _seen(error)
+    [state] = hosted.transport.activations.values()
+    assert b"alice" not in state["error_data"]
+
+
+@pytest.mark.asyncio
+async def test_a_projects_account_is_still_the_projects_on_replay(hosted):
+    error = ConnectedAccountRequiredError("Add it.", provider="whatsapp", owner="project")
+    _, second = await _caught_twice(hosted, error)
+    assert second.owner == "project"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", BROKER_ERRORS, ids=lambda error: type(error).__name__)
+async def test_a_replay_reads_a_brokers_error_recorded_by_0_20_0(hosted, error):
+    def as_before(data):
+        return {name: data[name] for name in ("message", "type", "account") if name in data}
+
+    _, second = await _caught_twice(hosted, error, edit_record=as_before)
+    assert type(second) is type(error)
+    assert str(second) == str(error)
+    if type(error) is not CredentialBrokerError:
+        # The base class's code and retryability weren't recorded.
+        assert (second.code, second.retryable) == (error.code, error.retryable)
+    if _account_failure(error):
+        assert _account_failure(second) == _account_failure(error)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [ValueError("boom"), KeyError("order"), TimeoutError(), OrderRefusedError(7)],
+    ids=lambda error: type(error).__name__,
+)
+async def test_a_replay_raises_the_same_class_a_direct_call_raised(hosted, error):
+    _, second = await _caught_twice(hosted, error)
+    assert type(second) is type(error)
+    assert str(second) == str(error)
+    # A field the record doesn't hold is missing, never a guess.
+    assert not hasattr(second, "order")
+
+
+@pytest.mark.asyncio
+async def test_a_replayed_policy_refusal_keeps_the_calls_result(hosted):
+    error = ToolPolicyError("Refused.", code="denied", tool="act", result={"error": "denied"})
+    _, second = await _caught_twice(hosted, error)
+    assert type(second) is ToolPolicyError
+    assert vars(second) == vars(error)
+
+
+@pytest.mark.asyncio
+async def test_a_replayed_error_whose_class_is_gone_keeps_its_text_and_name(hosted):
+    class LocalError(Exception):
+        pass
+
+    _, second = await _caught_twice(hosted, LocalError("gone"))
+    assert not isinstance(second, ActivationError)
+    assert str(second) == "gone"
+    assert _failure_code(second) == "LocalError"
+    assert failure_error_data(second)["type"] == "LocalError"
+
+
+@pytest.mark.asyncio
+async def test_a_direct_call_lost_with_its_worker_is_still_an_unknown_outcome(hosted):
+    @tool(name="act")
+    async def act(ctx) -> str:
+        raise asyncio.CancelledError("worker died")
+
+    for number, expected in ((0, asyncio.CancelledError), (1, ActivationError)):
+        ctx = AgentContext(
+            run_id="run-fixture",
+            agent_name="assistant",
+            session_id="session",
+            state_manager=_SessionState(),
+            trace_metadata=_metadata(number),
+        )
+        ctx._activation_client = ActivationClient(hosted.transport)
+        with pytest.raises(expected):
+            await act(ctx)
+        hosted.transport.expire_lease()

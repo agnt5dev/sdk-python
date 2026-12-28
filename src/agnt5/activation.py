@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
+import builtins
 import hashlib
+import inspect
 import json
 import logging
 import math
 import struct
+import sys
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
@@ -16,12 +20,15 @@ from dataclasses import dataclass, replace
 from enum import Enum, IntEnum
 from typing import Any, Awaitable, Callable, Iterator, Protocol, TypeVar
 
+from . import exceptions
 from ._serialization import serialize
 from .exceptions import (
     ActivationError,
     ActivationErrorCode,
     ApprovalExpiredError,
     ApprovalRejectedError,
+    BrokerRefusedError,
+    CredentialBrokerError,
     RunCostCapError,
     ToolCannotPauseError,
     ToolPolicyError,
@@ -29,6 +36,7 @@ from .exceptions import (
     _account_failure,
     _ApprovalPending,
     _fails_the_run,
+    _failure_code,
     _is_checkpoint_failure,
     _mark_checkpoint_failure,
     _ModelInputError,
@@ -993,6 +1001,7 @@ class _RunSpec:
     failure_evidence: Callable[[Exception], tuple[ActivationEvidence, ...]] | None
     failure_usage: Callable[[Exception], ActivationUsage | None] | None
     failure_is_result: bool
+    failure_is_raised_again: bool
 
 
 @dataclass(frozen=True)
@@ -1488,6 +1497,7 @@ class ActivationClient:
         failure_evidence: Callable[[Exception], tuple[ActivationEvidence, ...]] | None = None,
         failure_usage: Callable[[Exception], ActivationUsage | None] | None = None,
         failure_is_result: bool = False,
+        failure_is_raised_again: bool = False,
         step_writes: StepWrites | None = None,
     ) -> tuple[T, ActivationDecision | ActivationCompletionReceipt]:
         """Execute or replay one activation, returning only after durable acceptance.
@@ -1497,6 +1507,11 @@ class ActivationClient:
         failure is then recorded as final whatever the recovery policy, and a
         replay raises it again instead of running the work a second time, so
         the caller acts on the same error both times.
+
+        ``failure_is_raised_again`` is for work that code can call and catch
+        the error of, such as a tool. A replay of a failure recorded as final
+        raises the class of error the first run raised, so the caller's
+        ``except`` catches it again. The record then names that class.
 
         ``step_writes`` is the invocation's step-write bookkeeping, when its
         dispatch may record ordinary steps with one write each (see
@@ -1528,6 +1543,7 @@ class ActivationClient:
             failure_evidence=failure_evidence,
             failure_usage=failure_usage,
             failure_is_result=failure_is_result,
+            failure_is_raised_again=failure_is_raised_again,
         )
         with self.track(request.run_id):
             # A body that already ran under a write the runtime didn't take,
@@ -1576,10 +1592,10 @@ class ActivationClient:
                 run_failure = _recorded_run_failure(request, decision)
                 if run_failure is not None:
                     raise run_failure
-                if failure_is_result:
+                if failure_is_result or failure_is_raised_again:
                     recorded = _recorded_failure(decision, failure_error_code)
                     if recorded is not None:
-                        raise recorded
+                        raise recorded if failure_is_result else _first_error(decision, recorded)
                 if decision.kind is not ActivationDecisionKind.EXECUTE:
                     raise _decision_error(decision)
                 if ran is not None and decision.attempt != ran_attempt:
@@ -1723,8 +1739,11 @@ class ActivationClient:
             )
             and (spec.max_attempts is None or attempt < spec.max_attempts)
         )
+        recorded = failure_error_data(user_error)
+        if spec.failure_is_raised_again:
+            recorded.update(_class_data(user_error))
         error_data = json.dumps(
-            failure_error_data(user_error),
+            recorded,
             ensure_ascii=False,
             separators=(",", ":"),
         ).encode("utf-8")
@@ -2322,7 +2341,7 @@ def failure_error_data(error: BaseException) -> dict[str, Any]:
                 "attempt": error.attempt,
             },
         }
-    data: dict[str, Any] = {"message": str(error), "type": type(error).__name__}
+    data: dict[str, Any] = {"message": str(error), "type": _failure_code(error)}
     if isinstance(error, _ModelInputError):
         data.update(error.error_data())
     if account := _account_failure(error):
@@ -2518,6 +2537,95 @@ def _recorded_failure(decision: ActivationDecision, error_code: str) -> _Recorde
         error_type=str(data.get("type") or ""),
         account=account if isinstance(account, dict) else None,
     )
+
+
+# What a replay needs to raise AGNT5's own errors again as they were. A user's
+# id stays out of the record, so ``owner`` is kept only for the project.
+_BROKER_FIELDS = (
+    "code",
+    "retryable",
+    "label",
+    "provider",
+    "reason",
+    "missing_scopes",
+    "connected_account_id",
+)
+_POLICY_FIELDS = ("code", "retryable", "tool", "step_id", "result")
+
+
+def _class_data(error: BaseException) -> dict[str, Any]:
+    """What the record of a failure adds so a replay can raise ``error`` again:
+    where its class is, and the fields of AGNT5's own errors. A worker that
+    doesn't know these keys ignores them."""
+
+    cls = type(error)
+    if cls.__module__ == "builtins" or isinstance(error, _RecordedError):
+        return {}
+    data: dict[str, Any] = {"class": f"{cls.__module__}:{cls.__qualname__}"}
+    names: tuple[str, ...] = ()
+    if isinstance(error, CredentialBrokerError):
+        names = _BROKER_FIELDS
+        if getattr(error, "owner", None) == "project":
+            names += ("owner",)
+    elif isinstance(error, ToolPolicyError):
+        names = _POLICY_FIELDS
+    fields = {name: value for name in names if (value := getattr(error, name, None)) is not None}
+    if fields:
+        data["fields"] = fields
+    return data
+
+
+def _recorded_class(data: dict[str, Any]) -> type[Exception] | None:
+    """The class of the error a record holds, or None when it isn't here."""
+
+    module, _, path = str(data.get("class") or "").partition(":")
+    if module:
+        # A class the caller catches is in a module that is already loaded. A
+        # record never makes a worker import one.
+        found: Any = sys.modules.get(module)
+        for name in path.split("."):
+            found = getattr(found, name, None)
+    else:
+        # A built-in error, or any error 0.20.0 recorded, by its name alone.
+        name = str(data.get("type") or "")
+        if name.startswith("_"):
+            return None
+        found = getattr(builtins, name, None) or getattr(exceptions, name, None)
+    return found if isinstance(found, type) and issubclass(found, Exception) else None
+
+
+def _first_error(decision: ActivationDecision, recorded: _RecordedError) -> Exception:
+    """The error ``recorded`` stands for, as the class the work first raised,
+    or ``recorded`` itself when that class can't be raised again."""
+
+    data = _recorded_error_data(decision) or {}
+    message = str(recorded)
+    try:
+        cls = _recorded_class(data)
+        if cls is None:
+            return recorded
+        error: Exception | None = None
+        if issubclass(cls, (CredentialBrokerError, ToolPolicyError, _ModelInputError)):
+            # Their constructors take a message and the fields kept of them.
+            # 0.20.0 kept fewer, so what it left out has to be given empty.
+            known = {
+                "code": "",
+                **({"reason": ""} if issubclass(cls, BrokerRefusedError) else {}),
+                **{name: value for name, value in data.items() if name not in ("message", "type")},
+                **recorded.account,
+                **(data.get("fields") or {}),
+            }
+            takes = inspect.signature(cls).parameters
+            error = cls(message, **{name: known[name] for name in takes if name in known})
+        else:
+            # Made without its constructor, whose arguments aren't recorded:
+            # a field it would have set is then missing instead of wrong.
+            error = cls.__new__(cls)
+            # A KeyError shows its key quoted.
+            error.args = (ast.literal_eval(message),) if cls is KeyError else (message,)
+        return error if str(error) == message else recorded
+    except Exception:
+        return recorded
 
 
 def _decision_error(

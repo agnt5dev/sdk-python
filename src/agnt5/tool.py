@@ -27,7 +27,7 @@ from typing import (
 
 from docstring_parser import parse as parse_docstring
 
-from ._connected_accounts import _strings, running_tool
+from ._connected_accounts import _strings, run_plain_handler, running_tool
 from ._context_param import context_parameter_name
 from ._serialization import deserialize, serialize, serialize_to_str
 from ._telemetry import setup_module_logger, truncate_span_attribute_value
@@ -900,6 +900,7 @@ class Tool:
                 failure_retryable=retryable,
                 failure_external_outcome_certainty="UNKNOWN",
                 failure_is_result=failure_is_result,
+                failure_is_raised_again=True,
             )
             return result
         finally:
@@ -1073,8 +1074,7 @@ def tool(
             @functools.wraps(original_func)
             async def async_wrapper(*args, **kwargs):
                 # Run sync function in thread pool to prevent blocking event loop
-                loop = asyncio.get_running_loop()
-                return await loop.run_in_executor(None, lambda: original_func(*args, **kwargs))
+                return await run_plain_handler(original_func, *args, **kwargs)
 
             handler_func = async_wrapper
         else:

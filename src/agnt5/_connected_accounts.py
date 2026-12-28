@@ -11,9 +11,10 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import json as jsonlib
+import unicodedata
 import weakref
 from dataclasses import dataclass
-from typing import Any, Iterable, Literal, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterable, Literal, Mapping, Optional, Sequence
 from urllib.parse import quote, unquote
 
 import httpx
@@ -24,6 +25,7 @@ from .exceptions import (
     BrokerUnavailableError,
     ConfigurationError,
     ConnectedAccountNotFoundError,
+    ConnectedAccountNotOwnedError,
     ConnectedAccountRequiredError,
     ConnectedAccountRevokedError,
     CredentialBrokerError,
@@ -69,6 +71,10 @@ _RUN_ID_HEADER = b"X-Agnt5-Run-Id"
 # The run's signed lease, which says whose run it is. The broker keeps it from
 # the service.
 _RUN_LEASE_HEADER = b"X-Agnt5-Run-Lease"
+
+# Where a request may name the account it means, by its id. The broker only
+# checks it against the run's own.
+_ACCOUNT_HEADER = "X-Agnt5-Connected-Account"
 
 # The broker gives a provider 30 seconds and then answers itself, so this only
 # has to outlast it.
@@ -158,6 +164,15 @@ def _check_account(agent: str, account: ConnectedAccount) -> None:
     where = f"agent {agent!r}: connected account {account.label!r}"
     if not isinstance(account.label, str) or not account.label.strip("."):
         raise ConfigurationError(f"{where} needs a label, such as \"whatsapp\"")
+    # The label is one segment of the broker's address. Escaped, these still
+    # come apart on the way there, and every request would be refused.
+    if any(
+        char in "/\\?#%" or unicodedata.category(char) == "Cc" for char in account.label
+    ):
+        raise ConfigurationError(
+            f"{where} has a label that can't be part of an address. It can't contain "
+            "/, \\, ?, #, % or control characters"
+        )
     if account.label in _MODEL_PROVIDERS:
         raise ConfigurationError(
             f"{where} has the name of a model provider, which the credential broker keeps "
@@ -294,6 +309,21 @@ running_tool: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar(
 )
 
 
+async def run_plain_handler(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Run a plain ``def`` handler in a thread, so it doesn't block the event loop.
+
+    The thread gets the caller's context, so a run the handler starts is a
+    child of this one and acts for the same user. It doesn't get the running
+    tool: ``ctx.http`` works only in an async tool, and says so.
+    """
+
+    def call() -> Any:
+        running_tool.set(None)
+        return func(*args, **kwargs)
+
+    return await asyncio.to_thread(call)
+
+
 def client_for(label: str, run_id: str) -> "BrokerClient":
     """The client for a label the running tool names, in the run it is part of."""
     tool = running_tool.get()
@@ -330,7 +360,7 @@ def client_for(label: str, run_id: str) -> "BrokerClient":
         )
     # Every agent of a deployment means the same owner by a label.
     acts_as_user = any(account.owner == "principal" for account in declarations.values())
-    return BrokerClient(label, run_id, acts_as_user)
+    return BrokerClient(label, run_id, acts_as_user, declarations[declaring[0]].provider)
 
 
 @dataclass(frozen=True)
@@ -356,10 +386,13 @@ class BrokerClient:
     nor this object holds one.
     """
 
-    def __init__(self, label: str, run_id: str = "", acts_as_user: bool = False) -> None:
+    def __init__(
+        self, label: str, run_id: str = "", acts_as_user: bool = False, provider: str = ""
+    ) -> None:
         self._label = label
         self._run_id = run_id
         self._acts_as_user = acts_as_user
+        self._provider = provider
 
     def __repr__(self) -> str:
         return f"BrokerClient({self._label!r})"
@@ -385,7 +418,7 @@ class BrokerClient:
         methods here for the broker's refusals. A failed connection raises
         ``httpx``'s own errors.
         """
-        return _BrokerTransport(self._label, self._run_id, self._acts_as_user)
+        return _BrokerTransport(self._label, self._run_id, self._acts_as_user, self._provider)
 
     async def request(
         self,
@@ -402,7 +435,7 @@ class BrokerClient:
         Args:
             method: The HTTP method.
             path: The path in the service's API, such as ``"/v21.0/1055/messages"``.
-            params: Query parameters.
+            params: Query parameters, added to any already in ``path``.
             json: A body to send as JSON.
             content: A body to send as it is.
             headers: Headers to add. The key isn't yours to set.
@@ -413,6 +446,12 @@ class BrokerClient:
         """
         if not path.startswith("/") or _has_dot_segment(path):
             raise _bad_path(self._label)
+        # httpx would replace a query already in the path with params.
+        query = str(httpx.QueryParams(params)) if params else ""
+        if query:
+            path = path.partition("#")[0]
+            joint = "" if path.endswith(("?", "&")) else "&" if "?" in path else "?"
+            path += joint + query
         # A redirect is returned, not followed: it could lead to another path.
         async with httpx.AsyncClient(
             transport=self.transport(), timeout=_TIMEOUT, follow_redirects=False
@@ -421,7 +460,6 @@ class BrokerClient:
                 response = await client.request(
                     method,
                     self.base_url + path,
-                    params=params,
                     json=json,
                     content=content,
                     headers=headers,
@@ -431,13 +469,22 @@ class BrokerClient:
                     f"The credential broker can't be reached for {self._label!r}. "
                     "Nothing was sent; try again",
                     label=self._label,
+                    provider=self._provider,
                     reason=self._agnt5_unavailable(),
                 ) from error
+            except (
+                httpx.InvalidURL,
+                httpx.UnsupportedProtocol,
+                # Raised for the request's headers, before any of it is written.
+                httpx.LocalProtocolError,
+            ) as error:
+                raise _bad_request(self._label) from error
             except httpx.TransportError as error:
                 raise BrokerTimeoutError(
                     f"No answer came for the request to {self._label!r}. It may have reached "
                     "the service, so check before sending a write again",
                     label=self._label,
+                    provider=self._provider,
                     reason=self._agnt5_unavailable(),
                 ) from error
         return BrokerResponse(
@@ -474,10 +521,11 @@ class _BrokerTransport(httpx.AsyncBaseTransport):
     requests for one account. Refuses any other address, so a redirect or an
     absolute URL can't carry them away."""
 
-    def __init__(self, label: str, run_id: str, acts_as_user: bool) -> None:
+    def __init__(self, label: str, run_id: str, acts_as_user: bool, provider: str) -> None:
         self._label = label
         self._run_id = run_id
         self._acts_as_user = acts_as_user
+        self._provider = provider
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         try:
@@ -487,6 +535,7 @@ class _BrokerTransport(httpx.AsyncBaseTransport):
                 f"This worker's credential for the credential broker isn't ready, so nothing was "
                 f"sent to {self._label!r}. Try again",
                 label=self._label,
+                provider=self._provider,
                 reason="agnt5_unavailable" if self._acts_as_user else None,
             ) from error
         if access is None:
@@ -524,18 +573,26 @@ class _BrokerTransport(httpx.AsyncBaseTransport):
                 body = await response.aread()
             finally:
                 await response.aclose()
-            raise _broker_error(response.headers[_BROKER_ERROR_HEADER], body, self._label)
+            raise _broker_error(
+                response.headers[_BROKER_ERROR_HEADER],
+                body,
+                self._label,
+                self._provider,
+                request.headers.get(_ACCOUNT_HEADER, ""),
+            )
         return response
 
 
-def _broker_error(code: str, body: bytes, label: str) -> CredentialBrokerError:
+def _broker_error(
+    code: str, body: bytes, label: str, provider: str, connected_account_id: str
+) -> CredentialBrokerError:
     try:
         error = jsonlib.loads(body)["error"]
         message = str(error["message"])
     except (ValueError, KeyError, TypeError):
         error, message = {}, f"The credential broker refused the request to {label!r}: {code}"
     reason = error.get("reason") or None
-    provider = error.get("provider") or ""
+    provider = error.get("provider") or provider
     if reason and code != "broker_refused":
         # The text is all the model reads when the tool doesn't handle this.
         message = f"{reason}: {message}"
@@ -552,12 +609,16 @@ def _broker_error(code: str, body: bytes, label: str) -> CredentialBrokerError:
         return ConnectedAccountRevokedError(message, label=label, provider=provider)
     if code == "connected_account_not_found":
         return ConnectedAccountNotFoundError(message, label=label)
+    if code == "connected_account_not_owned":
+        return ConnectedAccountNotOwnedError(
+            message, label=label, connected_account_id=connected_account_id
+        )
     if code == "broker_refused":
         return BrokerRefusedError(message, reason=reason or "", label=label)
     if code == "broker_unavailable":
-        return BrokerUnavailableError(message, label=label, reason=reason)
+        return BrokerUnavailableError(message, label=label, provider=provider, reason=reason)
     if code == "broker_timeout":
-        return BrokerTimeoutError(message, label=label, reason=reason)
+        return BrokerTimeoutError(message, label=label, provider=provider, reason=reason)
     return CredentialBrokerError(
         message, code=code, retryable=error.get("retryable") is True, label=label
     )
@@ -577,6 +638,15 @@ def _bad_path(label: str) -> BrokerRefusedError:
         f"The path for {label!r} must start with \"/\" and stay inside the account, with no "
         '"." or ".." in it. Nothing was sent',
         reason="path",
+        label=label,
+    )
+
+
+def _bad_request(label: str) -> CredentialBrokerError:
+    return CredentialBrokerError(
+        f"The request to {label!r} has an address or a header that HTTP doesn't allow, such as "
+        "one with a line break, so nothing was sent",
+        code="invalid_request",
         label=label,
     )
 
