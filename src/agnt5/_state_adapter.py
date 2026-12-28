@@ -451,7 +451,9 @@ class StateAdapter:
         """
         if not self._rust_core:
             raise RuntimeError("Native message operations require Rust core (not in standalone mode)")
-        return await self._rust_core.py_send_message(correlation_id, message_type, payload)
+        return await self._rust_core.py_send_message(
+            correlation_id, message_type, payload, _state_request_route_ctx.get()
+        )
 
     async def list_messages(
         self,
@@ -469,7 +471,9 @@ class StateAdapter:
         """
         if not self._rust_core:
             raise RuntimeError("Native message operations require Rust core (not in standalone mode)")
-        return await self._rust_core.py_list_messages(correlation_id, limit)
+        return await self._rust_core.py_list_messages(
+            correlation_id, limit, _state_request_route_ctx.get()
+        )
 
     async def create_session(
         self,
@@ -489,7 +493,9 @@ class StateAdapter:
         """
         if not self._rust_core:
             raise RuntimeError("Native session operations require Rust core (not in standalone mode)")
-        return await self._rust_core.py_create_session(session_id, component_name, session_type)
+        return await self._rust_core.py_create_session(
+            session_id, component_name, session_type, _state_request_route_ctx.get()
+        )
 
     def clear_all(self) -> None:
         """Clear all standalone state and local locks (for testing)."""

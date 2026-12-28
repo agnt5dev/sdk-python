@@ -7,6 +7,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- `client.batch`, sync and async, names the run it is called from, as `run`, `submit` and the streaming calls already did. The Runs page shows the runs it starts under that run, and a runtime that keeps a dev session's saved data apart gives them the same data. A `parent_run_id` you set in a batch's or an item's `metadata` still wins.
+- A worker no longer answers a run from state it cached for another environment. After a dev session was reset, the same worker could return the old session's memory for up to five minutes, and its next save failed.
+- Conversation and session calls name the run that makes them, as state calls did.
+
 ## [0.20.1] - 2026-12-28
 
 ### Added

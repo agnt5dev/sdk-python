@@ -203,6 +203,38 @@ async def test_failed_native_conversation_read_raises(core, adapter):
 
 
 @pytest.mark.asyncio
+async def test_conversation_calls_pass_the_run_that_makes_them(core, adapter):
+    from agnt5._state_adapter import _state_request_route_ctx
+
+    routes = {}
+
+    def record(name, answer):
+        async def call(*args):
+            routes[name] = args[-1]
+            return answer
+
+        setattr(core, name, call)
+
+    record("py_create_session", "sess-1")
+    record("py_send_message", "msg-1")
+    record("py_list_messages", [])
+
+    token = _state_request_route_ctx.set("run-1")
+    try:
+        await adapter.create_session("sess-1", "assistant")
+        await adapter.send_message("sess-1", "user", b"{}")
+        await adapter.list_messages("sess-1")
+    finally:
+        _state_request_route_ctx.reset(token)
+
+    assert routes == {
+        "py_create_session": "run-1",
+        "py_send_message": "run-1",
+        "py_list_messages": "run-1",
+    }
+
+
+@pytest.mark.asyncio
 async def test_failed_agent_history_read_raises(core, adapter):
     from agnt5.agent import AgentContext
 

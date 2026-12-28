@@ -94,6 +94,30 @@ def _with_calling_run(headers: Dict[str, str]) -> Dict[str, str]:
     return _with_run_lease(headers)
 
 
+def _with_batch_calling_run(
+    headers: Dict[str, str],
+    metadata: Optional[Dict[str, str]],
+    items: List[Dict[str, Any]],
+) -> Dict[str, str]:
+    """Name the calling run as the parent of every item that names none.
+
+    A header would win over the parents the caller named, so when an item names
+    its own, the others carry the calling run in their metadata.
+    """
+    if (metadata or {}).get("parent_run_id"):
+        return _with_run_lease(headers)
+    unnamed = [item for item in items if not (item.get("metadata") or {}).get("parent_run_id")]
+    if len(unnamed) == len(items):
+        return _with_calling_run(headers)
+    run_id, root_run_id = _calling_run()
+    if run_id:
+        calling = {"parent_run_id": run_id, "root_run_id": root_run_id or run_id}
+        for item in unnamed:
+            # A new dict, since this one is the caller's own.
+            item["metadata"] = {**(item.get("metadata") or {}), **calling}
+    return _with_run_lease(headers)
+
+
 def _response_wait_ms(seconds: float) -> int:
     import math
 
@@ -1508,7 +1532,7 @@ class Client:
             ),
             idempotency_key,
         )
-        _with_run_lease(headers)
+        _with_batch_calling_run(headers, metadata, batch_items)
         response = self._client.post(url, json=request_body, headers=headers, timeout=timeout)
         response.raise_for_status()
 
@@ -3111,7 +3135,7 @@ class AsyncClient:
             ),
             idempotency_key,
         )
-        _with_run_lease(headers)
+        _with_batch_calling_run(headers, metadata, batch_items)
         response = await client.post(url, json=request_body, headers=headers, timeout=timeout)
         response.raise_for_status()
 
