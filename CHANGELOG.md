@@ -7,6 +7,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- `agent_judge` tells the model which fields to return and that the score runs from 0 to 1. It did neither, so a model could score on a larger scale, and a failing verdict was then capped to 1 and passed.
+- `agent_judge` reports an error when the model's score is outside 0 to 1, instead of capping it. If your own prompt, criteria or `output_schema` asks for a larger scale, such as 1 to 5, change it to 0 to 1 or use `choice_scores`. Other judges still cap the score.
+
 ## [0.20.1] - 2026-12-28
 
 ### Added
