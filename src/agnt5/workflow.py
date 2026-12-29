@@ -35,7 +35,7 @@ from ._serialization import serialize_to_str
 from ._state_adapter import StateInterface, _get_state_adapter
 from ._telemetry import setup_module_logger
 from .activation import RESUME_STATE_BY_REFERENCE_V1
-from .context import Context, set_current_context
+from .context import Context, get_current_context, set_current_context
 from .function import FunctionContext
 from .types import HandlerFunc, TriggerSpec, WorkflowConfig
 
@@ -2621,6 +2621,7 @@ def workflow(
                     workflow_entity=workflow_entity,
                     run_id=run_id,
                 )
+                ctx._run_clock.caller = get_current_context()
 
                 # Set context in task-local storage for automatic propagation
                 token = set_current_context(ctx)

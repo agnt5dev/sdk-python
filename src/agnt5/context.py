@@ -384,6 +384,8 @@ class Context:
 
         Raises ``ActivationError`` when the time can't be recorded.
         """
+        if self._run_clock.caller is not None:
+            return await self._run_clock.caller.now()
         client = getattr(self, "_activation_client", None)
         if client is None:
             if (self._trace_metadata or {}).get("durable_activation_v1") == "true":
