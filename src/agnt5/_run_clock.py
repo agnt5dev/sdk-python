@@ -51,6 +51,9 @@ class RunClock:
         self._last_ns = 0
         self._ordinals: dict[str, int] = {}
         self._lock = threading.Lock()
+        # The context a workflow was called directly from. That workflow has no
+        # run of its own, so its reads are made and recorded in the caller's.
+        self.caller: Any = None
 
     def read(self) -> int:
         """The run's time now, cut to the millisecond as it is recorded, so
@@ -77,7 +80,7 @@ class RunClock:
 
 def run_clock_for(run_id: str, metadata: Optional[dict[str, str]], parent: Any) -> RunClock:
     """The clock for a new context of ``run_id``: its dispatch's, or outside a
-    worker the one of ``parent``, the context it is made under."""
+    worker the one of ``parent`` or of the context it is made under."""
     execution = current_execution()
     if execution is not None:
         clock = execution.run_clocks.get(run_id)
@@ -85,7 +88,10 @@ def run_clock_for(run_id: str, metadata: Optional[dict[str, str]], parent: Any) 
             clock = RunClock(metadata, arrived_ns=execution.arrived_ns)
             execution.run_clocks[run_id] = clock
         return clock
-    inherited = getattr(parent, "_run_clock", None)
-    if isinstance(inherited, RunClock) and getattr(parent, "run_id", None) == run_id:
-        return inherited
+    from .context import get_current_context
+
+    for context in (parent, get_current_context()):
+        inherited = getattr(context, "_run_clock", None)
+        if isinstance(inherited, RunClock) and getattr(context, "run_id", None) == run_id:
+            return inherited
     return RunClock(metadata)
