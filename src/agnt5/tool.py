@@ -27,10 +27,11 @@ from typing import (
 
 from docstring_parser import parse as parse_docstring
 
+from ._capture import span_payload_policy
 from ._connected_accounts import _strings, run_plain_handler, running_tool
 from ._context_param import context_parameter_name
-from ._serialization import deserialize, serialize, serialize_to_str
-from ._telemetry import setup_module_logger, truncate_span_attribute_value
+from ._serialization import deserialize, serialize
+from ._telemetry import setup_module_logger
 from .activation import (
     ActivationKind,
     ActivationOrigin,
@@ -70,28 +71,6 @@ def _coerce_recovery_policy(
         return mapping[normalized]
     except KeyError as error:
         raise ConfigurationError(f"Unsupported tool recovery policy: {value!r}") from error
-
-
-def _serialize_for_span(value: Any) -> str:
-    """Serialize a value to JSON string for span attributes.
-
-    Handles Pydantic models, dataclasses, and other complex types.
-
-    Args:
-        value: The value to serialize
-
-    Returns:
-        JSON string representation of the value
-    """
-    if value is None:
-        return "null"
-
-    # Use centralized serialization that handles Pydantic models, dataclasses, etc.
-    try:
-        serialized = serialize_to_str(value)
-    except (TypeError, ValueError):
-        serialized = repr(value)
-    return truncate_span_attribute_value(serialized)
 
 
 def _consume_eval_tool_fault(ctx: Context, tool_name: str) -> Optional[str]:
@@ -780,6 +759,10 @@ class Tool:
                 # Create span for tool execution (uses contextvar for async-safe parent-child linking)
                 from .tracing import create_span
 
+                # Arguments and results can hold personal data and credentials,
+                # so a span carries them only if the user opted in.
+                payload_policy = span_payload_policy(ctx)
+
                 logger.debug(f"Invoking tool '{self.name}' with args: {list(kwargs.keys())}")
 
                 # Create span with runtime_context for parent-child span linking
@@ -791,7 +774,7 @@ class Tool:
                     {
                         "tool.name": self.name,
                         "tool.args": ",".join(kwargs.keys()),
-                        "input.data": _serialize_for_span(kwargs),
+                        **payload_policy.attributes("input", kwargs),
                     },
                 ) as span:
                     # Handler is already async (validated in tool() decorator)
@@ -800,8 +783,8 @@ class Tool:
                     else:
                         result = await self.handler(ctx, **kwargs)
 
-                    # Add output data to span for trace visibility
-                    span.set_attribute("output.data", _serialize_for_span(result))
+                    for key, value in payload_policy.attributes("output", result).items():
+                        span.set_attribute(key, value)
 
                     logger.debug(f"Tool '{self.name}' completed successfully")
 

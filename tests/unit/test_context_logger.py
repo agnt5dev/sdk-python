@@ -233,11 +233,3 @@ class TestContextLogger:
             assert record.run_id == run_id
             assert isinstance(record._agnt5_context_ref, weakref.ReferenceType)
             assert record.agnt5_attrs == {"marker": run_id}
-
-    def test_truncate_span_attribute_value_bounds_large_values(self, monkeypatch):
-        """Large span attributes should be bounded but keep original size visible."""
-        monkeypatch.setenv("AGNT5_SPAN_ATTRIBUTE_VALUE_MAX_CHARS", "8")
-
-        value = _telemetry.truncate_span_attribute_value("x" * 20)
-
-        assert value == "xxxxxxxx...[truncated, original_chars=20]"
