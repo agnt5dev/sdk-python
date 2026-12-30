@@ -293,6 +293,19 @@ unless you set `AGNT5_LLM_CAPTURE_CONTENT=false`, or other SDKs.
 Removing credentials from gateway-produced run input needs a separate producer
 and secret-resolution contract; redacting spans does not remove stored run input.
 
+## Telemetry export
+
+A worker sends traces, logs and metrics only when `OTEL_EXPORTER_OTLP_ENDPOINT`
+names a collector. Workers that AGNT5 runs and `agnt5 dev` set it for you. Set
+`OTEL_SDK_DISABLED=true` to turn all of it off, even when an endpoint is set. Any
+other value leaves it on. Run events, which Studio shows, are not telemetry and
+are still sent.
+
+Reports of the SDK's own errors go to the AGNT5 team, not to your collector, and
+have their own switches. Stable releases send none unless you set
+`AGNT5_ENABLE_SDK_TELEMETRY=true`; pre-releases send them unless you set
+`AGNT5_DISABLE_SDK_TELEMETRY=true`.
+
 ## Development
 
 ```bash
