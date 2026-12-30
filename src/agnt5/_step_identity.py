@@ -448,6 +448,12 @@ class SavedSteps:
             raise error
         return False, None
 
+    def key_of(self, call: StepCall) -> str:
+        """Where the finished call's result is saved."""
+        if call.number != "key" and call.name in self._old:
+            return self._prefix + call.name
+        return self._saved_under(call) or ""
+
     @staticmethod
     def with_key(name: str, key: str) -> StepCall:
         return StepCall(f"{name.translate(_ESCAPES)}:{key}", "key")

@@ -688,6 +688,11 @@ async def run_durable_step(
         nonlocal failed, replayed
         failed = replayed = True
 
+    def on_skipped(_attempt: int | None) -> None:
+        # Its attempt says nothing: a step that is recorded with one write
+        # leaves none when it pauses.
+        context._questions.skipped(step_key)
+
     async def run_once(request: BeginActivationRequest) -> T:
         nonlocal earlier, failed
         if place is not None and place.old_ordinal is not None:
@@ -714,6 +719,7 @@ async def run_durable_step(
             step_writes=_step_writes(context),
             before_execute=before_execute,
             on_failure_replayed=on_failure_replayed,
+            on_skipped=on_skipped,
         )
         return result
 
@@ -749,6 +755,7 @@ async def run_durable_step(
                 raise
     finally:
         release()
+        context._questions.ended(identity)
     if outer is not None:
         for earlier_failure in failed_here:
             if earlier_failure in outer.failures:

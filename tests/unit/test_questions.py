@@ -1,0 +1,681 @@
+"""Which answer belongs to which question, also when a finished step asked one.
+
+``Run`` plays the runtime and the worker: every attempt starts from what the
+last pause saved, and a finished step is replayed without running its body.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+import pytest
+
+from agnt5 import tool
+from agnt5.activation import ActivationClient
+from agnt5.context import set_current_context
+from agnt5.exceptions import ActivationError, ActivationErrorCode, WaitingForUserInputException
+from agnt5.function import function
+from agnt5.serverless import WorkerlessContext, WorkerlessWaitingForUserInput
+from agnt5.worker._executors import _recorded_steps
+from agnt5.workflow import WorkflowContext, WorkflowEntity
+
+from .test_step import CheckpointProbe
+from .test_step_numbers import Journal
+
+ANSWERS = {"A": "one", "B": "two", "C": "three", "D": "four"}
+NAME = "__agnt5__/question@"
+
+pytestmark = pytest.mark.asyncio
+
+
+class Run:
+    def __init__(self, workflow, *, durable=True, **metadata):
+        self.workflow, self.durable, self.metadata = workflow, durable, metadata
+        self.journal = Journal()
+        self.pause: dict[str, str] = {}
+        self.asked: list[str] = []
+        self.numbers: list[int] = []
+
+    def context(self) -> WorkflowContext:
+        metadata = {
+            "project_id": "project-1",
+            "worker_session_id": "worker-session",
+            "lease_id": "lease-1",
+            "lease_attempt": "0",
+            "activation_artifact_sha256": "YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE=",
+            "activation_definition_version": "v1",
+            "component_name": "workflow",
+            "dispatch_mode": "pull",
+            **({"durable_activation_v1": "true"} if self.durable else {}),
+            **self.pause,
+            **self.metadata,
+        }
+        entity = WorkflowEntity(run_id="run-1", component_name="workflow")
+        entity._completed_steps, entity._step_events = _recorded_steps(metadata)
+        if "user_response" in metadata:
+            entity._pause_index = int(metadata["pause_index"])
+            entity.inject_user_response(metadata["user_response"])
+            entity._resumed_pause_index = entity._pause_index
+            entity._pause_index = 0
+        probe = CheckpointProbe()
+        probe.queue_event = lambda **event: None
+        context = WorkflowContext(
+            workflow_entity=entity,
+            run_id="run-1",
+            worker=probe,
+            activation_client=ActivationClient(self.journal) if self.durable else None,
+            trace_metadata=metadata,
+        )
+        context._memo = None
+        return context
+
+    async def attempt(self):
+        """Run until the workflow ends or asks, and return its result or None."""
+        self.last = context = self.context()
+        token = set_current_context(context)
+        try:
+            return await self.workflow(context)
+        except WaitingForUserInputException as pause:
+            # Through JSON, as the runtime keeps it.
+            self.pause = json.loads(json.dumps(pause.checkpoint_metadata))
+            self.asked.append(pause.question)
+            self.numbers.append(pause.pause_index)
+            return None
+        finally:
+            from agnt5.context import _current_context
+
+            _current_context.reset(token)
+
+    def answer(self, text: str) -> None:
+        self.pause["user_response"] = text
+
+    async def finish(self):
+        """Answer every question by its name until the workflow ends."""
+        for _ in range(10):
+            result = await self.attempt()
+            if result is not None:
+                return result
+            self.answer(ANSWERS[self.asked[-1]])
+        raise AssertionError(f"still asking: {self.asked}")
+
+    def saved_by_an_earlier_version(self, *answers: str) -> None:
+        """A pause as 0.20.1 saves it: answers by number, no names."""
+        events = [
+            {
+                "step_name": f"user_response:run-1:{index}",
+                "handler_name": "user_response",
+                "result": answer,
+            }
+            for index, answer in enumerate(answers[:-1])
+        ]
+        self.pause = {
+            "pause_index": str(len(answers) - 1),
+            "user_response": answers[-1],
+            "question": "?",
+            "input_type": "text",
+            "step_correlation_id": "step-1",
+            "step_name": f"wait_for_user_{len(answers) - 1}",
+            "workflow_correlation_id": "wf",
+            "step_events": json.dumps(events),
+        }
+
+
+def ask(context, name, **kwargs):
+    async def body():
+        return await context.wait_for_user(name, **kwargs)
+
+    return body
+
+
+async def in_a_step_then_outside(context):
+    a = await context.step("sa", ask(context, "A"))
+    return {"A": a, "B": await context.wait_for_user("B")}
+
+
+async def in_two_steps(context):
+    a = await context.step("sa", ask(context, "A"))
+    return {"A": a, "B": await context.step("sb", ask(context, "B"))}
+
+
+async def two_in_a_step_then_outside(context):
+    async def both():
+        return [await context.wait_for_user("A"), await context.wait_for_user("B")]
+
+    a, b = await context.step("sab", both)
+    return {"A": a, "B": b, "C": await context.wait_for_user("C")}
+
+
+async def in_a_step_inside_a_step(context):
+    async def outer():
+        a = await context.step("inner", ask(context, "A"))
+        return [a, await context.wait_for_user("B")]
+
+    a, b = await context.step("outer", outer)
+    return {"A": a, "B": b, "C": await context.wait_for_user("C")}
+
+
+async def outside_around_a_step(context):
+    a = await context.wait_for_user("A")
+    b = await context.step("sb", ask(context, "B"))
+    return {"A": a, "B": b, "C": await context.wait_for_user("C")}
+
+
+async def in_a_step_called_in_a_loop(context):
+    asked = [await context.step("ask", ask(context, name)) for name in "ABC"]
+    return dict(zip("ABC", asked))
+
+
+async def in_a_tool(context):
+    @tool(name="asks_inside", auto_schema=True)
+    async def asks_inside(ctx) -> str:
+        """Ask."""
+        return await context.wait_for_user("A")
+
+    a = await asks_inside.invoke(context)
+    return {"A": a, "B": await context.wait_for_user("B")}
+
+
+ORDERS = [
+    in_a_step_then_outside,
+    in_two_steps,
+    two_in_a_step_then_outside,
+    in_a_step_inside_a_step,
+    outside_around_a_step,
+    in_a_step_called_in_a_loop,
+]
+
+
+@pytest.mark.parametrize("durable", [True, False])
+@pytest.mark.parametrize("workflow", ORDERS)
+async def test_every_question_gets_its_own_answer(workflow, durable):
+    run = Run(workflow, durable=durable)
+    result = await run.finish()
+    assert result == {name: ANSWERS[name] for name in result}
+    assert run.asked == sorted(result)
+    assert run.numbers == list(range(len(result)))
+
+
+async def test_a_question_inside_a_durable_tool_doesnt_shift_the_next_one():
+    run = Run(in_a_tool)
+    assert await run.finish() == {"A": "one", "B": "two"}
+
+
+async def test_a_question_inside_a_remembered_tool_doesnt_shift_the_next_one():
+    class Memo:
+        results: dict = {}
+
+        def tool_call_key(self, name, _arguments):
+            return f"tool.{name}.0", "hash"
+
+        async def get_cached_tool_result(self, key, _hash):
+            return key in self.results, self.results.get(key)
+
+        async def cache_tool_result(self, key, _hash, result):
+            self.results[key] = result
+
+    class Remembers(Run):
+        memo = Memo()
+
+        def context(self):
+            context = super().context()
+            context._memo = self.memo
+            return context
+
+    run = Remembers(in_a_tool, durable=False)
+    assert await run.finish() == {"A": "one", "B": "two"}
+
+
+@pytest.mark.parametrize("durable", [True, False])
+async def test_the_pause_saves_which_question_each_number_is_of(durable):
+    run = Run(in_a_step_then_outside, durable=durable)
+    await run.finish()
+    events = {e["step_name"]: e["result"] for e in json.loads(run.pause["step_events"])}
+    assert events[f"{NAME}1"] == "0"
+    step, _, number = events[f"{NAME}0"].partition(":")
+    assert number == "0"
+    # The whole hash, so nobody can make two steps with the same name.
+    assert len(step) == 64 and int(step, 16)
+
+
+async def test_a_steps_name_cant_be_made_to_look_like_another_step():
+    seen = []
+
+    async def nested(context):
+        async def outer():
+            return await context.step("b", ask(context, "A"))
+
+        return await context.step("a", outer)
+
+    async def flat(context):
+        return await context.step("a/b", ask(context, "A"))
+
+    async def joined(context):
+        return await context.step("a4:step1:b", ask(context, "A"))
+
+    for workflow in (nested, flat, joined):
+        run = Run(workflow, durable=False)
+        await run.attempt()
+        seen += [
+            e["result"] for e in json.loads(run.pause["step_events"]) if NAME in e["step_name"]
+        ]
+    assert len(seen) == 3 == len(set(seen))
+
+
+@pytest.mark.parametrize("times", [1, 2])
+async def test_a_function_that_is_tried_again_asks_once(times):
+    tries = []
+
+    @function(
+        name=f"questions_retried_{times}", retries={"max_attempts": 3, "initial_interval_ms": 0}
+    )
+    async def retried(ctx):
+        answer = await ctx.parent.wait_for_user("A")
+        tries.append(answer)
+        if len(tries) <= times:
+            raise ValueError("again")
+        return answer
+
+    async def workflow(context):
+        async def handler(ctx):
+            ctx.parent = context
+            return await original(ctx)
+
+        from agnt5.function import FunctionRegistry
+
+        config = FunctionRegistry.get(f"questions_retried_{times}")
+        original, config.handler = config.handler, handler
+        try:
+            a = await context.step(retried)
+        finally:
+            config.handler = original
+        return {"A": a, "B": await context.wait_for_user("B")}
+
+    run = Run(workflow, durable=False)
+    assert await run.finish() == {"A": "one", "B": "two"}
+    assert run.asked == ["A", "B"]
+
+
+async def test_an_approval_after_a_step_that_asked_still_holds():
+    ran = []
+
+    @tool(name="refund_once", confirmation=True, auto_schema=True)
+    async def refund_once(ctx) -> str:
+        """Refund."""
+        ran.append("refund")
+        return "refunded"
+
+    async def workflow(context):
+        await context.step("sa", ask(context, "A"))
+        return await refund_once.invoke(context)
+
+    run = Run(workflow, durable=False)
+    await run.attempt()
+    run.answer("one")
+    await run.attempt()
+    assert run.asked[-1].startswith("Allow `refund_once`")
+    run.answer("approve")
+    assert await run.attempt() == "refunded"
+    assert ran == ["refund"]
+
+
+# Runs that began on an earlier version.
+
+
+async def unnamed(run: Run) -> Run:
+    """Take the names out of the pause, which is what 0.20.1 saved."""
+    events = [
+        e for e in json.loads(run.pause.get("step_events", "[]")) if NAME not in e["step_name"]
+    ]
+    run.pause["step_events"] = json.dumps(events)
+    return run
+
+
+async def until(run: Run, question: str) -> Run:
+    """Run to this question on the new version, then make the pause an old one.
+
+    The numbers are the same in both when nothing was skipped before.
+    """
+    while True:
+        assert await run.attempt() is None
+        if run.asked[-1] == question:
+            return await unnamed(run)
+        run.answer(ANSWERS[run.asked[-1]])
+
+
+async def stops(run: Run) -> None:
+    with pytest.raises(ActivationError) as caught:
+        await run.attempt()
+    assert caught.value.code is ActivationErrorCode.NON_DETERMINISTIC_REPLAY
+    for part in ("earlier version", "which question", "Start this run again"):
+        assert part in str(caught.value)
+
+
+async def three_outside_with_steps(context):
+    await context.step("first", lambda: 1)
+    a = await context.wait_for_user("A")
+    await context.step("second", lambda: 2)
+    b = await context.wait_for_user("B")
+    await context.step("third", lambda: 3)
+    return {"A": a, "B": b, "C": await context.wait_for_user("C")}
+
+
+@pytest.mark.parametrize("durable", [True, False])
+@pytest.mark.parametrize("redelivered", ["0", "1"])
+@pytest.mark.parametrize("question", ["A", "B", "C"])
+async def test_an_old_run_that_asks_outside_steps_goes_on(durable, redelivered, question):
+    run = await until(Run(three_outside_with_steps, durable=durable), question)
+    run.metadata["lease_attempt"] = redelivered
+    run.answer(ANSWERS[question])
+    assert await run.finish() == {"A": "one", "B": "two", "C": "three"}
+    assert run.asked == ["A", "B", "C"]
+
+
+@pytest.mark.parametrize("durable", [True, False])
+@pytest.mark.parametrize(
+    "workflow, question",
+    [(in_a_step_then_outside, "A"), (two_in_a_step_then_outside, "B"), (in_two_steps, "A")],
+)
+async def test_an_old_question_inside_a_step_keeps_its_answer(workflow, question, durable):
+    run = await until(Run(workflow, durable=durable), question)
+    run.answer(ANSWERS[question])
+    result = await run.finish()
+    assert result == {name: ANSWERS[name] for name in result}
+    assert run.asked == sorted(result)
+
+
+@pytest.mark.parametrize("durable", [True, False])
+@pytest.mark.parametrize("by_reference", ["true", "false"])
+@pytest.mark.parametrize(
+    "workflow, question",
+    [(in_a_step_then_outside, "B"), (two_in_a_step_then_outside, "C"), (in_two_steps, "B")],
+)
+async def test_an_old_run_stops_after_a_finished_step_that_asked(
+    workflow, question, durable, by_reference
+):
+    run = Run(workflow, durable=durable, resume_state_by_reference_v1=by_reference)
+    await until(run, question)
+    run.answer(ANSWERS[question])
+    await stops(run)
+
+
+async def test_a_workflow_that_catches_the_stop_cant_go_on():
+    async def workflow(context):
+        await context.step("sa", ask(context, "A"))
+        try:
+            await context.wait_for_user("B")
+        except ActivationError:
+            pass
+        return await context.step("pay", lambda: paid.append(1))
+
+    paid: list[int] = []
+    run = await until(Run(workflow), "B")
+    run.answer("two")
+    await stops(run)
+    assert paid == []
+
+
+async def test_an_old_run_stops_when_the_step_finished_in_a_lost_attempt():
+    # The worker died after the step that asked finished, before the next pause.
+    async def workflow(context):
+        a = await context.step("sa", ask(context, "A"))
+        if lost.pop(0) if lost else False:
+            raise ConnectionError("the worker died here")
+        return {"A": a, "B": await context.wait_for_user("B")}
+
+    lost = [True]
+    run = await until(Run(workflow), "A")
+    run.answer("one")
+    with pytest.raises(ConnectionError):
+        await run.attempt()
+    run.metadata["lease_attempt"] = "1"
+    await stops(run)
+
+
+async def test_a_new_run_goes_on_after_a_lost_attempt():
+    async def workflow(context):
+        a = await context.step("sa", ask(context, "A"))
+        if lost.pop(0) if lost else False:
+            raise ConnectionError("the worker died here")
+        return {"A": a, "B": await context.wait_for_user("B")}
+
+    lost = [True]
+    run = Run(workflow)
+    await run.attempt()
+    run.answer("one")
+    with pytest.raises(ConnectionError):
+        await run.attempt()
+    run.metadata["lease_attempt"] = "1"
+    assert await run.finish() == {"A": "one", "B": "two"}
+
+
+async def test_a_steps_first_attempt_doesnt_prove_that_it_asked_nothing():
+    # A step recorded with one write leaves no attempt when it pauses.
+    async def workflow(context):
+        await context.step("sa", lambda: "done")
+        return await context.wait_for_user("B")
+
+    run = Run(workflow, resume_state_by_reference_v1="true")
+    run.journal.saved("step:sa:0", "done")
+    run.saved_by_an_earlier_version("one", "two")
+    await stops(run)
+
+
+@pytest.mark.parametrize("attempts, stopped", [(1, False), (2, True)])
+async def test_an_old_tool_that_ran_more_than_once_may_have_asked(attempts, stopped):
+    @tool(name=f"looks_up_{attempts}", auto_schema=True)
+    async def looks_up(ctx) -> str:
+        """Look up."""
+        return "found"
+
+    async def workflow(context):
+        await looks_up.invoke(context)
+        return [await context.wait_for_user("A"), await context.wait_for_user("B")]
+
+    run = await until(Run(workflow), "B")
+    for identity in run.journal.attempts:
+        run.journal.attempts[identity] = attempts
+    run.answer("two")
+    if stopped:
+        await stops(run)
+    else:
+        assert await run.attempt() == ["one", "two"]
+
+
+def ask_then_fail(context):
+    async def body():
+        await context.wait_for_user("A")
+        raise ConnectionError("no route")
+
+    return body
+
+
+async def test_an_old_step_that_failed_after_asking_stops_the_run():
+    async def workflow(context):
+        try:
+            await context.step("sa", ask_then_fail(context))
+        except ConnectionError:
+            pass
+        return await context.wait_for_user("B")
+
+    run = await until(Run(workflow), "B")
+    run.answer("two")
+    await stops(run)
+
+
+async def in_branches(context):
+    async def branch(name):
+        await context.step(f"before {name}", lambda: name)
+        return await context.wait_for_user(name)
+
+    return await asyncio.gather(branch("A"), branch("B"))
+
+
+async def test_a_branchs_old_answer_is_used_when_the_text_is_the_same():
+    run = await until(Run(in_branches), "A")
+    run.answer("one")
+    assert await run.finish() == ["one", "two"]
+    assert run.asked == ["A", "B"]
+
+
+@pytest.mark.parametrize("durable", [True, False])
+async def test_a_branchs_old_answer_stops_the_run_when_the_text_differs(durable):
+    run = await until(Run(in_branches, durable=durable), "A")
+    # The other branch was first when the run paused.
+    run.pause["question"] = "B"
+    run.answer("two")
+    await stops(run)
+
+
+async def test_an_old_run_stops_when_its_branches_have_several_answers():
+    run = await until(Run(in_branches), "B")
+    run.answer("two")
+    await stops(run)
+
+
+async def test_the_workflow_can_ask_beside_a_branch():
+    async def workflow(context):
+        async def branch():
+            await context.step("slow", lambda: 1)
+            await asyncio.sleep(0.05)
+            return await context.wait_for_user("A")
+
+        beside = asyncio.ensure_future(branch())
+        await asyncio.sleep(0.001)
+        try:
+            return await context.wait_for_user("B")
+        finally:
+            beside.cancel()
+
+    run = Run(workflow)
+    await run.attempt()
+    await unnamed(run)
+    run.pause["question"] = "A"
+    run.answer("one")
+    await stops(run)
+
+
+async def test_a_question_that_changes_its_text_still_gets_its_answer():
+    asked = []
+
+    async def workflow(context):
+        asked.append(1)
+        return await context.wait_for_user(f"Approve? (try {len(asked)})")
+
+    run = Run(workflow)
+    await run.attempt()
+    await unnamed(run)
+    run.answer("yes")
+    assert await run.attempt() == "yes"
+
+
+async def test_an_old_run_is_named_from_its_next_pause_on():
+    async def workflow(context):
+        a = await context.wait_for_user("A")
+        b = await context.step("sb", ask(context, "B"))
+        return {"A": a, "B": b, "C": await context.wait_for_user("C")}
+
+    run = await until(Run(workflow), "A")
+    run.answer("one")
+    assert await run.finish() == {"A": "one", "B": "two", "C": "three"}
+
+
+async def test_an_earlier_version_can_read_the_pause():
+    # 0.20.1 loads every entry as a finished step and looks answers up by number.
+    run = Run(in_a_step_then_outside)
+    await run.attempt()
+    run.answer("one")
+    await run.attempt()
+    completed, _ = _recorded_steps(run.pause)
+    assert completed["user_response:run-1:0"] == "one"
+    assert run.pause["pause_index"] == "1"
+    assert run.pause["step_name"] == "wait_for_user_1"
+
+
+# Serverless: a dispatch brings the latest answer only, and the checkpoint.
+
+
+class Serverless:
+    def __init__(self, workflow):
+        self.workflow, self.checkpoint, self.metadata = workflow, {}, {}
+        self.asked: list[str] = []
+
+    async def attempt(self):
+        context = WorkerlessContext(
+            invocation_id="invocation-1",
+            run_id="run-1",
+            attempt=0,
+            component_name="workflow",
+            checkpoints=json.loads(json.dumps(self.checkpoint)),
+            metadata=self.metadata,
+        )
+        try:
+            return await self.workflow(context)
+        except WorkerlessWaitingForUserInput as pause:
+            self.checkpoint = pause.checkpoint
+            self.asked.append(pause.question)
+            self.metadata = {"pause_index": str(pause.pause_index), "input_type": "text"}
+            return None
+
+    async def finish(self):
+        for _ in range(10):
+            result = await self.attempt()
+            if result is not None:
+                return result
+            self.metadata["user_response"] = ANSWERS[self.asked[-1]]
+        raise AssertionError(f"still asking: {self.asked}")
+
+
+async def outside_steps(context):
+    return {"A": await context.wait_for_user("A"), "B": await context.wait_for_user("B")}
+
+
+@pytest.mark.parametrize("workflow", [*ORDERS, outside_steps])
+async def test_serverless_asks_each_question_once(workflow):
+    run = Serverless(workflow)
+    result = await run.finish()
+    assert result == {name: ANSWERS[name] for name in result}
+    assert run.asked == sorted(result)
+
+
+async def test_serverless_questions_asked_together_keep_their_own_answers():
+    used = []
+
+    async def workflow(context):
+        await context.step("sa", ask(context, "A"))
+
+        async def branch(name):
+            used.append((name, await context.wait_for_user(name)))
+
+        for done in await asyncio.gather(branch("B"), branch("D"), return_exceptions=True):
+            if isinstance(done, BaseException):
+                raise done
+        return "done"
+
+    assert await Serverless(workflow).finish() == "done"
+    assert set(used) == {("B", "two"), ("D", "four")}
+
+
+@pytest.mark.parametrize(
+    "workflow, pause_index, asked",
+    [
+        (in_a_step_then_outside, 0, ["B"]),
+        # The question inside the step moved this one, so it is asked again.
+        (in_a_step_then_outside, 1, ["B"]),
+        (outside_steps, 0, ["B"]),
+        # An earlier version didn't keep the first answer.
+        (outside_steps, 1, ["A", "B"]),
+    ],
+)
+async def test_an_old_serverless_run_goes_on(workflow, pause_index, asked):
+    run = Serverless(workflow)
+    run.metadata = {
+        "pause_index": str(pause_index),
+        "input_type": "text",
+        "user_response": ["one", "two"][pause_index],
+    }
+    if pause_index and workflow is in_a_step_then_outside:
+        run.checkpoint = {"step:sa": "one", "__agnt5__/step@sa": 0}
+    result = await run.finish()
+    assert result == {"A": "one", "B": "two"}
+    assert run.asked == asked

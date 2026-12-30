@@ -80,7 +80,13 @@ from ..lm.events import (
 from ..lm.model_caps import rejects_sampling_params
 from ..lm.types import add_unique_citations, citations_from_dicts
 from ..state import is_durable_run
-from ..tool import Tool, ToolRegistry, _AgentCallbacks, require_agent_can_pause
+from ..tool import (
+    Tool,
+    ToolRegistry,
+    _AgentCallbacks,
+    _find_workflow_context,
+    require_agent_can_pause,
+)
 from ..types import TriggerSpec
 from .agents_md import AgentsMdSource, load_agents_md, render_guidance
 from .context import AgentContext
@@ -1165,6 +1171,11 @@ class Agent:
             admitted = decision
             activation_token = _set_current_activation(decision)
 
+        def on_skipped(attempt):
+            workflow_ctx = _find_workflow_context(ctx)
+            if workflow_ctx is not None:
+                workflow_ctx._questions.skipped(attempt=attempt)
+
         async def execute() -> Dict[str, Any]:
             # The CHILD activation is this agent's agent.* record: the run loop
             # skips its own lifecycle events and parents iterations to it.
@@ -1190,6 +1201,7 @@ class Agent:
                     decode_output=deserialize,
                     latency_ms=lambda: int((_time.monotonic() - started_at) * 1000),
                     on_admitted=on_admitted,
+                    on_skipped=on_skipped,
                     failure_error_code="CHILD_FAILED",
                     failure_retryable=True,
                     failure_external_outcome_certainty="UNKNOWN",

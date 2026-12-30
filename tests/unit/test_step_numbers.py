@@ -40,6 +40,7 @@ ANSWERED = {
     "user_response": "yes",
     "pause_index": "0",
     "step_correlation_id": "pause-1",
+    "lease_attempt": "0",
 }
 
 

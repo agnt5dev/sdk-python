@@ -10,6 +10,7 @@ import functools
 import inspect
 import json
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -27,6 +28,7 @@ from typing import (
 
 from docstring_parser import parse as parse_docstring
 
+from . import _questions
 from ._capture import span_payload_policy
 from ._connected_accounts import _strings, run_plain_handler, running_tool
 from ._context_param import context_parameter_name
@@ -621,7 +623,7 @@ class Tool:
             {
                 "tool": self.name,
                 "arguments": arguments,
-                "pause": workflow_ctx._workflow_entity._pause_index,
+                "pause": workflow_ctx._questions.position,
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -735,6 +737,16 @@ class Tool:
         if injected_fault:
             raise RuntimeError(injected_fault)
 
+        # A finished call may not run again when the run resumes, so a question
+        # its body asks is counted inside it. A tool that waits for a person
+        # always runs, and its question is the caller's own.
+        workflow_ctx = _find_workflow_context(ctx) if allow_memo else None
+        work = (
+            workflow_ctx._questions.called(f"tool:{self.name}")
+            if workflow_ctx is not None and not self.waits_for_user
+            else None
+        )
+
         # Check for memoization before tool execution
         step_key = None
         content_hash = None
@@ -748,6 +760,8 @@ class Tool:
             found, cached_result = await memo.get_cached_tool_result(step_key, content_hash)
             if found:
                 logger.debug(f"Tool call {step_key} served from memoization cache")
+                if workflow_ctx is not None:
+                    workflow_ctx._questions.skipped()
                 return cached_result
 
         # Set context in task-local storage for automatic propagation to nested calls
@@ -778,10 +792,11 @@ class Tool:
                     },
                 ) as span:
                     # Handler is already async (validated in tool() decorator)
-                    if callbacks is not None and callbacks.around is not None:
-                        result = await callbacks.around(lambda: self.handler(ctx, **kwargs))
-                    else:
-                        result = await self.handler(ctx, **kwargs)
+                    with nullcontext() if work is None else _questions.inside(work):
+                        if callbacks is not None and callbacks.around is not None:
+                            result = await callbacks.around(lambda: self.handler(ctx, **kwargs))
+                        else:
+                            result = await self.handler(ctx, **kwargs)
 
                     for key, value in payload_policy.attributes("output", result).items():
                         span.set_attribute(key, value)
@@ -871,6 +886,7 @@ class Tool:
             ActivationRecoveryPolicy.IDEMPOTENT_RETRY,
             ActivationRecoveryPolicy.DURABLE_STEPS,
         }
+        workflow_ctx = _find_workflow_context(ctx)
         try:
             result, _receipt = await activation_client.run(
                 request,
@@ -884,6 +900,11 @@ class Tool:
                 failure_external_outcome_certainty="UNKNOWN",
                 failure_is_result=failure_is_result,
                 failure_is_raised_again=True,
+                on_skipped=(
+                    None
+                    if workflow_ctx is None
+                    else lambda attempt: workflow_ctx._questions.skipped(attempt=attempt)
+                ),
             )
             return result
         finally:

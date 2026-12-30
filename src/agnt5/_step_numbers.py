@@ -14,7 +14,7 @@ import hashlib
 from collections import defaultdict
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NoReturn
 
 from .exceptions import ActivationError, ActivationErrorCode
 
@@ -123,15 +123,19 @@ class StepNumbers:
         if self._stopped:
             raise ActivationError(ActivationErrorCode.NON_DETERMINISTIC_REPLAY, self._stopped)
 
-    def stop(self, name: str) -> None:
-        self._stopped = (
+    def stop_because(self, reason: str) -> NoReturn:
+        """Stop the run for a reason the worker can't get past."""
+        self._stopped = reason
+        raise ActivationError(ActivationErrorCode.NON_DETERMINISTIC_REPLAY, reason)
+
+    def stop(self, name: str) -> NoReturn:
+        self.stop_because(
             f"step {name!r} already finished in this run under another number. The run began on "
             "an earlier SDK version, which numbered steps differently when a step ran inside "
             f"another, so going on could run {name!r} again or give it another step's result. "
             "Start the run again. A run that is still paused can also finish on the earlier "
             f"version, but that runs {name!r} a second time."
         )
-        self.raise_if_stopped()
 
     async def finished(
         self, client: ActivationClient, project_id: str, run_id: str, keys: list[str]

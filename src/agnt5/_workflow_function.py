@@ -6,6 +6,7 @@ import asyncio
 import inspect
 from typing import Any
 
+from ._questions import restart_work
 from ._retry_utils import calculate_backoff_delay
 from .types import BackoffPolicy
 
@@ -25,6 +26,8 @@ async def call_workflow_function(
     from .activation import current_activation
 
     for attempt in range(maximum):
+        if attempt:
+            restart_work()
         activation = current_activation()
         function_context._attempt = activation.attempt - 1 if activation else attempt
         call_kwargs = dict(kwargs)
