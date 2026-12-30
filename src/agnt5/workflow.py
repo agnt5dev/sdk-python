@@ -214,6 +214,9 @@ class WorkflowContext(Context):
         in_worker = self._worker is not None or self._checkpoint_client is not None
         if durable or self._activation_client is not None or not in_worker:
             return await super().now()
+        from .activation import refuse_unrecorded_steps
+
+        refuse_unrecorded_steps(self._trace_metadata)
         # A runtime without durable activations records steps by name, so the
         # name says which read this is and which step it is inside.
         scope = self.current_memo_namespace()
@@ -717,7 +720,7 @@ class WorkflowContext(Context):
             handler_name = handler
 
         # Generate unique step name for lifecycle display and a stable activation key.
-        from .activation import stable_step_key
+        from .activation import refuse_unrecorded_steps, stable_step_key
 
         ordinal = self._next_step_ordinal()
         step_name = f"{handler_name}_{ordinal}"
@@ -743,6 +746,8 @@ class WorkflowContext(Context):
                     kwargs,
                 ),
             )
+
+        refuse_unrecorded_steps(self._trace_metadata)
 
         # Generate unique event_id for this step (for hierarchy tracking)
         step_event_id = str(uuid.uuid4())
@@ -1083,6 +1088,10 @@ class WorkflowContext(Context):
                 ),
             )
 
+        from .activation import refuse_unrecorded_steps
+
+        refuse_unrecorded_steps(self._trace_metadata)
+
         # Generate identifiers for this step and its event correlation.
         step_event_id = str(uuid.uuid4())
         step_correlation_id = generate_cid()
@@ -1328,6 +1337,10 @@ class WorkflowContext(Context):
                 delay_ms=max(1, math.ceil(seconds * 1000)),
             )
             return
+
+        from .activation import refuse_unrecorded_steps
+
+        refuse_unrecorded_steps(self._trace_metadata)
 
         # Check if sleep was already started (replay scenario)
         if self._workflow_entity.has_completed_step(step_key):

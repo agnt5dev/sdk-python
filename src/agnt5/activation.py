@@ -14,6 +14,7 @@ import math
 import struct
 import sys
 import time
+from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, replace
@@ -2219,6 +2220,21 @@ def activation_id(
     encoded += _frame(stable_key.encode("utf-8"))
     digest = base64.urlsafe_b64encode(hashlib.sha256(encoded).digest()).rstrip(b"=").decode()
     return f"actv1_{digest}"
+
+
+def refuse_unrecorded_steps(metadata: Mapping[str, str] | None) -> None:
+    """Raise when this worker's own settings keep it from recording steps.
+
+    The native layer names the cause in the dispatch. Without it, the runtime
+    offers no durable steps or there is no worker, and steps run unrecorded.
+    """
+    cause = (metadata or {}).get("durable_activation_unavailable")
+    if cause:
+        raise ActivationError(
+            ActivationErrorCode.DURABILITY_UNAVAILABLE,
+            "this worker can't record steps or pauses, so a restart would run them again: "
+            + cause,
+        )
 
 
 def stable_step_key(name: str, ordinal: int, explicit_key: str | None = None) -> str:

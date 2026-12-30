@@ -7,6 +7,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking for misconfigured workers:** a worker whose own settings keep it from recording steps in the runtime refuses `ctx.step`, `ctx.sleep` and `ctx.now` with `ActivationError` (`DURABILITY_UNAVAILABLE`), which names the setting and the fix. That is a worker with `AGNT5_DURABLE_ACTIVATION_MODE=disabled`, or with an `AGNT5_ACTIVATION_ARTIFACT_SHA256` that isn't a SHA-256 or doesn't match its deployment. Before, it logged a warning and kept steps in memory, so a restart ran finished steps again and started pauses over. Runtimes that offer no durable steps, and contexts with no worker, work as before.
+
 ### Fixed
 
 - **Agent and tool spans no longer carry payloads unless you opt in.** An agent's message and answer, and a tool's arguments and result, went to your trace backend as `input.data` and `output.data` whatever you set, credentials included. They now follow the same settings as the other spans: off by default, on with `AGNT5_CAPTURE_CONTENT_MODE=redacted` or `full`, or with `AGNT5_LLM_CAPTURE_CONTENT=true`. When on, credential fields are redacted and `Worker(span_payload_redactor=...)` runs on them. A value the SDK can't turn into JSON is left out instead of recorded as its `repr`. Run events are unchanged, so Studio shows the same inputs and outputs. If your traces already hold credentials from tool arguments, rotate them.
