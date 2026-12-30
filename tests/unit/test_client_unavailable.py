@@ -1,0 +1,105 @@
+"""A 503 says nothing about the run, so a wait for the run goes on through it."""
+
+import inspect
+
+import httpx
+import pytest
+
+from agnt5.client import AsyncClient, Client, RunError
+
+pytestmark = pytest.mark.parametrize("client_class", [Client, AsyncClient])
+
+BUSY = httpx.Response(503, json={"error": "restarting", "error_code": "UNAVAILABLE"})
+OUTPUT_REF = {"ref": "s3://outputs/run-1.json", "size_bytes": 1, "sha256": "abc"}
+
+
+class Gateway:
+    """Answers each path from its list, then repeats the list's last answer."""
+
+    def __init__(self, status=None, result=None, output=None):
+        self.answers = {
+            "/v1/status/run-1": status or [{"run_id": "run-1", "status": "completed"}],
+            "/v1/result/run-1": result
+            or [{"run_id": "run-1", "status": "completed", "output": "done"}],
+            "/v1/runs/run-1/output": output or [{"output": "large"}],
+        }
+        self.calls = []
+
+    def __call__(self, request):
+        self.calls.append(request.url.path)
+        answers = self.answers[request.url.path]
+        answer = answers.pop(0) if len(answers) > 1 else answers[0]
+        if isinstance(answer, httpx.Response):
+            return httpx.Response(answer.status_code, content=answer.content)
+        return httpx.Response(200, json=answer)
+
+
+async def call(client_class, gateway, method, *args, **kwargs):
+    client = client_class("http://gateway.test")
+    transport = httpx.MockTransport(gateway)
+    client._client = (
+        httpx.Client(transport=transport)
+        if client_class is Client
+        else httpx.AsyncClient(transport=transport)
+    )
+    answer = getattr(client, method)(*args, **kwargs)
+    return await answer if inspect.isawaitable(answer) else answer
+
+
+@pytest.mark.parametrize("busy_result", [BUSY, httpx.Response(503, content=b"<html>")])
+async def test_wait_for_result_waits_through_503(client_class, busy_result):
+    running = {"run_id": "run-1", "status": "running"}
+    completed = {"run_id": "run-1", "status": "completed"}
+    gateway = Gateway(
+        status=[BUSY, running, BUSY, completed],
+        result=[busy_result, {"run_id": "run-1", "status": "completed", "output": "done"}],
+    )
+    result = await call(
+        client_class, gateway, "wait_for_result", "run-1", timeout=5, poll_interval=0.001
+    )
+    assert result.is_success and result.output == "done"
+
+
+async def test_wait_for_result_times_out_when_503_never_ends(client_class):
+    result = await call(
+        client_class,
+        Gateway(status=[BUSY]),
+        "wait_for_result",
+        "run-1",
+        timeout=0.03,
+        poll_interval=0.005,
+    )
+    assert result.status.value == "timeout" and result.error.code == "TIMEOUT"
+    assert "last answered 503" in result.error.message
+
+
+async def test_wait_for_result_raises_other_errors_at_once(client_class):
+    gateway = Gateway(status=[httpx.Response(401, json={"error": "bad key"})])
+    with pytest.raises(httpx.HTTPStatusError, match="401"):
+        await call(client_class, gateway, "wait_for_result", "run-1", poll_interval=0.001)
+    assert len(gateway.calls) == 1
+
+
+async def test_wait_for_output_waits_through_503(client_class):
+    stored = {"run_id": "run-1", "status": "completed", "output_ref": OUTPUT_REF}
+    gateway = Gateway(result=[stored], output=[BUSY, BUSY, {"output": "large"}])
+    output = await call(
+        client_class, gateway, "wait_for_output", "run-1", timeout=5, poll_interval=0.001
+    )
+    assert output == "large"
+
+
+async def test_wait_for_output_raises_the_503_when_its_time_is_up(client_class):
+    stored = {"run_id": "run-1", "status": "completed", "output_ref": OUTPUT_REF}
+    gateway = Gateway(result=[stored], output=[BUSY])
+    with pytest.raises(httpx.HTTPStatusError, match="503"):
+        await call(
+            client_class, gateway, "wait_for_output", "run-1", timeout=0.03, poll_interval=0.005
+        )
+    assert gateway.calls.count("/v1/runs/run-1/output") > 1
+
+
+async def test_wait_for_output_still_raises_a_failed_run(client_class):
+    failed = {"run_id": "run-1", "status": "failed", "error": "card declined"}
+    with pytest.raises(RunError, match="card declined"):
+        await call(client_class, Gateway(result=[failed]), "wait_for_output", "run-1")
