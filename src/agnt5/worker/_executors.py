@@ -170,7 +170,13 @@ def _resolve_activation_client(executor: Any, metadata: dict[str, str] | None) -
 
 
 def _workflow_dispatch_metadata(request: Any) -> dict[str, str]:
-    """Merge bounded runtime-authored continuation state into dispatch metadata."""
+    """Merge bounded runtime-authored continuation state into dispatch metadata.
+
+    A dispatch can hold two saved states: the one from the run's last question,
+    and the last sleep's continuation. The newer one wins. A sleep is the newer
+    one if it saved the answer to that question. The timer's own keys can't
+    say, because they stay on the run when it asks its next question.
+    """
 
     metadata = dict(getattr(request, "metadata", None) or {})
     encoded = metadata.get("continuation_b64", "")
@@ -181,8 +187,13 @@ def _workflow_dispatch_metadata(request: Any) -> dict[str, str]:
         continuation = json.loads(base64.urlsafe_b64decode(encoded + padding))
         if not isinstance(continuation, dict):
             raise ValueError("continuation must be an object")
+        answer = f"user_response:{request.invocation_id}:{metadata.get('pause_index', '0')}"
+        sleep_is_newer = answer in (continuation.get("completed_steps") or {})
+        if sleep_is_newer:
+            # Older runtimes repeat the last answer when a timer fires.
+            metadata.pop("user_response", None)
         for key in ("completed_steps", "step_events", "workflow_state"):
-            if key not in metadata and key in continuation:
+            if key in continuation and (sleep_is_newer or key not in metadata):
                 metadata[key] = json.dumps(
                     continuation[key], ensure_ascii=False, separators=(",", ":")
                 )
@@ -191,9 +202,10 @@ def _workflow_dispatch_metadata(request: Any) -> dict[str, str]:
         ):
             metadata["workflow_correlation_id"] = continuation["workflow_correlation_id"]
         # From this pause alone: a run's metadata can still hold an earlier one's.
-        metadata.pop(STEP_NUMBERING, None)
-        if isinstance(continuation.get(STEP_NUMBERING), str):
-            metadata[STEP_NUMBERING] = continuation[STEP_NUMBERING]
+        if "user_response" not in metadata:
+            metadata.pop(STEP_NUMBERING, None)
+            if isinstance(continuation.get(STEP_NUMBERING), str):
+                metadata[STEP_NUMBERING] = continuation[STEP_NUMBERING]
     except (ValueError, TypeError, json.JSONDecodeError) as e:
         # The continuation carries the run's completed steps and state. A run
         # resumed without them would start from empty state and save it over

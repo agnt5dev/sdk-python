@@ -204,7 +204,12 @@ class WorkflowContext(Context):
         # The same with the steps inside others, as earlier versions counted.
         self._old_step_counter: int = 0
         self._step_numbers = StepNumbers(trace_metadata)
-        self._questions = Questions(workflow_entity, trace_metadata, self._step_numbers)
+        self._questions = Questions(
+            workflow_entity,
+            trace_metadata,
+            self._step_numbers,
+            durable=activation_client is not None,
+        )
         self._sequence_number: int = 0  # Global sequence for checkpoints
         self._checkpoint_client = checkpoint_client
         self._activation_client = activation_client
@@ -868,9 +873,11 @@ class WorkflowContext(Context):
             else ("function", handler_name, activation_key)
         )
 
+        unkeyed = f"function:{handler_name}" if activation_key is None else ""
+
         # Check if step already completed (for replay)
         if self._workflow_entity.has_completed_step(saved_name):
-            self._questions.skipped(saved_name)
+            self._questions.skipped(saved_name, unkeyed=unkeyed)
             result = self._workflow_entity.get_completed_step(saved_name)
             self._logger.info(f"🔄 Replaying cached step: {step_name}")
             # Emit a step.completed event with cache_hit metadata so tests can
@@ -980,7 +987,9 @@ class WorkflowContext(Context):
                 try:
                     from ._workflow_function import call_workflow_function
 
-                    with inside(*work):
+                    retries = func_config.retries
+                    retried = retries is not None and retries.max_attempts > 1
+                    with inside(*work, retried=retried, unkeyed=unkeyed):
                         result = await call_workflow_function(
                             self, func_config, func_ctx, step_name, args, kwargs
                         )
@@ -1223,6 +1232,7 @@ class WorkflowContext(Context):
         # Generate identifiers for this step and its event correlation.
         step_event_id = str(uuid.uuid4())
         step_correlation_id = generate_cid()
+        unkeyed = "" if call.number == "key" else f"step:{name}"
 
         # Check platform-side memoization first
         if self._checkpoint_client:
@@ -1244,7 +1254,7 @@ class WorkflowContext(Context):
                     # Deserialize cached output
                     cached_value = json.loads(result.cached_output.decode("utf-8"))
                     self._logger.info(f"🔄 Replaying memoized step from platform: {name}")
-                    self._questions.skipped(self._saved_steps.key_of(call))
+                    self._questions.skipped(self._saved_steps.key_of(call), unkeyed=unkeyed)
                     # Also record locally for consistency
                     self._saved_steps.save(call, cached_value)
                     return cached_value
@@ -1261,7 +1271,7 @@ class WorkflowContext(Context):
             self._questions.skipped()
             raise
         if saved:
-            self._questions.skipped(self._saved_steps.key_of(call))
+            self._questions.skipped(self._saved_steps.key_of(call), unkeyed=unkeyed)
             self._logger.info(f"🔄 Replaying checkpoint from local cache: {name}")
             return result
 
@@ -1290,7 +1300,7 @@ class WorkflowContext(Context):
             with (
                 self.memo_child_scope("step", step_key),
                 call.running(),
-                inside("step", call.label),
+                inside("step", call.label, unkeyed=unkeyed),
             ):
                 if inspect.isasyncgen(func_or_awaitable):
                     # Direct async generator - consume while forwarding events
@@ -1734,6 +1744,8 @@ class WorkflowContext(Context):
         # hasn't happened.
         if self._activation_client is not None:
             await self._activation_client.drain(self.run_id)
+        else:
+            self._saved_steps.asked()
 
         # No cached response - this is a fresh execution, emit step.started
         step_correlation_id = generate_cid()

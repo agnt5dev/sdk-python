@@ -284,6 +284,7 @@ class WorkerlessContext:
         if answered:
             return answer
 
+        self._steps.asked()
         step_name = f"wait_for_user_{pause_index}"
         raise WorkerlessWaitingForUserInput(
             question=question,

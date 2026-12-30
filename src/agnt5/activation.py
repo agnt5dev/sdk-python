@@ -664,6 +664,7 @@ def _set_current_activation(
     identity: str = "",
     interrupted: bool | None = None,
     again: bool = False,
+    retried: bool = False,
 ) -> tuple[Token, ...]:
     activation_token = _current_activation.set(
         ActivationExecution(
@@ -684,7 +685,7 @@ def _set_current_activation(
         _display_parent_correlation_id.set(""),
         _activation_ordinals.set({}),
         _enclosing.set(enclosing),
-        _questions.enter(enclosing.identity, again=again),
+        _questions.enter(enclosing.identity, again=again, retried=retried, resumed=interrupted),
     )
 
 
