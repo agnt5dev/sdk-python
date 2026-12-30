@@ -7,9 +7,10 @@ from types import SimpleNamespace
 import pytest
 
 from agnt5 import Agent, Context, tool
-from agnt5._capture import SpanPayloadPolicy
+from agnt5._capture import SpanPayloadPolicy, model_span_redactor
 from agnt5._serialization import serialize
 from agnt5.agent import handoff
+from agnt5.context import _current_context, set_current_context
 from agnt5.lm import GenerateResponse, LanguageModel
 from agnt5.lm.events import (
     LMCompleted,
@@ -261,3 +262,35 @@ async def test_the_workers_redaction_hook_runs_on_agent_and_tool_spans(spans, mo
     for attributes in spans.values():
         assert json.loads(attributes["input.data"]) == {"hook": "ran"}
         assert json.loads(attributes["output.data"]) == {"hook": "ran"}
+
+
+def test_a_model_span_gets_the_redaction_of_the_run_that_makes_the_call(monkeypatch):
+    messages = json.dumps(
+        [
+            {"role": "user", "parts": [{"type": "text", "content": QUESTION}]},
+            {"role": "user", "parts": [{"type": "text", "content": f'{{"api_key": "{API_KEY}"}}'}]},
+        ]
+    )
+    context = Context(run_id="run-1", correlation_id="cid-1", parent_correlation_id="parent-1")
+    context._span_payload_policy = SpanPayloadPolicy(
+        lambda value: json.loads(json.dumps(value).replace("jane@example.com", "[email]"))
+    )
+    token = set_current_context(context)
+    try:
+        redact = model_span_redactor()
+    finally:
+        _current_context.reset(token)
+
+    assert redact(messages) is None
+
+    # A prompt is often longer than the cap on the other spans' payloads.
+    monkeypatch.setenv("AGNT5_SPAN_ATTRIBUTE_VALUE_MAX_BYTES", "16")
+    monkeypatch.setenv("AGNT5_CAPTURE_CONTENT_MODE", "full")
+    recorded = json.loads(redact(messages))
+    assert recorded[0]["parts"][0]["content"] == "Refund order 42 for [email]"
+    assert recorded[1]["parts"][0]["content"] == {"api_key": "[REDACTED]"}
+
+    # Outside a run there is no hook, but credentials are still taken out.
+    recorded = json.loads(model_span_redactor()(messages))
+    assert recorded[0]["parts"][0]["content"] == QUESTION
+    assert recorded[1]["parts"][0]["content"] == {"api_key": "[REDACTED]"}

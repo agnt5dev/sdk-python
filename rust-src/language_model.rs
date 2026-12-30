@@ -9,8 +9,8 @@ use agnt5_sdk_core::lm::{
     FireworksProvider, GenerateRequest, GenerateResponse, GenerationConfig, GoogleProvider,
     GroqProvider, HuggingFaceProvider, JsonSchemaFormat, LanguageModel, LeptonProvider, Message,
     MessageRole, MistralProvider, Modality, MoonshotProvider, OllamaProvider, OpenAiProvider,
-    OpenRouterProvider, PromptCacheConfig, ReasoningEffort, ResponseFormat, StreamChunk,
-    StreamHandle, StreamRequest, TogetherProvider, TokenUsage, ToolCall, ToolChoice,
+    OpenRouterProvider, PromptCacheConfig, ReasoningEffort, ResponseFormat, SpanContentRedactor,
+    StreamChunk, StreamHandle, StreamRequest, TogetherProvider, TokenUsage, ToolCall, ToolChoice,
     ToolDefinition, XaiProvider,
 };
 use futures::StreamExt;
@@ -297,6 +297,7 @@ impl PyLanguageModel {
                 }
             }
         };
+        let otel_context = with_span_redactor(py, otel_context);
 
         // Use pyo3-async-runtimes with proper runtime context
         let locals = TaskLocals::with_running_loop(py)?.copy_context(py)?;
@@ -452,6 +453,7 @@ impl PyLanguageModel {
                 }
             }
         };
+        let otel_context = with_span_redactor(py, otel_context);
 
         // Use pyo3-async-runtimes with proper runtime context for streaming
         let locals = TaskLocals::with_running_loop(py)?.copy_context(py)?;
@@ -604,6 +606,7 @@ impl PyLanguageModel {
                 }
             }
         };
+        let otel_context = with_span_redactor(py, otel_context);
 
         // Create channel for streaming chunks
         let (tx, rx) = mpsc::channel::<Result<PyStreamChunk, SdkError>>(32);
@@ -2153,6 +2156,34 @@ fn extract_current_span_context_from_python(py: Python<'_>) -> PyResult<Option<O
     let ctx = agnt5_sdk_core::extract_context_from_runtime_message(&metadata);
 
     Ok(Some(ctx))
+}
+
+/// Give a model call the run's span redaction, which SDK Core applies to the
+/// prompt, answer and tool definitions if content capture is on.
+fn with_span_redactor(py: Python<'_>, context: Option<OtelContext>) -> Option<OtelContext> {
+    let redact = py
+        .import("agnt5._capture")
+        .and_then(|capture| capture.call_method0("model_span_redactor"));
+    let redactor = match redact {
+        Ok(redact) => {
+            let redact = redact.unbind();
+            SpanContentRedactor::new(move |text| {
+                Python::attach(|py| {
+                    redact
+                        .call1(py, (text,))
+                        .and_then(|text| text.extract::<Option<String>>(py))
+                        .unwrap_or(None)
+                })
+            })
+        }
+        // Without its redaction, content must not be recorded.
+        Err(_) => SpanContentRedactor::new(|_| None),
+    };
+    Some(
+        context
+            .unwrap_or_else(OtelContext::current)
+            .with_value(redactor),
+    )
 }
 
 /// Register the language model bindings with the Python module.
