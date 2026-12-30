@@ -644,7 +644,7 @@ async def run_durable_step(
         release()
         activation_cid = decision.activation_id
         activation_token = _set_current_activation(
-            decision, identity=identity, interrupted=interrupted
+            decision, identity=identity, interrupted=interrupted, again=failed_once
         )
         context._step_event_stack.append(decision.activation_id)
 
@@ -677,11 +677,11 @@ async def run_durable_step(
 
     client = context._activation_client
     failed_here = failed_before.get()
-    failed = replayed = False
+    failed = replayed = failed_once = False
 
     def on_failed(*_: Any) -> None:
-        nonlocal failed
-        failed = True
+        nonlocal failed, failed_once
+        failed = failed_once = True
         release()
 
     def on_failure_replayed() -> None:

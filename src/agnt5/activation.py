@@ -659,7 +659,11 @@ def display_parent_scope(correlation_id: str) -> Iterator[None]:
 
 
 def _set_current_activation(
-    decision: ActivationDecision, *, identity: str = "", interrupted: bool | None = None
+    decision: ActivationDecision,
+    *,
+    identity: str = "",
+    interrupted: bool | None = None,
+    again: bool = False,
 ) -> tuple[Token, ...]:
     activation_token = _current_activation.set(
         ActivationExecution(
@@ -680,7 +684,7 @@ def _set_current_activation(
         _display_parent_correlation_id.set(""),
         _activation_ordinals.set({}),
         _enclosing.set(enclosing),
-        _questions.enter(enclosing.identity),
+        _questions.enter(enclosing.identity, again=again),
     )
 
 

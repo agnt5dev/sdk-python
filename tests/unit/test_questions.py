@@ -296,25 +296,27 @@ async def test_a_function_that_is_tried_again_asks_once(times):
     assert run.asked == ["A", "B"]
 
 
-@pytest.mark.parametrize("fails_again", [True, False])
+@pytest.mark.parametrize("first_try", ["asks again", "asks nothing", "runs no more"])
 @pytest.mark.parametrize("durable", [True, False])
-async def test_a_try_that_asks_something_else_gets_an_answer_of_its_own(durable, fails_again):
+async def test_a_try_that_asks_something_else_gets_an_answer_of_its_own(durable, first_try):
     """A person who approved the first plan didn't approve the next one."""
-    name = f"questions_replanned_{durable}_{fails_again}"
-    current = {"tries": 0}
+    name = f"questions_replanned_{durable}_{first_try}"
+    current = {"tries": 0, "asked": False}
 
     @function(name=name, retries={"max_attempts": 9, "initial_interval_ms": 0})
     async def replanned(ctx):
         context = current["context"]
         if not current["tries"]:
-            await context.wait_for_user("A", "approval")
+            if first_try != "asks nothing" or not current["asked"]:
+                current["asked"] = True
+                await context.wait_for_user("A", "approval")
             current["tries"] += 1
             raise ValueError("this plan failed")
         return [await context.wait_for_user(question, "approval") for question in "BC"]
 
     async def workflow(context):
         current["context"] = context
-        if fails_again:
+        if first_try != "runs no more":
             current["tries"] = 0
         b, c = await context.step(replanned)
         return {"B": b, "C": c, "D": await context.wait_for_user("D")}

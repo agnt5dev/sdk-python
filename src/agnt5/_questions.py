@@ -44,12 +44,17 @@ _UNKNOWN_QUESTION = (
 class Work:
     """Work whose finished result a resumed run uses without running it."""
 
-    def __init__(self, name: str = "") -> None:
+    def __init__(self, name: str = "", *, again: bool = False) -> None:
         self.name = name
-        self.restart()
+        self._start(again)
 
     def restart(self) -> None:
-        """Count from the start, as the body runs again."""
+        """Count from the start, as the body runs again after it failed."""
+        self._start(True)
+
+    def _start(self, again: bool) -> None:
+        # Whether this is a try after one that failed in this attempt.
+        self.again = again
         self.asked = 0
         # Set once this try asked something else than the tries before it.
         self._other = ""
@@ -83,9 +88,10 @@ class Work:
 _work: ContextVar[Work | None] = ContextVar("agnt5_question_work", default=None)
 
 
-def enter(name: str) -> Token[Work | None]:
+def enter(name: str, *, again: bool = False) -> Token[Work | None]:
     """Name the questions asked from here on by this work, until ``leave``."""
-    return _work.set(Work(name))
+    outer = _work.get()
+    return _work.set(Work(name, again=again or (outer is not None and outer.again)))
 
 
 def leave(token: Token[Work | None]) -> None:
@@ -133,7 +139,7 @@ class Questions:
         # The number each question has, by its name.
         self._numbers: dict[str, int] = {}
         self._saved: set[str] = set()
-        # What was asked under each name in this attempt.
+        # What was asked under each name, as a hash.
         self._asked: dict[str, str] = {}
         # Where the last pause saved each step and each answer. A resume saves
         # its answer last.
@@ -160,7 +166,7 @@ class Questions:
         """The number of the question asked now."""
         self._stops.raise_if_stopped()
         self._load()
-        name = self._name_here(json.dumps([question, input_type, options], default=str))
+        name = self._name_here(_hash(json.dumps([question, input_type, options], default=str)))
         # The number an earlier version gave it, when nothing was skipped.
         reached = self._entity._pause_index
         self._entity._pause_index += 1
@@ -185,11 +191,13 @@ class Questions:
         """The name of the question asked now.
 
         Work that is tried again after it failed can plan something else and
-        ask about that. The answer to the try before isn't for it.
+        ask about that. The answer to the try before isn't for it. Elsewhere
+        a question is known by its place, as its text can hold a time.
         """
         work = self._here
         name, other = work.next_question(), work.name_if_other(asked)
-        if other in self._numbers or self._asked.get(name, asked) != asked:
+        changed = work.again and self._asked.get(name, asked) != asked
+        if other in self._numbers or changed:
             work.went_another_way(asked)
             name = other
         self._asked[name] = asked
@@ -267,8 +275,10 @@ class Questions:
             elif number is None:
                 self._steps[key] = position
             elif event.get("result"):
-                self._numbers[str(event["result"])] = number
-                self._saved.add(str(event["result"]))
+                name = str(event["result"])
+                self._numbers[name] = number
+                self._saved.add(name)
+                self._asked[name] = str(event.get("asked"))
             else:
                 self._unused.add(number)
 
@@ -295,6 +305,7 @@ class Questions:
                 "handler_name": "question",
                 "input": None,
                 "result": name,
+                "asked": self._asked.get(name, ""),
             }
         )
 
