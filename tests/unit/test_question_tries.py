@@ -14,6 +14,7 @@ import json
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
+from enum import Enum
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -510,6 +511,17 @@ async def test_a_yes_to_something_else_that_was_captured_is_never_used(given_as)
     await asks_twice_and_stops(amounts(False, given_as=INPUTS[given_as], captured=True))
 
 
+async def test_a_yes_to_something_else_that_an_inner_function_captured_is_never_used():
+    current = {}
+
+    def ask(context, order):
+        current.update(context=context, amount=10 if order.tries < 3 else 1000)
+        return context.step(declared)
+
+    declared = once(lambda: current["context"].wait_for_user(f"Charge {current['amount']}?"))
+    await asks_twice_and_stops(ask)
+
+
 async def asks_twice_and_stops(ask):
     order = Order(ask, durable=False)
     for answer in ("yes", "no"):
@@ -535,12 +547,34 @@ async def test_a_question_of_a_step_with_the_same_input_is_asked_once(given):
 
 
 class Text(str):
-    owner = ""
+    pass
 
 
-def text(owner):
-    value = Text("a")
+class OwnPath(type(Path())):
+    pass
+
+
+class OwnPartial(partial):
+    pass
+
+
+class Size(Enum):
+    BIG = 1
+
+
+@dataclass
+class Row(list):
+    name: str = "a"
+
+
+def owned(value, owner):
     value.owner = owner
+    return value
+
+
+def row(*items):
+    value = Row()
+    value.extend(items)
     return value
 
 
@@ -554,13 +588,24 @@ def text(owner):
         ({1, 2}, {1, 3}),
         (date(2027, 1, 1), date(2027, 1, 2)),
         (Path("a"), Path("b")),
-        (text("a"), text("b")),
+        (owned(Text("a"), 1), owned(Text("a"), 2)),
+        (owned(OwnPath("a"), 1), owned(OwnPath("a"), 2)),
+        (owned(OwnPartial(print), 1), owned(OwnPartial(print), 2)),
+        (row(1), row(2)),
         ([Plan(1)], [Plan(1)]),
     ],
 )
 async def test_inputs_that_are_not_certainly_the_same_are_different(one, other):
     inputs = _Inputs()
     assert inputs.shown(None, one) != inputs.shown(None, other)
+
+
+async def test_a_member_that_changed_is_different():
+    inputs = _Inputs()
+    before = inputs.shown(None, Size.BIG)
+    assert before == inputs.shown(None, Size.BIG)
+    Size.BIG.owner = 1
+    assert before != inputs.shown(None, Size.BIG)
 
 
 async def test_the_same_input_is_the_same_in_another_order():

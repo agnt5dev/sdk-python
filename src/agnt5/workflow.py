@@ -859,8 +859,11 @@ class WorkflowContext(Context):
         # before ignored it and saved the step under its position.
         saved_name, other_input = step_name, False
         if activation_key is None:
+            registered = FunctionRegistry.get(handler_name)
             saved_name, other_input = self._questions.numbered(
-                f"function:{handler_name}", (None, args, kwargs), lambda: step_name
+                f"function:{handler_name}",
+                (registered and registered.handler, args, kwargs),
+                lambda: step_name,
             )
         else:
             by_key = self._saved_steps.saved_with_key(handler_name, activation_key)

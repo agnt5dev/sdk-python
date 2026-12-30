@@ -39,7 +39,7 @@ from decimal import Decimal
 from enum import Enum
 from functools import partial
 from inspect import Signature
-from pathlib import PurePath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import CellType, FunctionType, MethodType, ModuleType
 from typing import TYPE_CHECKING, Any, TypeVar
 from weakref import WeakSet
@@ -521,6 +521,7 @@ def _hash(name: str) -> str:
 # Values that their text says everything about.
 _PLAIN = (type(None), bool, int, float, str, bytes, bytearray)
 _PLAIN += (date, datetime, time, timedelta, Decimal, uuid.UUID)
+_PLAIN += (type(Path()), PurePosixPath, PureWindowsPath)
 
 
 class _Inputs:
@@ -553,10 +554,10 @@ class _Inputs:
             return [named, *(self._parts(part) for part in parts)]
 
         # Only these types themselves: a subclass can hold more than its text says.
-        if kind in _PLAIN or isinstance(value, PurePath):
+        if kind in _PLAIN:
             return [named, repr(value)]
         if isinstance(value, Enum):
-            return [named, value.name]
+            return all_of(value.__dict__)
         if kind in (list, tuple):
             return all_of(*value)
         if kind in (set, frozenset):
@@ -571,9 +572,11 @@ class _Inputs:
         if isinstance(value, MethodType):
             return all_of(value.__func__, value.__self__)
         if isinstance(value, partial):
-            return all_of(value.func, value.args, value.keywords)
+            return all_of(value.func, value.args, value.keywords, value.__dict__)
         if isinstance(value, BaseModel):
             return all_of(value.__dict__, value.__pydantic_extra__, value.__pydantic_private__)
+        if isinstance(value, (*_PLAIN, list, tuple, set, frozenset, dict)):
+            raise TypeError(f"{named} can hold more than its items")
         if dataclasses.is_dataclass(value) and not isinstance(value, type):
             fields = {field.name: getattr(value, field.name) for field in dataclasses.fields(value)}
             return all_of({**getattr(value, "__dict__", {}), **fields})
