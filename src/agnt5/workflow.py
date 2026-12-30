@@ -1742,8 +1742,13 @@ class WorkflowContext(Context):
         # This comes before the checkpoint below, so it holds what they changed,
         # and before the question is announced, so nobody answers a pause that
         # hasn't happened.
-        if self._activation_client is not None:
-            await self._activation_client.drain(self.run_id)
+        client = self._activation_client
+        if client is not None:
+            from .workflow_activation import note_pause
+
+            await client.record_starts(self.run_id)
+            await client.drain(self.run_id)
+            await note_pause(self, client)
         else:
             self._saved_steps.asked()
 
