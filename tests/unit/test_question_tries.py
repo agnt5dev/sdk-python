@@ -8,11 +8,19 @@ counts then is the answer to the question that this try asks.
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
 
 import pytest
+from pydantic import BaseModel, Field
 
+from agnt5._questions import _shown
 from agnt5.exceptions import ActivationError, ActivationErrorCode
 from agnt5.function import function
 
@@ -240,9 +248,7 @@ async def test_steps_tried_again_side_by_side_keep_their_own_answers(durable):
     def lane(side):
         async def body():
             current = context_now[0]
-            answer = await current.step(
-                "confirm", lambda: current.wait_for_user(f"Charge {side}?")
-            )
+            answer = await current.step("confirm", lambda: current.wait_for_user(f"Charge {side}?"))
             used.append((side, answer))
             if fails[side]:
                 fails[side] -= 1
@@ -264,30 +270,43 @@ async def test_steps_tried_again_side_by_side_keep_their_own_answers(durable):
     assert set(used) == {(side, f"answer to Charge {side}?") for side in fails}
 
 
-async def test_steps_of_one_name_that_swap_places_dont_swap_results():
-    """Nothing says which is which, so they run again, as they did before."""
-    got, tries = [], []
+@pytest.mark.parametrize("asks_before", [False, True])
+async def test_steps_of_one_name_that_swap_places_dont_swap_results(asks_before):
+    """Nothing says which is which, so they run again, as they did before. A
+    question asked elsewhere in the step changes nothing."""
+    got, tries, current = [], [], []
+
+    async def check(item, wait):
+        await asyncio.sleep(wait)
+        got.append((item, await current[-1].step("check", lambda: item)))
+
+    async def body():
+        if asks_before:
+            await current[-1].wait_for_user("Go on?")
+        tries.append(1)
+        first = len(tries) == 1
+        await together(check("a", 0 if first else 0.02), check("b", 0.02 if first else 0))
+        if first:
+            raise ConnectionError("down")
+        return "done"
+
+    step = retried(body)
 
     async def workflow(context):
-        async def check(item, wait):
-            await asyncio.sleep(wait)
-            got.append((item, await context.step("check", lambda: item)))
+        current.append(context)
+        return await context.step(step)
 
-        async def body():
-            tries.append(1)
-            first = len(tries) == 1
-            await together(check("a", 0 if first else 0.02), check("b", 0.02 if first else 0))
-            if first:
-                raise ConnectionError("down")
-            return "done"
-
-        return await context.step(retried(body))
-
-    assert await Run(workflow, durable=False).attempt() == "done"
+    run = Run(workflow, durable=False)
+    if asks_before:
+        assert await run.attempt() is None
+        run.answer("yes")
+    assert await run.attempt() == "done"
     assert sorted(got) == [("a", "a"), ("a", "a"), ("b", "b"), ("b", "b")]
 
 
-async def test_questions_of_steps_with_one_name_are_asked_once_each():
+@pytest.mark.parametrize("asks_later", [False, True])
+async def test_questions_of_steps_with_one_name_are_asked_once_each(asks_later):
+    """Also when the run paused again since, and those steps didn't run."""
     fails, used = [1, 1], []
 
     async def workflow(context):
@@ -297,6 +316,8 @@ async def test_questions_of_steps_with_one_name_are_asked_once_each():
                 used.append((item, await context.step("confirm", ask)))
 
             await together(confirm("a"), confirm("b"))
+            if asks_later:
+                await context.wait_for_user("Go on?")
             if fails:
                 raise ConnectionError(fails.pop())
             return "done"
@@ -313,14 +334,61 @@ async def test_questions_of_steps_with_one_name_are_asked_once_each():
     run = Run(workflow, durable=False)
     while await run.attempt() is None:
         run.answer(f"answer to {run.asked[-1]}")
-    assert sorted(run.asked) == ["Ship a?", "Ship b?"]
+    assert sorted(run.asked) == [*["Go on?"] * asks_later, "Ship a?", "Ship b?"]
     assert set(used) == {("a", "answer to Ship a?"), ("b", "answer to Ship b?")}
 
 
 # Another input for a step inside.
 
 
-def amounts(as_function, key=None):
+class Plan:
+    """Says nothing about what is in it."""
+
+    def __init__(self, amount) -> None:
+        self.amount = amount
+
+    def __str__(self) -> str:
+        return str(self.amount)
+
+
+@dataclass
+class Charge:
+    amount: Any
+
+    def __str__(self) -> str:
+        return str(self.amount)
+
+
+class Model(BaseModel):
+    amount: int = Field(exclude=True)
+
+    def __init__(self, amount) -> None:
+        super().__init__(amount=amount)
+
+    def __str__(self) -> str:
+        return str(self.amount)
+
+
+SHARED = Plan(0)
+
+
+def changed(amount):
+    SHARED.amount = amount
+    return SHARED
+
+
+INPUTS = {
+    "int": int,
+    "decimal": Decimal,
+    "own class": Plan,
+    "own class, one object": changed,
+    "dataclass": Charge,
+    "own class in a dataclass": lambda amount: Charge(Plan(amount)),
+    "model": Model,
+}
+
+
+def amounts(as_function, key=None, given_as=int):
     """A first try that asks to charge 10, and later ones to charge 1000."""
     current = {}
 
@@ -334,15 +402,22 @@ def amounts(as_function, key=None):
         amount = 10 if order.tries < 3 else 1000
         given = {"key": f"{key}-{amount}"} if key else {}
         if as_function:
-            return context.step(declared, amount, **given)
-        return context.step("confirm", confirm, amount, **given)
+            return context.step(declared, given_as(amount), **given)
+        return context.step("confirm", confirm, given_as(amount), **given)
 
     return ask
 
 
-@pytest.mark.parametrize("as_function", [True, False])
-async def test_a_yes_to_another_input_is_never_used(as_function):
-    order = Order(amounts(as_function), durable=False)
+# The other inputs can't be saved, which a function step needs.
+@pytest.mark.parametrize(
+    ("as_function", "given_as"),
+    [
+        *((False, name) for name in INPUTS),
+        *((True, name) for name in ("int", "dataclass", "model")),
+    ],
+)
+async def test_a_yes_to_another_input_is_never_used(as_function, given_as):
+    order = Order(amounts(as_function, given_as=INPUTS[given_as]), durable=False)
     for answer in ("yes", "no"):
         assert await order.run.attempt() is None
         order.run.answer(answer)
@@ -351,6 +426,50 @@ async def test_a_yes_to_another_input_is_never_used(as_function):
         await order.run.attempt()
     assert caught.value.code is ActivationErrorCode.NON_DETERMINISTIC_REPLAY
     assert order.charged == ["yes"]
+
+
+@pytest.mark.parametrize("given", [10, Decimal(10), {"a": [b"x"]}, Charge(date(2027, 1, 1)), "ctx"])
+async def test_a_question_of_a_step_with_the_same_input_is_asked_once(given):
+    def ask(context, order):
+        # Made again for each try.
+        same = context if given == "ctx" else copy.deepcopy(given)
+        return context.step("confirm", lambda _: context.wait_for_user("Charge?"), same)
+
+    order = Order(ask, durable=False)
+    assert await order.finish("yes") == "charged"
+    assert order.run.asked == ["Charge?"]
+
+
+class Text(str):
+    owner = ""
+
+
+def text(owner):
+    value = Text("a")
+    value.owner = owner
+    return value
+
+
+@pytest.mark.parametrize(
+    ("one", "other"),
+    [
+        (1, "1"),
+        (1, True),
+        ({1: "a"}, {"1": "a"}),
+        (b"\xff", b"\xfe"),
+        ({1, 2}, {1, 3}),
+        (date(2027, 1, 1), date(2027, 1, 2)),
+        (Path("a"), Path("b")),
+        (text("a"), text("b")),
+        ([Plan(1)], [Plan(1)]),
+    ],
+)
+async def test_inputs_that_are_not_certainly_the_same_are_different(one, other):
+    assert _shown(one) != _shown(other)
+
+
+async def test_the_same_input_is_the_same_in_another_order():
+    assert _shown({"a": {1, "b"}, "c": 2}) == _shown({"c": 2, "a": {"b", 1}})
 
 
 @pytest.mark.parametrize("as_function", [True, False])
@@ -369,6 +488,7 @@ def before_this_version(run: Run) -> None:
     events = [event for event in events if not event["step_name"].endswith("/question")]
     for event in events:
         event.pop("found_again", None)
+        event.pop("asked_in", None)
     run.pause["step_events"] = json.dumps(events)
 
 
@@ -548,7 +668,9 @@ async def test_a_failed_step_isnt_repeated_once_the_next_call_has_asked(where, n
             except ConnectionError:
                 pass
 
-    run = Serverless(workflow) if where == "serverless" else Run(workflow, durable=where == "durable")
+    run = (
+        Serverless(workflow) if where == "serverless" else Run(workflow, durable=where == "durable")
+    )
     for answer in ("yes", "no"):
         assert await run.attempt() is None
         (run.metadata if where == "serverless" else run.pause)["user_response"] = answer

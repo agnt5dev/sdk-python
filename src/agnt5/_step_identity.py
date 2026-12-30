@@ -301,8 +301,6 @@ class StepCall:
     # replay skips the body of a finished step, and the workflow's next call of
     # that name would otherwise get the result of the one inside.
     inside: str = ""
-    # A later try of the step around it called it with another input.
-    other_input: bool = False
 
     @property
     def label(self) -> str:

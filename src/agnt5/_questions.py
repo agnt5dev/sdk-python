@@ -26,16 +26,22 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import dataclasses
 import hashlib
 import json
+import uuid
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
+from enum import Enum
+from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, TypeVar
 from weakref import WeakSet
 
-from ._serialization import _default_serializer
+from pydantic import BaseModel
 
 if TYPE_CHECKING:
     from ._step_numbers import StepNumbers
@@ -51,9 +57,9 @@ _UNKNOWN_QUESTION = (
     "it could go on, but a question could get the answer to another one."
 )
 _OTHER_INPUT = (
-    "a step with retries was tried again and called a step inside it with another input, or several "
-    "of one name at the same time, and a question was asked there. This worker can't tell which "
-    "answer counts now. Give each such inner step a key of its own and start this run again."
+    "a step with retries was tried again and called a step inside it with another input, or with one "
+    "that can't be compared, or several of one name at the same time, and a question was asked "
+    "there. This worker can't tell which answer counts now. Give each such inner step a key of its own and start this run again."
 )
 
 
@@ -65,10 +71,9 @@ class _Tries:
         # The numbers of the calls of each step, by the work they are made in,
         # and then those of the calls with one input.
         self.calls: dict[tuple[str, str], list[Any]] = {}
-        self.same_input: dict[tuple[str, str, str], list[Any]] = {}
+        self.same_input: dict[str, list[Any]] = {}
         # Calls made at the same time, so that nothing says which one is which.
-        self.mixed: set[tuple[str, str, str]] = set()
-        self.asked = False
+        self.mixed: set[str] = set()
 
 
 class Work:
@@ -83,6 +88,7 @@ class Work:
         retried: bool | None = False,
         resumed: bool | None = None,
         other_input: bool | None = False,
+        call: str = "",
     ) -> None:
         self.name = name
         # Whether it is inside a step with retries, and whether it is one too.
@@ -96,6 +102,8 @@ class Work:
         # result of the earlier one.
         self.other_input = bool(other_input) or (outer is not None and outer.other_input)
         self.tries = outer.tries if outer is not None and self.nested else _Tries()
+        # The calls it is inside, as ``numbered`` knows them.
+        self.calls = (*(outer.calls if outer is not None else ()), *([call] if call else ()))
         self._start(bool(again) or (outer is not None and outer.again))
 
     def next_try(self) -> Work:
@@ -114,24 +122,27 @@ class Work:
         self._calls: Counter[str] = Counter()
         # How many calls of a step this try made, in all and with one input, and
         # the task that made the latest.
-        self._reached: Counter[tuple[str, ...]] = Counter()
-        self._callers: dict[tuple[str, ...], asyncio.Task[Any] | None] = {}
+        self._reached: Counter[str | tuple[str, str]] = Counter()
+        self._callers: dict[str, asyncio.Task[Any] | None] = {}
 
-    def numbered(self, step: str, given: Any, new: Callable[[], T]) -> tuple[T, bool]:
-        """The number of a step called now, and whether a resumed run would
-        give this call another one.
+    def numbered(
+        self, step: str, given: Any, new: Callable[[], T], asked_in: set[str]
+    ) -> tuple[T, dict[str, Any]]:
+        """The number of a step called now, and what ``inside`` has to know of
+        the call.
 
         A later try finds its steps by their order, as a resumed run does. A
-        call with another input is another step.
+        call with another input is another step. ``asked_in`` has the calls in
+        which a question was asked.
         """
         if not self.retried:
-            return new(), False
+            return new(), {}
         call = (self.name, step)
-        same = (*call, _hash(_shown(given)))
+        same = _hash(json.dumps([*call, _shown(given)]))
         numbers = self.tries.calls.setdefault(call, [])
         known = self.tries.same_input.setdefault(same, [])
         caller = _current_task()
-        if same not in self._callers and same in self.tries.mixed and not self.tries.asked:
+        if same not in self._callers and same in self.tries.mixed and same not in asked_in:
             # Run them again: in another order, each would get the other's
             # result. Once the step asked, a resumed run goes by their order
             # too, and running them again would lose the answer.
@@ -146,7 +157,9 @@ class Work:
                 pass
             known.append(number)
             numbers.append(number)
-        return known[at], known[at] != numbers[min(position, len(numbers) - 1)]
+        # A resumed run would give this call the number that is in its position.
+        other_input = known[at] != numbers[min(position, len(numbers) - 1)]
+        return known[at], {"call": same, "other_input": other_input}
 
     def called(self, kind: str) -> str:
         """The name of a call made from here, by its kind and its number."""
@@ -176,7 +189,7 @@ class Work:
 _work: ContextVar[Work | None] = ContextVar("agnt5_question_work", default=None)
 
 
-def enter(name: str, **how: bool | None) -> Token[Work | None]:
+def enter(name: str, **how: Any) -> Token[Work | None]:
     """Name the questions asked from here on by this work, until ``leave``."""
     return _work.set(Work(name, _work.get(), **how))
 
@@ -186,7 +199,7 @@ def leave(token: Token[Work | None]) -> None:
 
 
 @contextmanager
-def inside(*name: str, **how: bool) -> Iterator[None]:
+def inside(*name: str, **how: Any) -> Iterator[None]:
     """Run work that has no activation, known by its name in the work around it."""
     outer = _work.get()
     # Each part has its length before it, so different parts never join into
@@ -241,6 +254,8 @@ class Questions:
         # Whether a resumed run finds each question where it was asked, or None
         # when an earlier version saved it and didn't say.
         self._found_again: dict[int, bool | None] = {}
+        # The calls of steps in which a question was asked.
+        self._asked_in: set[str] = set()
         # The questions this attempt reached.
         self._used: set[int] = set()
         # Where the last pause saved each step and each answer. A resume saves
@@ -264,14 +279,15 @@ class Questions:
     def called(self, kind: str) -> str:
         return self._here.called(kind)
 
-    def numbered(self, step: str, given: Any, new: Callable[[], T]) -> tuple[T, bool]:
-        return self._here.numbered(step, given, new)
+    def numbered(self, step: str, given: Any, new: Callable[[], T]) -> tuple[T, dict[str, Any]]:
+        self._load()
+        return self._here.numbered(step, given, new, self._asked_in)
 
     def next(self, question: str, input_type: str, options: Any = None) -> int:
         """The number of the question asked now."""
         self._stops.raise_if_stopped()
         self._load()
-        self._here.tries.asked = True
+        self._asked_in.update(self._here.calls)
         name = self._name_here(_hash(json.dumps([question, input_type, options], default=str)))
         number = self._number_of(name, question, input_type)
         self._used.add(number)
@@ -376,8 +392,6 @@ class Questions:
         """
         self._load()
         self._in_branches()
-        tries = self._here.tries
-        tries.asked = tries.asked or any(":" in name for name in self._numbers)
         if attempt == 1:
             return
         self._stop_if_a_later_try_asked(step=step or "")
@@ -446,6 +460,7 @@ class Questions:
                 self._saved.add(name)
                 self._asked[name] = [str(event.get("asked"))]
                 self._found_again[number] = event.get("found_again")
+                self._asked_in.update(event.get("asked_in") or ())
             else:
                 self._unused.add(number)
 
@@ -474,6 +489,7 @@ class Questions:
                 "result": name,
                 "asked": self._asked[name][0] if name else "",
                 "found_again": not self._here.other_input,
+                "asked_in": list(self._here.calls),
             }
         )
 
@@ -526,20 +542,50 @@ def _hash(name: str) -> str:
     return hashlib.sha256(name.encode()).hexdigest()
 
 
+# Values that their text says everything about.
+_PLAIN = (type(None), bool, int, float, str, bytes, bytearray)
+_PLAIN += (date, datetime, time, timedelta, Decimal, uuid.UUID)
+
+
 def _shown(given: Any) -> str:
-    """The input of a step as text. What can't be shown, such as a context, is
-    left out, so a change in it isn't seen."""
+    """The input of a step as text, which is the same only for the same input.
 
-    def other(value: Any) -> Any:
-        try:
-            return _default_serializer(value)
-        except Exception:
-            return type(value).__qualname__
-
+    An answer mustn't count for another input, so one with something in it that
+    can't be compared is never the same as another.
+    """
     try:
-        return json.dumps(given, default=other, sort_keys=True)
-    except Exception:
-        return ""
+        return json.dumps(_parts(given))
+    except (TypeError, ValueError, RecursionError):
+        return uuid.uuid4().hex
+
+
+def _parts(value: Any) -> list[Any]:
+    from .context import Context
+
+    kind = type(value)
+    named = f"{kind.__module__}.{kind.__qualname__}"
+    # Only these types themselves: a subclass can hold more than its text says.
+    if kind in _PLAIN or isinstance(value, PurePath):
+        return [named, repr(value)]
+    if isinstance(value, Enum):
+        return [named, value.name]
+    if kind in (list, tuple):
+        return [named, [_parts(item) for item in value]]
+    if kind in (set, frozenset):
+        return [named, sorted((_parts(item) for item in value), key=json.dumps)]
+    if kind is dict:
+        items = [[_parts(key), _parts(item)] for key, item in value.items()]
+        return [named, sorted(items, key=json.dumps)]
+    if isinstance(value, Context):
+        # Another one for each try, and not what the step is about.
+        return [named]
+    if isinstance(value, BaseModel):
+        held = (value.__dict__, value.__pydantic_extra__, value.__pydantic_private__)
+        return [named, [_parts(part) for part in held]]
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        fields = {field.name: getattr(value, field.name) for field in dataclasses.fields(value)}
+        return [named, _parts({**getattr(value, "__dict__", {}), **fields})]
+    raise TypeError(f"{named} can't be compared")
 
 
 def _number(key: str, prefix: str) -> int | None:
