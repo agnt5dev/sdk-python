@@ -11,6 +11,7 @@ import time
 import uuid
 import warnings
 from contextvars import ContextVar
+from dataclasses import replace
 from datetime import datetime
 from typing import (
     TYPE_CHECKING,
@@ -204,7 +205,12 @@ class WorkflowContext(Context):
         # The same with the steps inside others, as earlier versions counted.
         self._old_step_counter: int = 0
         self._step_numbers = StepNumbers(trace_metadata)
-        self._questions = Questions(workflow_entity, trace_metadata, self._step_numbers)
+        self._questions = Questions(
+            workflow_entity,
+            trace_metadata,
+            self._step_numbers,
+            durable=activation_client is not None,
+        )
         self._sequence_number: int = 0  # Global sequence for checkpoints
         self._checkpoint_client = checkpoint_client
         self._activation_client = activation_client
@@ -852,8 +858,12 @@ class WorkflowContext(Context):
 
         # An explicit key finds the step wherever it moved to. The versions
         # before ignored it and saved the step under its position.
-        saved_name = step_name
-        if activation_key is not None:
+        saved_name, other_input = step_name, False
+        if activation_key is None:
+            saved_name, other_input = self._questions.numbered(
+                f"function:{handler_name}", (args, kwargs), lambda: step_name
+            )
+        else:
             by_key = self._saved_steps.saved_with_key(handler_name, activation_key)
             if self._workflow_entity.has_completed_step(
                 by_key
@@ -980,7 +990,12 @@ class WorkflowContext(Context):
                 try:
                     from ._workflow_function import call_workflow_function
 
-                    with inside(*work):
+                    retries = func_config.retries
+                    with inside(
+                        *work,
+                        retried=retries is not None and retries.max_attempts > 1,
+                        other_input=other_input,
+                    ):
                         result = await call_workflow_function(
                             self, func_config, func_ctx, step_name, args, kwargs
                         )
@@ -1173,8 +1188,13 @@ class WorkflowContext(Context):
             # The runtime finds the step by its key. Counting it here would also
             # count it as a pause, when it has a pause's name.
             call = StepCall(name, 0)
-        else:
+        elif activation_key is not None:
             call = self._saved_steps.next(name, activation_key)
+        else:
+            call, other_input = self._questions.numbered(
+                f"step:{name}", (args, kwargs), lambda: self._saved_steps.next(name)
+            )
+            call = replace(call, other_input=other_input)
         return await self._checkpoint_under_key(
             name, call, place.key, func_or_awaitable, args, kwargs, place
         )
@@ -1290,7 +1310,7 @@ class WorkflowContext(Context):
             with (
                 self.memo_child_scope("step", step_key),
                 call.running(),
-                inside("step", call.label),
+                inside("step", call.label, other_input=call.other_input),
             ):
                 if inspect.isasyncgen(func_or_awaitable):
                     # Direct async generator - consume while forwarding events
@@ -1734,6 +1754,8 @@ class WorkflowContext(Context):
         # hasn't happened.
         if self._activation_client is not None:
             await self._activation_client.drain(self.run_id)
+        else:
+            self._saved_steps.asked()
 
         # No cached response - this is a fresh execution, emit step.started
         step_correlation_id = generate_cid()

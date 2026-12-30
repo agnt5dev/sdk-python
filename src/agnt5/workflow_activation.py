@@ -644,7 +644,11 @@ async def run_durable_step(
         release()
         activation_cid = decision.activation_id
         activation_token = _set_current_activation(
-            decision, identity=identity, interrupted=interrupted, again=failed_once
+            decision,
+            identity=identity,
+            interrupted=interrupted,
+            again=failed_once,
+            retried=max_attempts > 1,
         )
         context._step_event_stack.append(decision.activation_id)
 

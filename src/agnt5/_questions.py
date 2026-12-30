@@ -10,6 +10,12 @@ which is unique in the run. A pause carries the answers so far by that number,
 and beside them which question each number is of. Earlier versions ignore those
 entries.
 
+A step with retries can ask something else on a later try, and the answer to
+the try before isn't for it. So inside such a step a question is known by what
+it asks too, and the pause saves a hash of that. The steps inside are numbered
+from the start on each try, as in a resumed run, so what finished isn't done
+again and nobody is asked twice.
+
 Versions up to 0.20.1 numbered all of a run's questions together and saved an
 answer by that number alone. Such an answer is only used when it is certain
 whose it is. Otherwise the run stops: an approval given to the wrong question
@@ -19,17 +25,22 @@ can't be taken back.
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 from collections import Counter
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 from weakref import WeakSet
+
+from ._serialization import _default_serializer
 
 if TYPE_CHECKING:
     from ._step_numbers import StepNumbers
+
+T = TypeVar("T")
 
 _NAME = "__agnt5__/question@"
 _ANSWER = "__agnt5__/answer@"
@@ -39,18 +50,60 @@ _UNKNOWN_QUESTION = (
     "question it was for, and this worker can't tell. Start this run again. On the earlier version "
     "it could go on, but a question could get the answer to another one."
 )
+_OTHER_INPUT = (
+    "a step with retries was tried again and called a step inside it with another input, or several "
+    "of one name at the same time, and a question was asked there. This worker can't tell which "
+    "answer counts now. Give each such inner step a key of its own and start this run again."
+)
+
+
+class _Tries:
+    """What the tries of a step with retries have in common, with those of the
+    steps inside it."""
+
+    def __init__(self) -> None:
+        # The numbers of the calls of each step, by the work they are made in,
+        # and then those of the calls with one input.
+        self.calls: dict[tuple[str, str], list[Any]] = {}
+        self.same_input: dict[tuple[str, str, str], list[Any]] = {}
+        # Calls made at the same time, so that nothing says which one is which.
+        self.mixed: set[tuple[str, str, str]] = set()
+        self.asked = False
 
 
 class Work:
     """Work whose finished result a resumed run uses without running it."""
 
-    def __init__(self, name: str = "", *, again: bool = False) -> None:
+    def __init__(
+        self,
+        name: str = "",
+        outer: Work | None = None,
+        *,
+        again: bool | None = False,
+        retried: bool | None = False,
+        resumed: bool | None = None,
+        other_input: bool | None = False,
+    ) -> None:
         self.name = name
-        self._start(again)
+        # Whether it is inside a step with retries, and whether it is one too.
+        self.nested = outer is not None and outer.retried
+        self.retried = bool(retried) or self.nested
+        # Whether an earlier attempt of the run may have tried it.
+        if resumed is None:
+            resumed = outer.resumed if outer is not None and self.nested else True
+        self.resumed = resumed
+        # A later try gave it another input, and a resumed run could take the
+        # result of the earlier one.
+        self.other_input = bool(other_input) or (outer is not None and outer.other_input)
+        self.tries = outer.tries if outer is not None and self.nested else _Tries()
+        self._start(bool(again) or (outer is not None and outer.again))
 
-    def restart(self) -> None:
-        """Count from the start, as the body runs again after it failed."""
-        self._start(True)
+    def next_try(self) -> Work:
+        """The same work, counted from the start, as its body runs again after
+        it failed. What the failed try left running keeps its own count."""
+        work = copy.copy(self)
+        work._start(True)
+        return work
 
     def _start(self, again: bool) -> None:
         # Whether this is a try after one that failed in this attempt.
@@ -59,6 +112,41 @@ class Work:
         # Set once this try asked something else than the tries before it.
         self._other = ""
         self._calls: Counter[str] = Counter()
+        # How many calls of a step this try made, in all and with one input, and
+        # the task that made the latest.
+        self._reached: Counter[tuple[str, ...]] = Counter()
+        self._callers: dict[tuple[str, ...], asyncio.Task[Any] | None] = {}
+
+    def numbered(self, step: str, given: Any, new: Callable[[], T]) -> tuple[T, bool]:
+        """The number of a step called now, and whether a resumed run would
+        give this call another one.
+
+        A later try finds its steps by their order, as a resumed run does. A
+        call with another input is another step.
+        """
+        if not self.retried:
+            return new(), False
+        call = (self.name, step)
+        same = (*call, _hash(_shown(given)))
+        numbers = self.tries.calls.setdefault(call, [])
+        known = self.tries.same_input.setdefault(same, [])
+        caller = _current_task()
+        if same not in self._callers and same in self.tries.mixed and not self.tries.asked:
+            # Run them again: in another order, each would get the other's
+            # result. Once the step asked, a resumed run goes by their order
+            # too, and running them again would lose the answer.
+            self._reached[same] = len(known)
+        elif self._callers.get(same, caller) is not caller:
+            self.tries.mixed.add(same)
+        self._callers[same] = caller
+        position, at = self._reached[call], self._reached[same]
+        self._reached.update((call, same))
+        if at == len(known):
+            while (number := new()) in numbers:
+                pass
+            known.append(number)
+            numbers.append(number)
+        return known[at], known[at] != numbers[min(position, len(numbers) - 1)]
 
     def called(self, kind: str) -> str:
         """The name of a call made from here, by its kind and its number."""
@@ -88,10 +176,9 @@ class Work:
 _work: ContextVar[Work | None] = ContextVar("agnt5_question_work", default=None)
 
 
-def enter(name: str, *, again: bool = False) -> Token[Work | None]:
+def enter(name: str, **how: bool | None) -> Token[Work | None]:
     """Name the questions asked from here on by this work, until ``leave``."""
-    outer = _work.get()
-    return _work.set(Work(name, again=again or (outer is not None and outer.again)))
+    return _work.set(Work(name, _work.get(), **how))
 
 
 def leave(token: Token[Work | None]) -> None:
@@ -99,13 +186,13 @@ def leave(token: Token[Work | None]) -> None:
 
 
 @contextmanager
-def inside(*name: str) -> Iterator[None]:
+def inside(*name: str, **how: bool) -> Iterator[None]:
     """Run work that has no activation, known by its name in the work around it."""
     outer = _work.get()
     # Each part has its length before it, so different parts never join into
     # the same name.
     parts = (outer.name if outer is not None else "", *name)
-    token = enter("".join(f"{len(part)}:{part}" for part in parts))
+    token = enter("".join(f"{len(part)}:{part}" for part in parts), **how)
     try:
         yield
     finally:
@@ -118,17 +205,26 @@ def current_work(own: Work) -> Work:
 
 
 def restart_work() -> None:
-    """The body that is running starts again, so its questions are the same ones."""
+    """The body that is running starts again, so its questions and the steps
+    inside it are the same ones."""
     work = _work.get()
     if work is not None:
-        work.restart()
+        _work.set(work.next_try())
 
 
 class Questions:
     """The questions of one attempt of a run."""
 
-    def __init__(self, entity: Any, metadata: Mapping[str, str] | None, stops: StepNumbers) -> None:
+    def __init__(
+        self,
+        entity: Any,
+        metadata: Mapping[str, str] | None,
+        stops: StepNumbers,
+        *,
+        durable: bool = False,
+    ) -> None:
         self._entity = entity
+        self._durable = durable
         self._metadata = metadata or {}
         self._stops = stops
         self._own = Work()
@@ -139,8 +235,14 @@ class Questions:
         # The number each question has, by its name.
         self._numbers: dict[str, int] = {}
         self._saved: set[str] = set()
-        # What was asked under each name, as a hash.
-        self._asked: dict[str, str] = {}
+        # What was asked under each name, as a hash, and after it what else got
+        # that answer in this attempt.
+        self._asked: dict[str, list[str]] = {}
+        # Whether a resumed run finds each question where it was asked, or None
+        # when an earlier version saved it and didn't say.
+        self._found_again: dict[int, bool | None] = {}
+        # The questions this attempt reached.
+        self._used: set[int] = set()
         # Where the last pause saved each step and each answer. A resume saves
         # its answer last.
         self._steps: dict[str, int] = {}
@@ -162,22 +264,34 @@ class Questions:
     def called(self, kind: str) -> str:
         return self._here.called(kind)
 
+    def numbered(self, step: str, given: Any, new: Callable[[], T]) -> tuple[T, bool]:
+        return self._here.numbered(step, given, new)
+
     def next(self, question: str, input_type: str, options: Any = None) -> int:
         """The number of the question asked now."""
         self._stops.raise_if_stopped()
         self._load()
+        self._here.tries.asked = True
         name = self._name_here(_hash(json.dumps([question, input_type, options], default=str)))
+        number = self._number_of(name, question, input_type)
+        self._used.add(number)
+        return number
+
+    def _number_of(self, name: str, question: str, input_type: str) -> int:
         # The number an earlier version gave it, when nothing was skipped.
         reached = self._entity._pause_index
         self._entity._pause_index += 1
         number = self._numbers.get(name)
         unnamed = self._unnamed()
         if number is not None and (name in self._saved or reached not in unnamed):
+            if self._here.nested:
+                self._stop_if_a_later_try_asked(number)
             return number
         if unnamed:
             if unnamed & self._doubtful or not (reached in unnamed or max(unnamed) < reached):
                 self._stops.stop_because(_UNKNOWN_QUESTION)
             if reached in unnamed:
+                self._stop_if_a_later_try_asked(reached)
                 self._check_order(reached, question, input_type)
                 return self._name(name, reached)
             # Left by a try that failed. They were for questions already asked.
@@ -190,18 +304,67 @@ class Questions:
     def _name_here(self, asked: str) -> str:
         """The name of the question asked now.
 
-        Work that is tried again after it failed can plan something else and
+        A step with retries that is tried again can plan something else and
         ask about that. The answer to the try before isn't for it. Elsewhere
         a question is known by its place, as its text can hold a time.
         """
         work = self._here
-        name, other = work.next_question(), work.name_if_other(asked)
-        changed = work.again and self._asked.get(name, asked) != asked
-        if other in self._numbers or changed:
-            work.went_another_way(asked)
-            name = other
-        self._asked[name] = asked
+        name = place = work.next_question()
+        if work.retried:
+            # What the tries asked in this place, the latest one last.
+            here = [
+                known
+                for known in sorted(self._numbers, key=self._numbers.__getitem__)
+                if known in (place, work.name_if_other(self._asked[known][0]))
+            ]
+            same = [known for known in here if asked in self._asked[known]]
+            if same:
+                name = same[-1]
+            elif here and work.again:
+                name = work.name_if_other(asked)
+            elif here:
+                # A resumed run goes on where it paused, at the latest question.
+                name = here[-1]
+        texts = self._asked.setdefault(name, [])
+        if asked not in texts:
+            texts.append(asked)
+        if name != place:
+            work.went_another_way(texts[0])
         return name
+
+    def _stop_if_a_later_try_asked(self, number: int | None = None, step: str = "") -> None:
+        """Stop the run when it is about to use an answer, or the result of a
+        step, and a later answer can be for the same place in a later try.
+
+        Earlier versions counted on from one try to the next: 0.20.1 did with
+        questions and steps, and later ones with the steps inside where the
+        runtime has no durable steps. A resumed run starts from the top and
+        would act on the first answer.
+        """
+        work = self._here
+        if not (work.retried and work.resumed):
+            return
+        answered = self._answered()
+        latest = max(answered, default=0)
+        if latest in self._used or (number is not None and number >= latest):
+            return
+        names = {known: name for name, known in self._numbers.items()}
+        name, found_again = names.get(latest), self._found_again.get(latest)
+        if name is not None and (self._durable or found_again or ":" not in name):
+            return
+        finished, came = self._steps.get(step), self._answers.get(latest)
+        if finished is not None and came is not None and finished > came:
+            return
+        if found_again is False:
+            self._stops.stop_because(_OTHER_INPUT)
+        # A step that asked nothing hides no answer. What was asked outside steps,
+        # or by the step around it, wasn't asked in it.
+        around = f"{_hash(work.name)}:"
+        if number is not None or any(
+            ":" in names.get(earlier, ":") and not names.get(earlier, "").startswith(around)
+            for earlier in answered - {latest}
+        ):
+            self._stops.stop_because(_UNKNOWN_QUESTION)
 
     def skipped(self, step: str | None = None, *, attempt: int | None = None) -> None:
         """Note work whose body this attempt doesn't run.
@@ -213,8 +376,11 @@ class Questions:
         """
         self._load()
         self._in_branches()
+        tries = self._here.tries
+        tries.asked = tries.asked or any(":" in name for name in self._numbers)
         if attempt == 1:
             return
+        self._stop_if_a_later_try_asked(step=step or "")
         for number in self._unnamed():
             if self._may_have_used(step, number):
                 self._doubtful.add(number)
@@ -278,7 +444,8 @@ class Questions:
                 name = str(event["result"])
                 self._numbers[name] = number
                 self._saved.add(name)
-                self._asked[name] = str(event.get("asked"))
+                self._asked[name] = [str(event.get("asked"))]
+                self._found_again[number] = event.get("found_again")
             else:
                 self._unused.add(number)
 
@@ -305,7 +472,8 @@ class Questions:
                 "handler_name": "question",
                 "input": None,
                 "result": name,
-                "asked": self._asked.get(name, ""),
+                "asked": self._asked[name][0] if name else "",
+                "found_again": not self._here.other_input,
             }
         )
 
@@ -356,6 +524,22 @@ class CheckpointedQuestions:
 
 def _hash(name: str) -> str:
     return hashlib.sha256(name.encode()).hexdigest()
+
+
+def _shown(given: Any) -> str:
+    """The input of a step as text. What can't be shown, such as a context, is
+    left out, so a change in it isn't seen."""
+
+    def other(value: Any) -> Any:
+        try:
+            return _default_serializer(value)
+        except Exception:
+            return type(value).__qualname__
+
+    try:
+        return json.dumps(given, default=other, sort_keys=True)
+    except Exception:
+        return ""
 
 
 def _number(key: str, prefix: str) -> int | None:

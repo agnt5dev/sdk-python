@@ -36,7 +36,7 @@ _CALL_NOTE = f"{_OURS}step@"
 _LATER_STEP = f"{_OURS}step#"
 _FAILED_STEP = f"{_OURS}fail#"
 _OLD_ANSWER_NOTED = f"{_OURS}step!"
-# A read of the time inside a step.
+# A read of the time inside a step, or a question asked there.
 READ_IN_STEP = f"{_OURS}read@"
 
 
@@ -301,6 +301,8 @@ class StepCall:
     # replay skips the body of a finished step, and the workflow's next call of
     # that name would otherwise get the result of the one inside.
     inside: str = ""
+    # A later try of the step around it called it with another input.
+    other_input: bool = False
 
     @property
     def label(self) -> str:
@@ -397,6 +399,14 @@ class SavedSteps:
             if number != "key":
                 self._furthest[first] = max(int(number or 0), self._furthest.get(first, 0))
             label = inside
+
+    def asked(self) -> None:
+        """Note that the step that is running asks a question. The run went on to
+        it from the calls before it that failed, and mustn't try those again."""
+        label = _inside.get()
+        if label:
+            self._save(f"{READ_IN_STEP}{label}/question", True)
+            self.reached(label)
 
     def next(self, name: str, key: str | None = None) -> StepCall:
         # The versions before ignored the key and saved the step by its name.
