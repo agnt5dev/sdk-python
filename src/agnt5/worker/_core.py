@@ -352,7 +352,7 @@ class Worker(ExecutorMixin):
             endpoint = os.getenv("AGNT5_ENGINE_URL") or coordinator_endpoint
             native_activation_client = self._PyActivationClient(endpoint, self._rust_worker)
             self._activation_client = ActivationClient(
-                NativeActivationTransport(native_activation_client)
+                NativeActivationTransport(native_activation_client, endpoint)
             )
 
         # ChatBot registry: maps agent name -> ChatBot instance

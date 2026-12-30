@@ -266,8 +266,14 @@ class WorkerFactory:
     effects_path: Path
     started: list[WorkerProcess] = field(default_factory=list)
 
-    def start(self, app: str = "durable_app.py", *, durable_steps: bool = False) -> WorkerProcess:
-        """Start a worker serving `app`.
+    def start(
+        self,
+        app: str = "durable_app.py",
+        *,
+        durable_steps: bool = False,
+        python: str = sys.executable,
+    ) -> WorkerProcess:
+        """Start a worker serving `app`, with the SDK `python` has installed.
 
         With `durable_steps`, the worker gets an artifact fingerprint, as a
         deployed worker does, so `@step` handlers run with durable activation.
@@ -286,9 +292,11 @@ class WorkerFactory:
             SDK_TEST_EFFECTS_FILE=str(self.effects_path),
             **extra,
         )
+        if python != sys.executable:
+            env.pop("PYTHONPATH", None)
         log = log_path.open("wb")
         process = subprocess.Popen(
-            [sys.executable, str(APPS_DIR / app)], env=env, stdout=log, stderr=subprocess.STDOUT
+            [python, str(APPS_DIR / app)], env=env, stdout=log, stderr=subprocess.STDOUT
         )
         worker = WorkerProcess(process=process, log_path=log_path, health_dir=health_dir)
         self.started.append(worker)
@@ -322,9 +330,32 @@ def _worker_factory(runtime: Agnt5Runtime, workdir: Path) -> Iterator[WorkerFact
             worker.stop()
 
 
+@pytest.fixture(scope="session")
+def released_sdk() -> str:
+    """The Python of an environment with a released agnt5, for tests that move
+    a run between versions. Create one with `uv venv DIR` and
+    `uv pip install --python DIR agnt5==0.20.1`, and set
+    `AGNT5_RELEASED_SDK_PYTHON` to its `bin/python`."""
+    python = os.environ.get("AGNT5_RELEASED_SDK_PYTHON")
+    if not python:
+        if os.environ.get("AGNT5_REQUIRE_RUNTIME") == "1":
+            pytest.fail("AGNT5_RELEASED_SDK_PYTHON is not set")
+        pytest.skip("AGNT5_RELEASED_SDK_PYTHON is not set")
+    return python
+
+
 @pytest.fixture
 def workers(agnt5_runtime: Agnt5Runtime, tmp_path: Path) -> Iterator[WorkerFactory]:
     with _worker_factory(agnt5_runtime, tmp_path) as factory:
+        yield factory
+
+
+@pytest.fixture(scope="module")
+def module_workers(tmp_path_factory: pytest.TempPathFactory) -> Iterator[WorkerFactory]:
+    """Workers on a runtime of the module's own, for tests that share slow runs
+    and may bring the runtime down."""
+    workdir = tmp_path_factory.mktemp("module-runtime")
+    with _running_runtime(workdir) as runtime, _worker_factory(runtime, workdir) as factory:
         yield factory
 
 
