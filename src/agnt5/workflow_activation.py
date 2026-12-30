@@ -649,7 +649,6 @@ async def run_durable_step(
             interrupted=interrupted,
             again=failed_once,
             retried=max_attempts > 1,
-            calls=calls,
         )
         context._step_event_stack.append(decision.activation_id)
 
@@ -669,8 +668,6 @@ async def run_durable_step(
         activation_cid = ""
 
     earlier: Earlier | None = None
-    # What its tries called and finished.
-    calls: set[str] = set()
 
     async def before_execute(decision: ActivationDecision) -> Earlier | None:
         if place is not None and place.may_have_moved and numbers.old_run:

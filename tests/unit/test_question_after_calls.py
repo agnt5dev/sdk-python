@@ -1,7 +1,7 @@
 """Questions in a step with retries after a tool, model or agent call.
 
 The calls made with the workflow's context are counted on from one try to the
-next. A resumed run counts from zero, so it gets the results of the first try.
+next. A resumed run counts from zero, so its calls get other results.
 """
 
 from __future__ import annotations
@@ -85,6 +85,15 @@ def in_a_tool(context: str):
     return ask
 
 
+def use_model(monkeypatch, fake_rust_lm, generate) -> None:
+    def init(self, *args, **kwargs):
+        self._provider, self._default_model = "openai", None
+        self._rust_lm = fake_rust_lm(generate)
+
+    monkeypatch.setattr(LMClient, "__init__", init)
+    monkeypatch.setattr(LMClient, "_convert_response", lambda self, response: response)
+
+
 def in_an_agent(context: str, monkeypatch, fake_rust_lm, *, outage: bool = False):
     calls = []
 
@@ -98,12 +107,7 @@ def in_an_agent(context: str, monkeypatch, fake_rust_lm, *, outage: bool = False
         call = {"id": f"call-{len(calls)}", "name": "confirm_order", "arguments": json.dumps({})}
         return GenerateResponse(text="", tool_calls=[call])
 
-    def init(self, *args, **kwargs):
-        self._provider, self._default_model = "openai", None
-        self._rust_lm = fake_rust_lm(generate)
-
-    monkeypatch.setattr(LMClient, "__init__", init)
-    monkeypatch.setattr(LMClient, "_convert_response", lambda self, response: response)
+    use_model(monkeypatch, fake_rust_lm, generate)
 
     async def ask(shop, ctx):
         @tool(name="confirm_order", auto_schema=True)
@@ -181,15 +185,13 @@ async def test_calls_that_change_no_question_go_on():
     assert shop.run.asked == ["Charge it?"]
 
 
-async def test_a_call_that_failed_stops_no_question(monkeypatch, fake_rust_lm):
-    """The model was down in the first try, so there is no result to mix up. The
-    resumed run makes that call for the first time, and so asks once more."""
-    shop = Shop(in_an_agent("workflow", monkeypatch, fake_rust_lm, outage=True), fails=0)
+async def test_an_agent_with_the_steps_context_asks_once_after_an_outage(monkeypatch, fake_rust_lm):
+    """The model was down in the first try. The next one makes the same call again."""
+    shop = Shop(in_an_agent("step", monkeypatch, fake_rust_lm, outage=True), fails=0)
     await first_yes(shop)
     assert shop.tries == 2
-    assert await shop.run.attempt() is None
-    assert shop.run.asked == ["Charge 10?", "Charge 10?"]
-    assert shop.charged == []
+    assert await shop.run.attempt() == "charged"
+    assert shop.run.asked == ["Charge 10?"]
 
 
 @pytest.mark.parametrize("context", ["workflow", "step"])
@@ -239,3 +241,84 @@ async def test_another_call_in_a_later_try_can_ask():
     shop.run.answer("no")
     assert await shop.run.attempt() == "not charged: no"
     assert shop.run.asked == ["Charge 10?", "Charge 1000?"]
+
+
+@pytest.mark.parametrize("context", ["workflow", "step"])
+async def test_a_question_planned_after_a_model_call_that_failed(
+    monkeypatch, fake_rust_lm, context
+):
+    """The resumed run makes the failed call again under its number, and can get
+    another plan. The yes to the first plan would count for it. With the step's
+    own context it gets the result it asked about."""
+    amounts = iter([2, 3, 3])
+    calls = []
+
+    async def generate(**kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise ConnectionError("model down")
+        return GenerateResponse(text=str(next(amounts)))
+
+    use_model(monkeypatch, fake_rust_lm, generate)
+    paid = []
+
+    async def ask(shop, ctx):
+        planner = Agent(name="planner", model="openai/gpt-4o-mini", instructions="Plan.")
+        amount = (await planner.run("How much?", context=made_with(context, shop, ctx))).output
+        answer = await shop.context.wait_for_user(f"Charge {amount}?", "approval")
+        paid.append((amount, answer))
+        return answer
+
+    shop = Shop(ask, fails=0)
+    if context == "step":
+        await first_yes(shop)
+        assert await shop.run.attempt() == "charged"
+        assert (shop.run.asked, paid) == (["Charge 2?"], [("2", "yes")])
+        return
+    with pytest.raises(ActivationError, match="nobody was asked.*own context"):
+        await shop.run.attempt()
+    assert (shop.run.asked, paid) == ([], [])
+
+
+@pytest.mark.parametrize("beside", [False, True])
+async def test_an_agent_doesnt_go_on_without_the_person(monkeypatch, fake_rust_lm, beside):
+    """The stop isn't given to the model as a tool that failed, also when another
+    tool ran beside it."""
+    after_the_stop = []
+
+    async def generate(**kwargs):
+        said = [m["content"] for m in kwargs["prompt"] if m.get("tool_call_id")]
+        if any("nobody was asked" in str(text) for text in said):
+            after_the_stop.append(said)
+        if said:
+            return GenerateResponse(text="answer=yes")
+        names = ["look_up", "confirm_order"] if beside else ["confirm_order"]
+        number = next(_names)
+        return GenerateResponse(
+            text="",
+            tool_calls=[
+                {"id": f"{name}-{number}", "name": name, "arguments": "{}"} for name in names
+            ],
+        )
+
+    use_model(monkeypatch, fake_rust_lm, generate)
+
+    async def ask(shop, ctx):
+        @tool(name="confirm_order", auto_schema=True)
+        async def confirm_order(ctx) -> str:
+            """Ask."""
+            return await shop.ask()
+
+        @tool(name="look_up", auto_schema=True)
+        async def look_up(ctx) -> str:
+            """Look up."""
+            return "found"
+
+        tools = [confirm_order, look_up]
+        agent = Agent(name="clerk", model="openai/gpt-4o-mini", instructions="Ask.", tools=tools)
+        return (await agent.run("Get approval", context=shop.context)).output
+
+    shop = Shop(ask)
+    await first_yes(shop)
+    await shop.stops_unasked()
+    assert after_the_stop == []

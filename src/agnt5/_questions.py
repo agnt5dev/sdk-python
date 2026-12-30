@@ -16,11 +16,12 @@ it asks too, and the pause saves a hash of that. A resumed run can't tell that
 it goes on in a later try, so the pause also says which answers a failed try
 used. Those are only for the same question again.
 
-A resumed run can also take the results of the first try, where a later one
-counted on. Without durable steps that happens to the steps inside without a
-key, and with them to the agent, model and tool calls made with the workflow's
-context. So the run stops before a question is asked where that could hide its
-answer.
+A later try can also count on where a resumed run starts from the first number,
+and so gets another result. Without durable steps that happens to the steps
+inside without a key, and with them to the agent, model and tool calls made with
+the workflow's context, also when the earlier call failed. So the run stops
+before a question is asked where that could hide its answer or use it for
+something else.
 
 Some cases aren't noticed:
 
@@ -29,8 +30,10 @@ Some cases aren't noticed:
   call that plans or asks, as its cached result is found by a number too.
 - One try asks two questions side by side, and they come in another order in
   the resumed run.
-- The worker is lost after a try failed and before the next pause. Nothing says
-  then that it failed.
+- The worker is lost after a try failed and before the run pauses. Nothing says
+  that the try failed, and the next question in the same place can still get the
+  old answer. The same goes once for a run that an earlier version paused after
+  a failed try.
 
 Versions up to 0.20.1 numbered all of a run's questions together and saved an
 answer by that number alone. Such an answer is only used when it is certain
@@ -70,7 +73,7 @@ _ASKED_AGAIN = (
 )
 _CALLED_AGAIN = (
     "a step with retries was tried again, and was about to ask a question after an agent, model or "
-    "tool call that an earlier try had finished. A resumed run could then use the earlier result, so "
+    "tool call that an earlier try had made too. A resumed run could then use another result, so "
     "nobody was asked. Make that call with the step's own context instead of the workflow's, or in a "
     "step inside, and start this run again."
 )
@@ -88,7 +91,6 @@ class Work:
         retried: bool | None = False,
         resumed: bool | None = None,
         unkeyed: str = "",
-        calls: set[str] | None = None,
     ) -> None:
         self.name = name
         self.outer = outer
@@ -110,8 +112,6 @@ class Work:
         # The steps without a key that finished inside, in this try and before it.
         self.finished: set[str] = set()
         self.finished_before: set[str] = set()
-        # The agent, model and tool calls that finished here, in any try.
-        self.finished_calls = set() if calls is None else calls
         self._start(bool(again) or (outer is not None and outer.again))
 
     def next_try(self) -> Work:
@@ -130,7 +130,7 @@ class Work:
         # The answers this try used, also in the work inside it, and the
         # calls it made.
         self.answers: set[int] = set()
-        self.made: set[str] = set()
+        self.made: set[tuple[str, int]] = set()
         # Set once a call got a number that a resumed run won't give it.
         self.shifted = self.outer is not None and self.outer.shifted
         # Set once this try asked something else than the tries before it.
@@ -210,16 +210,9 @@ def note_call(namespace: str, number: int) -> None:
     one try of a step to the next, and starts from zero in a resumed run."""
     work = _work.get()
     if work is not None:
-        earlier = {f"{namespace}:{before}" for before in range(number)}
-        if earlier & work.finished_calls - work.made:
+        if any((namespace, before) not in work.made for before in range(number)):
             work.shifted = True
-        work.made.add(f"{namespace}:{number}")
-
-
-def note_finished_call(call: str) -> None:
-    for work in _around(_work.get()):
-        if call in work.made:
-            work.finished_calls.add(call)
+        work.made.add((namespace, number))
 
 
 def restart_work() -> None:

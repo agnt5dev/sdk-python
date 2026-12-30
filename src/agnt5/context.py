@@ -485,7 +485,8 @@ class Context:
         counter_key = (parent_id, namespace)
         ordinal = self._activation_sequences.get(counter_key, 0)
         self._activation_sequences[counter_key] = ordinal + 1
-        note_call(f"{parent_id}/{namespace}", ordinal)
+        if active is not None and kind in ("model", "tool", "child"):
+            note_call(f"{parent_id}/{namespace}", ordinal)
         return f"{namespace}:{ordinal}"
 
     @property

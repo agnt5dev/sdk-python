@@ -665,7 +665,6 @@ def _set_current_activation(
     interrupted: bool | None = None,
     again: bool = False,
     retried: bool = False,
-    calls: set[str] | None = None,
 ) -> tuple[Token, ...]:
     activation_token = _current_activation.set(
         ActivationExecution(
@@ -686,15 +685,8 @@ def _set_current_activation(
         _display_parent_correlation_id.set(""),
         _activation_ordinals.set({}),
         _enclosing.set(enclosing),
-        _questions.enter(
-            enclosing.identity, again=again, retried=retried, resumed=interrupted, calls=calls
-        ),
+        _questions.enter(enclosing.identity, again=again, retried=retried, resumed=interrupted),
     )
-
-
-def _note_finished_call(request: BeginActivationRequest) -> None:
-    if request.kind in (ActivationKind.MODEL, ActivationKind.TOOL, ActivationKind.CHILD):
-        _questions.note_finished_call(f"{request.parent_activation_id}/{request.stable_key}")
 
 
 def _reset_current_activation(token: tuple[Token, ...]) -> None:
@@ -1506,8 +1498,6 @@ class ActivationClient:
                 activation_id=decision.activation_id,
                 attempt=decision.attempt,
             )
-        if decision.kind is ActivationDecisionKind.REPLAY:
-            _note_finished_call(request)
         return decision
 
     async def commit_approval_wait(
@@ -1579,7 +1569,6 @@ class ActivationClient:
                 activation_id=decision.activation_id,
                 attempt=decision.attempt,
             )
-        _note_finished_call(request)
         return receipt
 
     async def fail(
