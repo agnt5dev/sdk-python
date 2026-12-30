@@ -8,21 +8,11 @@ counts then is the answer to the question that this try asks.
 from __future__ import annotations
 
 import asyncio
-import copy
 import hashlib
 import json
-from dataclasses import dataclass
-from datetime import date
-from decimal import Decimal
-from enum import Enum
-from functools import partial
-from pathlib import Path
-from typing import Any
 
 import pytest
-from pydantic import BaseModel, Field
 
-from agnt5._questions import _Inputs
 from agnt5.exceptions import ActivationError, ActivationErrorCode
 from agnt5.function import function
 
@@ -96,27 +86,17 @@ def question(text):
     return ask
 
 
-# The order whose step is running. A step inside that captured it would have
-# another input on each try, as the order changes.
-_running: list[Order] = []
-
-
 def in_a_step(ask):
-    def nested(context, order):
-        _running[:] = [order]
-        return context.step("confirm", lambda: ask(context, _running[0]))
-
-    return nested
+    return lambda context, order: context.step("confirm", lambda: ask(context, order))
 
 
 def in_a_function(ask):
     # One function for the whole run, as an app has.
     current = {}
-    confirm = once(lambda: ask(current["context"], _running[0]))
+    confirm = once(lambda: ask(current["context"], current["order"]))
 
     def nested(context, order):
-        _running[:] = [order]
-        current["context"] = context
+        current.update(context=context, order=order)
         return context.step(confirm)
 
     nested.name = confirm._agnt5_config.name
@@ -155,13 +135,122 @@ async def test_a_text_that_changes_on_each_try_gets_its_own_answer(durable, fail
     assert order.run.numbers == list(range(fails + 1))
 
 
-@durable_or_not
 @pytest.mark.parametrize("fails", [1, 2])
 @pytest.mark.parametrize("nested", NESTED)
-async def test_a_question_inside_an_inner_step_is_asked_once(durable, fails, nested):
-    order = Order(NESTED[nested](question("Charge?")), durable=durable, fails=fails)
+async def test_a_question_inside_an_inner_step_is_asked_once(fails, nested):
+    order = Order(NESTED[nested](question("Charge?")), durable=True, fails=fails)
     assert await order.finish("yes") == "charged"
     assert order.run.asked == ["Charge?"]
+
+
+@pytest.mark.parametrize("text", ["Charge?", lambda tries: f"Charge? Try {tries}"])
+@pytest.mark.parametrize("nested", NESTED)
+async def test_without_durable_steps_an_inner_step_never_asks_again(nested, text):
+    """A resumed run would use the yes of the first try, whatever is said now."""
+    order = Order(NESTED[nested](question(text)), durable=False)
+    assert await order.run.attempt() is None
+    order.run.answer("yes")
+    if text == "Charge?" and nested in ("a function", "a retried step"):
+        # An inner function has the same place on each try, and so its answer.
+        assert await order.run.attempt() == "charged"
+        assert order.run.asked == ["Charge?"]
+        return
+    await stops_unasked(order.run, asked=1)
+    assert order.charged == ["yes"]
+
+
+@pytest.mark.parametrize("nested", NESTED)
+async def test_an_inner_step_can_ask_on_the_first_try_that_gets_there(nested):
+    """Nothing was asked or finished there before."""
+    inner = NESTED[nested](question("Charge?"))
+
+    def ask(context, order):
+        if order.tries == 1:
+            raise ConnectionError("no route")
+        return inner(context, order)
+
+    order = Order(ask, durable=False, fails=0)
+    assert await order.finish("yes") == "charged"
+    assert order.run.asked == ["Charge?"]
+
+
+@pytest.mark.parametrize("nested", NESTED)
+async def test_a_question_after_an_inner_step_failed_is_asked_once(nested):
+    """A resumed run fails there again, and then finds the answer."""
+
+    async def ask(context, order):
+        if order.tries == 1:
+            raise ConnectionError("no route")
+        return await context.wait_for_user("Charge?")
+
+    order = Order(NESTED[nested](ask), durable=False, fails=0)
+    assert await order.finish("yes") == "charged"
+    assert order.run.asked == ["Charge?"]
+
+
+async def test_an_inner_step_that_finished_unasked_doesnt_ask_later():
+    """The resumed run would take what it returned then, and never the no."""
+
+    async def confirm(context, order):
+        if order.tries == 1:
+            return "yes"
+        return await context.wait_for_user("Charge 1000?")
+
+    order = Order(in_a_step(confirm), durable=False)
+    await stops_unasked(order.run, asked=0)
+    assert order.charged == ["yes"]
+
+
+async def test_an_answer_in_another_inner_step_stops_it_too():
+    async def ask(context, order):
+        name = "first" if order.tries < 3 else "other"
+        return await context.step(name, lambda: context.wait_for_user(f"Charge {name}?"))
+
+    order = Order(ask, durable=False)
+    assert await order.run.attempt() is None
+    order.run.answer("yes")
+    await stops_unasked(order.run, asked=1)
+
+
+async def test_an_inner_step_that_finished_before_the_pause_stops_it_too():
+    """The first try only reads its result."""
+
+    async def ask(context, order):
+        answer = await context.step("confirm", lambda: context.wait_for_user("Charge?"))
+        return await context.wait_for_user("Sure?") and answer
+
+    order = Order(ask, durable=False)
+    for _ in range(2):
+        assert await order.run.attempt() is None
+        order.run.answer("yes")
+    await stops_unasked(order.run, asked=2)
+
+
+async def test_answers_elsewhere_dont_stop_an_inner_step():
+    async def ask(context, order):
+        await context.step("look up", lambda: 1)
+        if order.tries < 3:
+            raise ConnectionError("down")
+        return await context.step("confirm", lambda: context.wait_for_user("Inside?"))
+
+    order = Order(ask, durable=False, fails=0)
+    charge = order.workflow
+
+    async def workflow(context):
+        await context.step("before", lambda: context.wait_for_user("Before?"))
+        await context.wait_for_user("Outside?")
+        return await charge(context)
+
+    order.run = Run(workflow, durable=False)
+    assert await order.finish("yes", "yes", "yes") == "charged"
+    assert order.run.asked == ["Before?", "Outside?", "Inside?"]
+
+
+async def stops_unasked(run: Run, asked: int) -> None:
+    with pytest.raises(ActivationError, match="nobody was asked.*key.*durable steps") as caught:
+        await run.attempt()
+    assert caught.value.code is ActivationErrorCode.NON_DETERMINISTIC_REPLAY
+    assert len(run.asked) == asked
 
 
 @durable_or_not
@@ -260,7 +349,8 @@ async def test_steps_tried_again_side_by_side_keep_their_own_answers(durable):
     def lane(side):
         async def body():
             current = context_now[0]
-            answer = await current.step("confirm", lambda: current.wait_for_user(f"Charge {side}?"))
+            ask = lambda: current.wait_for_user(f"Charge {side}?")  # noqa: E731
+            answer = await current.step("confirm", ask, key=side)
             used.append((side, answer))
             if fails[side]:
                 fails[side] -= 1
@@ -282,196 +372,9 @@ async def test_steps_tried_again_side_by_side_keep_their_own_answers(durable):
     assert set(used) == {(side, f"answer to Charge {side}?") for side in fails}
 
 
-@pytest.mark.parametrize("asks_before", [False, True])
-async def test_steps_of_one_name_that_swap_places_dont_swap_results(asks_before):
-    """Nothing says which is which, so they run again, as they did before. A
-    question asked elsewhere in the step changes nothing."""
-    got, tries, current = [], [], []
-
-    async def check(item, wait):
-        await asyncio.sleep(wait)
-        got.append((item, await current[-1].step("check", lambda: item)))
-
-    async def body():
-        if asks_before:
-            await current[-1].wait_for_user("Go on?")
-        tries.append(1)
-        first = len(tries) == 1
-        await together(check("a", 0 if first else 0.02), check("b", 0.02 if first else 0))
-        if first:
-            raise ConnectionError("down")
-        return "done"
-
-    step = retried(body)
-
-    async def workflow(context):
-        current.append(context)
-        return await context.step(step)
-
-    run = Run(workflow, durable=False)
-    if asks_before:
-        assert await run.attempt() is None
-        run.answer("yes")
-    assert await run.attempt() == "done"
-    assert sorted(got) == [("a", "a"), ("a", "a"), ("b", "b"), ("b", "b")]
-
-
-def by_function(ask, item):
-    return (lambda: ask(item),)
-
-
-def by_argument(ask, item):
-    return ask, item
-
-
-def by_coroutine(ask, item):
-    return (ask(item),)
-
-
-def by_partial(ask, item):
-    return (partial(ask, item),)
-
-
-def by_method(ask, item):
-    return (Shipment(ask, item).confirm,)
-
-
-@dataclass
-class Shipment:
-    ask: Any
-    item: str
-
-    async def confirm(self):
-        return await self.ask(self.item)
-
-
-GIVEN = [by_function, by_argument, by_coroutine, by_partial, by_method]
-
-
-async def confirmed(first_try, later_try, given=by_function, *, asks_later=False, one_by_one=False):
-    """Steps of one name that ask, each for an item. The first try fails once it
-    has the answers. In parallel, each item comes with how long it waits."""
-    current, used, tries = [], [], []
-
-    async def ask(item):
-        return await current[-1].wait_for_user(f"Ship {item}?")
-
-    async def confirm(item, wait=0):
-        await asyncio.sleep(wait)
-        used.append((item, await current[-1].step("confirm", *given(ask, item))))
-
-    async def body():
-        branches = later_try if tries else first_try
-        if one_by_one:
-            for branch in branches:
-                # Each still in a task of its own.
-                await asyncio.create_task(confirm(*branch))
-        else:
-            await together(*(confirm(*branch) for branch in branches))
-        if asks_later:
-            await current[-1].wait_for_user("Go on?")
-        tries.append(1)
-        if len(tries) == 1:
-            raise ConnectionError("down")
-        return "done"
-
-    step = retried(body)
-
-    async def workflow(context):
-        current.append(context)
-        return await context.step(step)
-
-    run = Run(workflow, durable=False)
-    try:
-        while await run.attempt() is None:
-            run.answer(f"answer to {run.asked[-1]}")
-    finally:
-        assert set(used) <= {("a", "answer to Ship a?"), ("b", "answer to Ship b?")}
-    return run.asked
-
-
-A, B, LATE_A = ("a", 0), ("b", 0.01), ("a", 0.02)
-
-
-@pytest.mark.parametrize("given", GIVEN)
-@pytest.mark.parametrize("asks_later", [False, True])
-@pytest.mark.parametrize("later_try", [(A, B), (LATE_A, B)])
-async def test_steps_of_one_name_keep_their_own_answers_in_any_order(later_try, asks_later, given):
-    """Also when the run paused again since, and those steps didn't run."""
-    asked = await confirmed((A, B), later_try, given, asks_later=asks_later)
-    assert sorted(asked) == [*["Go on?"] * asks_later, "Ship a?", "Ship b?"]
-
-
-@pytest.mark.parametrize("one_by_one", [True, False])
-async def test_steps_of_one_name_are_asked_once_each_one_after_the_other(one_by_one):
-    asked = await confirmed((A, B), (B, A), one_by_one=one_by_one)
-    assert sorted(asked) == ["Ship a?", "Ship b?"]
-
-
-@pytest.mark.parametrize("one_by_one", [True, False])
-@pytest.mark.parametrize("given", GIVEN)
-async def test_a_step_that_a_later_try_adds_never_gets_the_answer_of_another(given, one_by_one):
-    """It asks its own question, and a resumed run would mix them up."""
-    with pytest.raises(ActivationError, match="another input") as caught:
-        await confirmed((A,), (B, LATE_A), given, one_by_one=one_by_one)
-    assert caught.value.code is ActivationErrorCode.NON_DETERMINISTIC_REPLAY
-
-
-async def test_a_step_that_a_later_try_adds_at_the_end_goes_on():
-    assert await confirmed((A,), (A, B)) == ["Ship a?", "Ship b?"]
-
-
-# Another input for a step inside.
-
-
-class Plan:
-    """Says nothing about what is in it."""
-
-    def __init__(self, amount) -> None:
-        self.amount = amount
-
-    def __str__(self) -> str:
-        return str(self.amount)
-
-
-@dataclass
-class Charge:
-    amount: Any
-
-    def __str__(self) -> str:
-        return str(self.amount)
-
-
-class Model(BaseModel):
-    amount: int = Field(exclude=True)
-
-    def __init__(self, amount) -> None:
-        super().__init__(amount=amount)
-
-    def __str__(self) -> str:
-        return str(self.amount)
-
-
-SHARED = Plan(0)
-
-
-def changed(amount):
-    SHARED.amount = amount
-    return SHARED
-
-
-INPUTS = {
-    "int": int,
-    "decimal": Decimal,
-    "own class": Plan,
-    "own class, one object": changed,
-    "dataclass": Charge,
-    "own class in a dataclass": lambda amount: Charge(Plan(amount)),
-    "model": Model,
-}
-
-
-def amounts(as_function, key=None, given_as=int, captured=False):
+@durable_or_not
+@pytest.mark.parametrize("as_function", [True, False])
+async def test_a_key_that_names_the_input_finds_its_answer(durable, as_function):
     """A first try that asks to charge 10, and later ones to charge 1000."""
     current = {}
 
@@ -483,150 +386,10 @@ def amounts(as_function, key=None, given_as=int, captured=False):
     def ask(context, order):
         current["context"] = context
         amount = 10 if order.tries < 3 else 1000
-        given = {"key": f"{key}-{amount}"} if key else {}
-        if as_function:
-            return context.step(declared, given_as(amount), **given)
-        if captured:
-            value = given_as(amount)
-            return context.step("confirm", lambda: confirm(value))
-        return context.step("confirm", confirm, given_as(amount), **given)
+        given = (declared, amount) if as_function else ("confirm", confirm, amount)
+        return context.step(*given, key=f"confirm-{amount}")
 
-    return ask
-
-
-# The other inputs can't be saved, which a function step needs.
-@pytest.mark.parametrize(
-    ("as_function", "given_as"),
-    [
-        *((False, name) for name in INPUTS),
-        *((True, name) for name in ("int", "dataclass", "model")),
-    ],
-)
-async def test_a_yes_to_another_input_is_never_used(as_function, given_as):
-    await asks_twice_and_stops(amounts(as_function, given_as=INPUTS[given_as]))
-
-
-@pytest.mark.parametrize("given_as", INPUTS)
-async def test_a_yes_to_something_else_that_was_captured_is_never_used(given_as):
-    await asks_twice_and_stops(amounts(False, given_as=INPUTS[given_as], captured=True))
-
-
-async def test_a_yes_to_something_else_that_an_inner_function_captured_is_never_used():
-    current = {}
-
-    def ask(context, order):
-        current.update(context=context, amount=10 if order.tries < 3 else 1000)
-        return context.step(declared)
-
-    declared = once(lambda: current["context"].wait_for_user(f"Charge {current['amount']}?"))
-    await asks_twice_and_stops(ask)
-
-
-async def asks_twice_and_stops(ask):
-    order = Order(ask, durable=False)
-    for answer in ("yes", "no"):
-        assert await order.run.attempt() is None
-        order.run.answer(answer)
-    assert order.run.asked == ["Charge 10?", "Charge 1000?"]
-    with pytest.raises(ActivationError, match="another input") as caught:
-        await order.run.attempt()
-    assert caught.value.code is ActivationErrorCode.NON_DETERMINISTIC_REPLAY
-    assert order.charged == ["yes"]
-
-
-@pytest.mark.parametrize("given", [10, Decimal(10), {"a": [b"x"]}, Charge(date(2027, 1, 1)), "ctx"])
-async def test_a_question_of_a_step_with_the_same_input_is_asked_once(given):
-    def ask(context, order):
-        # Made again for each try.
-        same = context if given == "ctx" else copy.deepcopy(given)
-        return context.step("confirm", lambda _: context.wait_for_user("Charge?"), same)
-
-    order = Order(ask, durable=False)
-    assert await order.finish("yes") == "charged"
-    assert order.run.asked == ["Charge?"]
-
-
-class Text(str):
-    pass
-
-
-class OwnPath(type(Path())):
-    pass
-
-
-class OwnPartial(partial):
-    pass
-
-
-class Size(Enum):
-    BIG = 1
-
-
-@dataclass
-class Row(list):
-    name: str = "a"
-
-
-def owned(value, owner):
-    value.owner = owner
-    return value
-
-
-def row(*items):
-    value = Row()
-    value.extend(items)
-    return value
-
-
-@pytest.mark.parametrize(
-    ("one", "other"),
-    [
-        (1, "1"),
-        (1, True),
-        ({1: "a"}, {"1": "a"}),
-        (b"\xff", b"\xfe"),
-        ({1, 2}, {1, 3}),
-        (date(2027, 1, 1), date(2027, 1, 2)),
-        (Path("a"), Path("b")),
-        (owned(Text("a"), 1), owned(Text("a"), 2)),
-        (owned(OwnPath("a"), 1), owned(OwnPath("a"), 2)),
-        (owned(OwnPartial(print), 1), owned(OwnPartial(print), 2)),
-        (row(1), row(2)),
-        ([Plan(1)], [Plan(1)]),
-    ],
-)
-async def test_inputs_that_are_not_certainly_the_same_are_different(one, other):
-    inputs = _Inputs()
-    assert inputs.shown(None, one) != inputs.shown(None, other)
-
-
-async def test_a_member_that_changed_is_different():
-    inputs = _Inputs()
-    before = inputs.shown(None, Size.BIG)
-    assert before == inputs.shown(None, Size.BIG)
-    Size.BIG.owner = 1
-    assert before != inputs.shown(None, Size.BIG)
-
-
-async def test_the_same_input_is_the_same_in_another_order():
-    inputs, one, other = _Inputs(), {"a": {1, "b"}, "c": 2}, {"c": 2, "a": {"b", 1}}
-    assert inputs.shown(None, one) == inputs.shown(None, other)
-
-
-async def test_a_function_that_calls_itself_is_the_same_one():
-    def count(n):
-        def down():
-            return down if n else None
-
-        return down
-
-    inputs = _Inputs()
-    assert inputs.shown(count(1)) == inputs.shown(count(1)) != inputs.shown(count(2))
-
-
-@pytest.mark.parametrize("as_function", [True, False])
-async def test_a_key_that_names_the_input_finds_its_answer(as_function):
-    order = Order(amounts(as_function, key="confirm"), durable=False)
+    order = Order(ask, durable=durable)
     assert await order.finish("yes", "no") == "not charged: no"
     assert order.run.asked == ["Charge 10?", "Charge 1000?"]
 
@@ -639,7 +402,6 @@ def before_this_version(run: Run) -> None:
     events = json.loads(run.pause["step_events"])
     events = [event for event in events if not event["step_name"].endswith("/question")]
     for event in events:
-        event.pop("found_again", None)
         event.pop("asked_in", None)
     run.pause["step_events"] = json.dumps(events)
 
@@ -700,7 +462,7 @@ async def test_a_run_with_durable_steps_and_names_goes_on():
 async def test_a_run_whose_inner_steps_were_numbered_on(answers, finished):
     """The second try asked in a step of its own, and a resumed run would use the
     yes of the first one. With one answer there is no doubt."""
-    order = Order(in_a_step(question("Charge?")), durable=False)
+    order = Order(in_a_step(question("Charge?")), durable=False, fails=0)
     assert await order.run.attempt() is None
     before_this_version(order.run)
     function_work = ("function", f"function:{order.step._agnt5_config.name}#0")

@@ -12,9 +12,10 @@ entries.
 
 A step with retries can ask something else on a later try, and the answer to
 the try before isn't for it. So inside such a step a question is known by what
-it asks too, and the pause saves a hash of that. The steps inside are numbered
-from the start on each try, as in a resumed run, so what finished isn't done
-again and nobody is asked twice.
+it asks too, and the pause saves a hash of that. Without durable steps, a later
+try runs the steps inside again under new numbers, and a resumed run would take
+the results of the first ones. So the run stops before a question is asked
+where that could hide its answer.
 
 Versions up to 0.20.1 numbered all of a run's questions together and saved an
 answer by that number alone. Such an answer is only used when it is certain
@@ -26,30 +27,17 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import dataclasses
 import hashlib
 import json
-import uuid
 from collections import Counter
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
-from datetime import date, datetime, time, timedelta
-from decimal import Decimal
-from enum import Enum
-from functools import partial
-from inspect import Signature
-from pathlib import Path, PurePosixPath, PureWindowsPath
-from types import CellType, FunctionType, MethodType, ModuleType
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any
 from weakref import WeakSet
-
-from pydantic import BaseModel
 
 if TYPE_CHECKING:
     from ._step_numbers import StepNumbers
-
-T = TypeVar("T")
 
 _NAME = "__agnt5__/question@"
 _ANSWER = "__agnt5__/answer@"
@@ -59,22 +47,12 @@ _UNKNOWN_QUESTION = (
     "question it was for, and this worker can't tell. Start this run again. On the earlier version "
     "it could go on, but a question could get the answer to another one."
 )
-_OTHER_INPUT = (
-    "a step with retries was tried again and called a step inside it with another input, or one "
-    "that can't be compared, and a question was asked there. This worker can't tell which answer counts now. Give each such inner step a key of its own and start this run again."
+_ASKED_AGAIN = (
+    "a step with retries was tried again, and a step inside it was about to ask a question after an "
+    "earlier try finished that step or got an answer in one. A resumed run could then use the "
+    "earlier result, so nobody was asked. Give the inner step a key of its own, or run on a runtime "
+    "with durable steps, and start this run again."
 )
-
-
-class _Tries:
-    """What the tries of a step with retries have in common, with those of the
-    steps inside it."""
-
-    def __init__(self) -> None:
-        # The numbers of the calls of each step, by the work they are made in,
-        # and then those of the calls with one input.
-        self.calls: dict[tuple[str, str], list[Any]] = {}
-        self.same_input: dict[tuple[str, str, str], list[Any]] = {}
-        self.inputs = _Inputs()
 
 
 class Work:
@@ -88,7 +66,7 @@ class Work:
         again: bool | None = False,
         retried: bool | None = False,
         resumed: bool | None = None,
-        other_input: bool | None = False,
+        unkeyed: str = "",
     ) -> None:
         self.name = name
         # Whether it is inside a step with retries, and whether it is one too.
@@ -98,16 +76,25 @@ class Work:
         if resumed is None:
             resumed = outer.resumed if outer is not None and self.nested else True
         self.resumed = resumed
-        # A later try gave it another input, and a resumed run could take the
-        # result of the earlier one.
-        self.other_input = bool(other_input) or (outer is not None and outer.other_input)
-        self.tries = outer.tries if outer is not None and self.nested else _Tries()
+        # The steps with retries whose next try runs this work again, also when it
+        # had finished, and the steps without a key on the way to it.
+        self.again_in: tuple[Work, ...] = ()
+        self.unkeyed: tuple[str, ...] = ()
+        if outer is not None:
+            self.again_in = outer.own_and_around if unkeyed else outer.again_in
+            self.unkeyed = (*outer.unkeyed, unkeyed)
+        self.own_and_around = (*((self,) if retried else ()), *self.again_in)
+        # The steps without a key that finished inside, in this try and before it.
+        self.finished: set[str] = set()
+        self.finished_before: set[str] = set()
         self._start(bool(again) or (outer is not None and outer.again))
 
     def next_try(self) -> Work:
         """The same work, counted from the start, as its body runs again after
         it failed. What the failed try left running keeps its own count."""
         work = copy.copy(self)
+        work.own_and_around = (work, *self.again_in)
+        work.finished, work.finished_before = set(), self.finished | self.finished_before
         work._start(True)
         return work
 
@@ -118,30 +105,10 @@ class Work:
         # Set once this try asked something else than the tries before it.
         self._other = ""
         self._calls: Counter[str] = Counter()
-        # How many calls of a step this try made, in all and with one input.
-        self._reached: Counter[tuple[str, ...]] = Counter()
 
-    def numbered(self, step: str, given: tuple[Any, ...], new: Callable[[], T]) -> tuple[T, bool]:
-        """The number of a step called now, and whether a resumed run would
-        give this call another one.
-
-        A later try finds its steps by their order, as a resumed run does. A
-        call with another input is another step.
-        """
-        if not self.retried:
-            return new(), False
-        call = (self.name, step)
-        same = (*call, _hash(self.tries.inputs.shown(*given)))
-        numbers = self.tries.calls.setdefault(call, [])
-        known = self.tries.same_input.setdefault(same, [])
-        position, at = self._reached[call], self._reached[same]
-        self._reached.update((call, same))
-        if at == len(known):
-            while (number := new()) in numbers:
-                pass
-            known.append(number)
-            numbers.append(number)
-        return known[at], known[at] != numbers[min(position, len(numbers) - 1)]
+    def note_finished(self, unkeyed: str) -> None:
+        for step in self.own_and_around if unkeyed else ():
+            step.finished.add(unkeyed)
 
     def called(self, kind: str) -> str:
         """The name of a call made from here, by its kind and its number."""
@@ -192,6 +159,8 @@ def inside(*name: str, **how: Any) -> Iterator[None]:
         yield
     finally:
         leave(token)
+    if outer is not None:
+        outer.note_finished(how.get("unkeyed", ""))
 
 
 def current_work(own: Work) -> Work:
@@ -233,9 +202,9 @@ class Questions:
         # What was asked under each name, as a hash, and after it what else got
         # that answer in this attempt.
         self._asked: dict[str, list[str]] = {}
-        # Whether a resumed run finds each question where it was asked, or None
-        # when an earlier version saved it and didn't say.
-        self._found_again: dict[int, bool | None] = {}
+        # The steps with retries that each question was asked in a step without a
+        # key of, or None when an earlier version saved it and didn't say.
+        self._asked_in: dict[int, list[str] | None] = {}
         # The questions this attempt reached.
         self._used: set[int] = set()
         # Where the last pause saved each step and each answer. A resume saves
@@ -259,17 +228,34 @@ class Questions:
     def called(self, kind: str) -> str:
         return self._here.called(kind)
 
-    def numbered(self, step: str, given: tuple[Any, ...], new: Callable[[], T]) -> tuple[T, bool]:
-        return self._here.numbered(step, given, new)
-
     def next(self, question: str, input_type: str, options: Any = None) -> int:
         """The number of the question asked now."""
         self._stops.raise_if_stopped()
         self._load()
         name = self._name_here(_hash(json.dumps([question, input_type, options], default=str)))
+        if self._numbers.get(name) not in self._answered():
+            self._stop_if_asked_again()
         number = self._number_of(name, question, input_type)
         self._used.add(number)
+        self._asked_in[number] = self._steps_around()
         return number
+
+    def _steps_around(self) -> list[str]:
+        return [_hash(step.name) for step in self._here.again_in]
+
+    def _stop_if_asked_again(self) -> None:
+        """Stop the run before a later try asks in a step that a resumed run
+        could skip, or answer from the try before."""
+        work = self._here
+        if self._durable or not work.again:
+            return
+        asked_in = {
+            name for number in self._answered() for name in self._asked_in.get(number) or ()
+        }
+        for step in work.again_in:
+            finished = step.finished_before.intersection(work.unkeyed)
+            if step.again and (finished or _hash(step.name) in asked_in):
+                self._stops.stop_because(_ASKED_AGAIN)
 
     def _number_of(self, name: str, question: str, input_type: str) -> int:
         # The number an earlier version gave it, when nothing was skipped.
@@ -343,14 +329,12 @@ class Questions:
         if latest in self._used or (number is not None and number >= latest):
             return
         names = {known: name for name, known in self._numbers.items()}
-        name, found_again = names.get(latest), self._found_again.get(latest)
-        if name is not None and (self._durable or found_again or ":" not in name):
+        name, noted = names.get(latest), self._asked_in.get(latest) is not None
+        if name is not None and (self._durable or noted or ":" not in name):
             return
         finished, came = self._steps.get(step), self._answers.get(latest)
         if finished is not None and came is not None and finished > came:
             return
-        if found_again is False:
-            self._stops.stop_because(_OTHER_INPUT)
         # A step that asked nothing hides no answer. What was asked outside steps,
         # or by the step around it, wasn't asked in it.
         around = f"{_hash(work.name)}:"
@@ -360,14 +344,18 @@ class Questions:
         ):
             self._stops.stop_because(_UNKNOWN_QUESTION)
 
-    def skipped(self, step: str | None = None, *, attempt: int | None = None) -> None:
+    def skipped(
+        self, step: str | None = None, *, attempt: int | None = None, unkeyed: str = ""
+    ) -> None:
         """Note work whose body this attempt doesn't run.
 
         Args:
             step: The key a pause saved it under, if it did.
             attempt: The attempt it finished as, for work that begins on record.
                 A question releases such work, so it then runs again as another.
+            unkeyed: What it is called, if it has no key.
         """
+        self._here.note_finished(unkeyed)
         self._load()
         self._in_branches()
         if attempt == 1:
@@ -437,7 +425,7 @@ class Questions:
                 self._numbers[name] = number
                 self._saved.add(name)
                 self._asked[name] = [str(event.get("asked"))]
-                self._found_again[number] = event.get("found_again")
+                self._asked_in[number] = event.get("asked_in")
             else:
                 self._unused.add(number)
 
@@ -465,7 +453,7 @@ class Questions:
                 "input": None,
                 "result": name,
                 "asked": self._asked[name][0] if name else "",
-                "found_again": not self._here.other_input,
+                "asked_in": self._steps_around(),
             }
         )
 
@@ -516,101 +504,6 @@ class CheckpointedQuestions:
 
 def _hash(name: str) -> str:
     return hashlib.sha256(name.encode()).hexdigest()
-
-
-# Values that their text says everything about.
-_PLAIN = (type(None), bool, int, float, str, bytes, bytearray)
-_PLAIN += (date, datetime, time, timedelta, Decimal, uuid.UUID)
-_PLAIN += (type(Path()), PurePosixPath, PureWindowsPath)
-
-
-class _Inputs:
-    """Tells whether two calls of a step in one attempt have the same input."""
-
-    def __init__(self) -> None:
-        # Kept, so that no other object can get the same id.
-        self._objects: dict[int, Any] = {}
-        self._open: set[int] = set()
-
-    def shown(self, work: Any, *given: Any) -> str:
-        """What a step runs, and its arguments, as text that is the same only
-        for the same input.
-
-        An answer mustn't count for another input, so one with something in it
-        that can't be compared is never the same as another.
-        """
-        try:
-            return json.dumps(self._parts([work, given]))
-        except Exception:
-            return uuid.uuid4().hex
-
-    def _parts(self, value: Any) -> list[Any]:
-        from .context import Context
-
-        kind = type(value)
-        named = f"{kind.__module__}.{kind.__qualname__}"
-
-        def all_of(*parts: Any) -> list[Any]:
-            return [named, *(self._parts(part) for part in parts)]
-
-        # Only these types themselves: a subclass can hold more than its text says.
-        if kind in _PLAIN:
-            return [named, repr(value)]
-        if isinstance(value, Enum):
-            return all_of(value.__dict__)
-        if kind in (list, tuple):
-            return all_of(*value)
-        if kind in (set, frozenset):
-            return sorted(all_of(*value), key=json.dumps)
-        if kind is dict:
-            return sorted(all_of(*value.items()), key=json.dumps)
-        if isinstance(value, Context):
-            # Another one for each try, and not what the step is about.
-            return [named]
-        if isinstance(value, FunctionType):
-            return self._function(value)
-        if isinstance(value, MethodType):
-            return all_of(value.__func__, value.__self__)
-        if isinstance(value, partial):
-            return all_of(value.func, value.args, value.keywords, value.__dict__)
-        if isinstance(value, BaseModel):
-            return all_of(value.__dict__, value.__pydantic_extra__, value.__pydantic_private__)
-        if isinstance(value, (*_PLAIN, list, tuple, set, frozenset, dict)):
-            raise TypeError(f"{named} can hold more than its items")
-        if dataclasses.is_dataclass(value) and not isinstance(value, type):
-            fields = {field.name: getattr(value, field.name) for field in dataclasses.fields(value)}
-            return all_of({**getattr(value, "__dict__", {}), **fields})
-        frame = getattr(value, "cr_frame", None) or getattr(value, "ag_frame", None)
-        if frame is not None:
-            return [*self._itself(frame.f_code), *all_of(dict(frame.f_locals))]
-        if isinstance(value, (type, ModuleType, Signature)):
-            # A signature can't change. An ``@function`` holds its own.
-            return self._itself(value)
-        raise TypeError(f"{named} can't be compared")
-
-    def _function(self, function: Any) -> list[Any]:
-        if id(function) in self._open:
-            # It holds itself.
-            return ["open"]
-        self._open.add(id(function))
-        try:
-            cells = [_content(cell) for cell in function.__closure__ or ()]
-            held = [cells, function.__defaults__, function.__kwdefaults__, function.__dict__]
-            return [*self._itself(function.__code__), self._parts(held)]
-        finally:
-            self._open.discard(id(function))
-
-    def _itself(self, value: Any) -> list[Any]:
-        self._objects[id(value)] = value
-        return ["object", id(value)]
-
-
-def _content(cell: CellType) -> Any:
-    try:
-        return cell.cell_contents
-    except ValueError:
-        # Nothing was assigned to the variable yet.
-        return None
 
 
 def _number(key: str, prefix: str) -> int | None:

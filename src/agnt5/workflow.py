@@ -857,15 +857,8 @@ class WorkflowContext(Context):
 
         # An explicit key finds the step wherever it moved to. The versions
         # before ignored it and saved the step under its position.
-        saved_name, other_input = step_name, False
-        if activation_key is None:
-            registered = FunctionRegistry.get(handler_name)
-            saved_name, other_input = self._questions.numbered(
-                f"function:{handler_name}",
-                (registered and registered.handler, args, kwargs),
-                lambda: step_name,
-            )
-        else:
+        saved_name = step_name
+        if activation_key is not None:
             by_key = self._saved_steps.saved_with_key(handler_name, activation_key)
             if self._workflow_entity.has_completed_step(
                 by_key
@@ -880,9 +873,11 @@ class WorkflowContext(Context):
             else ("function", handler_name, activation_key)
         )
 
+        unkeyed = f"function:{handler_name}" if activation_key is None else ""
+
         # Check if step already completed (for replay)
         if self._workflow_entity.has_completed_step(saved_name):
-            self._questions.skipped(saved_name)
+            self._questions.skipped(saved_name, unkeyed=unkeyed)
             result = self._workflow_entity.get_completed_step(saved_name)
             self._logger.info(f"🔄 Replaying cached step: {step_name}")
             # Emit a step.completed event with cache_hit metadata so tests can
@@ -993,11 +988,8 @@ class WorkflowContext(Context):
                     from ._workflow_function import call_workflow_function
 
                     retries = func_config.retries
-                    with inside(
-                        *work,
-                        retried=retries is not None and retries.max_attempts > 1,
-                        other_input=other_input,
-                    ):
+                    retried = retries is not None and retries.max_attempts > 1
+                    with inside(*work, retried=retried, unkeyed=unkeyed):
                         result = await call_workflow_function(
                             self, func_config, func_ctx, step_name, args, kwargs
                         )
@@ -1186,21 +1178,14 @@ class WorkflowContext(Context):
         """
         # Generate step key for platform memoization
         place = self._place_step(name, activation_key)
-        other_input = False
         if self._activation_client is not None:
             # The runtime finds the step by its key. Counting it here would also
             # count it as a pause, when it has a pause's name.
             call = StepCall(name, 0)
-        elif activation_key is not None:
-            call = self._saved_steps.next(name, activation_key)
         else:
-            call, other_input = self._questions.numbered(
-                f"step:{name}",
-                (func_or_awaitable, args, kwargs),
-                lambda: self._saved_steps.next(name),
-            )
+            call = self._saved_steps.next(name, activation_key)
         return await self._checkpoint_under_key(
-            name, call, place.key, func_or_awaitable, args, kwargs, place, other_input
+            name, call, place.key, func_or_awaitable, args, kwargs, place
         )
 
     async def _checkpoint_under_key(
@@ -1212,10 +1197,9 @@ class WorkflowContext(Context):
         args: tuple[Any, ...] = (),
         kwargs: Optional[dict[str, Any]] = None,
         place: Optional[StepPlace] = None,
-        other_input: bool = False,
     ) -> T:
         """Checkpoint under a finished key. ``call`` finds the result in the
-        steps a pause carries, and ``other_input`` is from ``numbered``. The callable's own arguments are passed whole,
+        steps a pause carries. The callable's own arguments are passed whole,
         so none of their names can clash with these."""
         import inspect
         import json
@@ -1248,6 +1232,7 @@ class WorkflowContext(Context):
         # Generate identifiers for this step and its event correlation.
         step_event_id = str(uuid.uuid4())
         step_correlation_id = generate_cid()
+        unkeyed = "" if call.number == "key" else f"step:{name}"
 
         # Check platform-side memoization first
         if self._checkpoint_client:
@@ -1269,7 +1254,7 @@ class WorkflowContext(Context):
                     # Deserialize cached output
                     cached_value = json.loads(result.cached_output.decode("utf-8"))
                     self._logger.info(f"🔄 Replaying memoized step from platform: {name}")
-                    self._questions.skipped(self._saved_steps.key_of(call))
+                    self._questions.skipped(self._saved_steps.key_of(call), unkeyed=unkeyed)
                     # Also record locally for consistency
                     self._saved_steps.save(call, cached_value)
                     return cached_value
@@ -1286,7 +1271,7 @@ class WorkflowContext(Context):
             self._questions.skipped()
             raise
         if saved:
-            self._questions.skipped(self._saved_steps.key_of(call))
+            self._questions.skipped(self._saved_steps.key_of(call), unkeyed=unkeyed)
             self._logger.info(f"🔄 Replaying checkpoint from local cache: {name}")
             return result
 
@@ -1315,7 +1300,7 @@ class WorkflowContext(Context):
             with (
                 self.memo_child_scope("step", step_key),
                 call.running(),
-                inside("step", call.label, other_input=other_input),
+                inside("step", call.label, unkeyed=unkeyed),
             ):
                 if inspect.isasyncgen(func_or_awaitable):
                     # Direct async generator - consume while forwarding events
