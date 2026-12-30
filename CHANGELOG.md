@@ -16,6 +16,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - A worker no longer answers a run from state it cached for another environment. After a dev session was reset, the same worker could return the old session's memory for up to five minutes, and its next save failed.
 - Conversation and session calls name the run that makes them, as state calls did.
 - `ctx.now()` in a workflow called directly from inside a run, without a context, returns that run's time and is recorded there. It read the machine's clock, and read it again when the run was retried or resumed.
+- Printing or logging a chat message whose text is long and has accents, emoji or non-Latin characters no longer raises `PanicException`, which `except Exception` doesn't catch.
 
 ## [0.20.1] - 2026-12-28
 
