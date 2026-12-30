@@ -7,17 +7,24 @@ last pause saved, and a finished step is replayed without running its body.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+from types import SimpleNamespace
 
 import pytest
 
 from agnt5 import tool
 from agnt5.activation import ActivationClient
 from agnt5.context import set_current_context
-from agnt5.exceptions import ActivationError, ActivationErrorCode, WaitingForUserInputException
+from agnt5.exceptions import (
+    ActivationError,
+    ActivationErrorCode,
+    DurableSleepSuspension,
+    WaitingForUserInputException,
+)
 from agnt5.function import function
 from agnt5.serverless import WorkerlessContext, WorkerlessWaitingForUserInput
-from agnt5.worker._executors import _recorded_steps
+from agnt5.worker._executors import _recorded_steps, _workflow_dispatch_metadata
 from agnt5.workflow import WorkflowContext, WorkflowEntity
 
 from .test_step import CheckpointProbe
@@ -36,6 +43,8 @@ class Run:
         self.pause: dict[str, str] = {}
         self.asked: list[str] = []
         self.numbers: list[int] = []
+        self.slept = 0
+        self.sleeping = False
 
     def context(self) -> WorkflowContext:
         metadata = {
@@ -51,6 +60,9 @@ class Run:
             **self.pause,
             **self.metadata,
         }
+        metadata = _workflow_dispatch_metadata(
+            SimpleNamespace(invocation_id="run-1", metadata=metadata)
+        )
         entity = WorkflowEntity(run_id="run-1", component_name="workflow")
         entity._completed_steps, entity._step_events = _recorded_steps(metadata)
         if "user_response" in metadata:
@@ -77,10 +89,24 @@ class Run:
         try:
             return await self.workflow(context)
         except WaitingForUserInputException as pause:
-            # Through JSON, as the runtime keeps it.
-            self.pause = json.loads(json.dumps(pause.checkpoint_metadata))
+            # Through JSON, as the runtime keeps it, on top of what the run had.
+            self.pause.pop("user_response", None)
+            self.pause.update(json.loads(json.dumps(pause.checkpoint_metadata)))
+            self.sleeping = False
             self.asked.append(pause.question)
             self.numbers.append(pause.pause_index)
+            return None
+        except DurableSleepSuspension as sleep:
+            # The timer's dispatch still has what the last question saved.
+            self.pause.pop("user_response", None)
+            self.pause.update(
+                continuation_b64=base64.urlsafe_b64encode(sleep.continuation).decode(),
+                timer_key=sleep.timer_key,
+                activation_id=sleep.activation_id,
+                workerless_resume_reason="timer",
+            )
+            self.sleeping = True
+            self.slept += 1
             return None
         finally:
             from agnt5.context import _current_context
@@ -96,7 +122,8 @@ class Run:
             result = await self.attempt()
             if result is not None:
                 return result
-            self.answer(ANSWERS[self.asked[-1]])
+            if not self.sleeping:
+                self.answer(ANSWERS[self.asked[-1]])
         raise AssertionError(f"still asking: {self.asked}")
 
     def saved_by_an_earlier_version(self, *answers: str) -> None:

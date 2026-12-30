@@ -339,6 +339,44 @@ async def test_a_try_that_fails_before_it_reads_the_yes_counts_too(durable, inne
     assert order.run.asked == ["Charge 10?", "Which card?", "Charge 1000?"][: len(answers) + 1]
 
 
+@pytest.mark.parametrize(
+    "amount, asked", [(1000, ["Charge 10?", "Charge 1000?"]), (10, ["Charge 10?"])]
+)
+@pytest.mark.parametrize("reads", [True, False])
+async def test_a_failed_try_counts_after_a_sleep_too(amount, asked, reads):
+    """The timer's dispatch has the answer as it was before the try failed,
+    beside the sleep's copy, which knows that it did."""
+    tries, charged = [], []
+
+    async def body():
+        tries.append(1)
+        if len(tries) == 2 and not reads:
+            raise ConnectionError("down")
+        if len(tries) > 2:
+            await run.last.sleep(60, name="cool off")
+        price = amount if len(tries) > 2 else 10
+        if await run.last.wait_for_user(f"Charge {price}?", "approval") != "yes":
+            return "not charged"
+        if len(tries) == 2:
+            raise ConnectionError("card network down")
+        charged.append(price)
+        return "charged"
+
+    pay = retried(body)
+    run = Run(lambda context: context.step(pay), durable_suspension_v1="true")
+    assert await run.attempt() is None
+    run.answer("yes")
+    assert await run.attempt() is None
+    assert run.slept == 1
+    result = await run.attempt()
+    if amount == 1000:
+        assert result is None
+        run.answer("no")
+        result = await run.attempt()
+    assert (result, charged) == (("charged", [10]) if amount == 10 else ("not charged", []))
+    assert run.asked == asked
+
+
 @durable_or_not
 async def test_a_failed_try_leaves_the_answers_of_other_steps_alone(durable):
     """A text with a time isn't asked again when only a step beside or inside failed."""
