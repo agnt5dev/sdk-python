@@ -497,3 +497,32 @@ async def test_a_sleep_after_a_failed_try_keeps_its_answer_for_the_same_question
     assert result == ("charged" if price == 10 else "not charged")
     assert charged == ([10, 10] if price == 10 else [10])
     assert run.asked == asked
+
+
+@pytest.mark.parametrize("writes", [True, False])
+async def test_a_try_that_fails_before_it_reads_the_yes_counts_too(writes):
+    """Then the run sleeps, and the resumed run asks to charge something else."""
+    tries, charged = [], []
+
+    async def body():
+        tries.append(1)
+        if len(tries) == 2:
+            raise ConnectionError("down")
+        if len(tries) > 2:
+            await run.last.sleep(60, name="cool off")
+        amount = 1000 if len(tries) > 2 else 10
+        if await run.last.wait_for_user(f"Charge {amount}?", "approval") != "yes":
+            return "not charged"
+        charged.append(amount)
+        return "charged"
+
+    pay = step(body, tries=2)
+    run = Pauses(lambda context: context.step(pay), writes=writes)
+    assert await run.attempt() is None
+    run.answer("yes")
+    assert await run.attempt() is None
+    assert run.slept == 1
+    assert await run.attempt() is None
+    run.answer("no")
+    assert await run.attempt() == "not charged"
+    assert (run.asked, charged) == (["Charge 10?", "Charge 1000?"], [])
