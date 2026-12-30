@@ -27,6 +27,7 @@ async def call_workflow_function(
 
     for attempt in range(maximum):
         if attempt:
+            context._questions.failed()
             restart_work()
         activation = current_activation()
         function_context._attempt = activation.attempt - 1 if activation else attempt

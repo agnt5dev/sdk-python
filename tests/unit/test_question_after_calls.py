@@ -1,0 +1,241 @@
+"""Questions in a step with retries after a tool, model or agent call.
+
+The calls made with the workflow's context are counted on from one try to the
+next. A resumed run counts from zero, so it gets the results of the first try.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from agnt5 import Agent, tool
+from agnt5.exceptions import ActivationError, ActivationErrorCode
+from agnt5.function import function
+from agnt5.lm import GenerateResponse, LMClient
+
+from .test_questions import Run
+
+pytestmark = pytest.mark.asyncio
+
+_names = iter(range(1000))
+
+
+class Shop:
+    """A step that gets an approval with ``ask`` and charges. The first charge fails."""
+
+    def __init__(self, ask, fails: int = 1, *, inner: bool = False) -> None:
+        self.charged: list[int] = []
+        self.tries = 0
+
+        @function(
+            name=f"shop_{next(_names)}", retries={"max_attempts": 9, "initial_interval_ms": 0}
+        )
+        async def pay(ctx):
+            self.tries += 1
+            if inner:
+                return await self.context.step("charge", lambda: charge(ctx))
+            return await charge(ctx)
+
+        async def charge(ctx):
+            price = self.price
+            answer = await ask(self, ctx)
+            if "yes" not in answer:
+                return f"not charged: {answer}"
+            self.charged.append(price)
+            if len(self.charged) <= fails:
+                raise ConnectionError("card network down")
+            return "charged"
+
+        async def workflow(context):
+            self.context = context
+            return await context.step(pay)
+
+        self.run = Run(workflow)
+
+    @property
+    def price(self) -> int:
+        return 1000 if self.charged else 10
+
+    async def ask(self) -> str:
+        return await self.context.wait_for_user(f"Charge {self.price}?", "approval")
+
+    async def stops_unasked(self) -> None:
+        with pytest.raises(ActivationError, match="nobody was asked.*own context") as caught:
+            await self.run.attempt()
+        assert caught.value.code is ActivationErrorCode.NON_DETERMINISTIC_REPLAY
+        assert self.run.asked == ["Charge 10?"]
+        assert self.charged == [10]
+
+
+def made_with(context: str, shop: Shop, ctx):
+    return shop.context if context == "workflow" else ctx
+
+
+def in_a_tool(context: str):
+    async def ask(shop, ctx):
+        @tool(name="confirm_order", auto_schema=True)
+        async def confirm_order(ctx) -> str:
+            """Ask."""
+            return await shop.ask()
+
+        return await confirm_order.invoke(made_with(context, shop, ctx))
+
+    return ask
+
+
+def in_an_agent(context: str, monkeypatch, fake_rust_lm, *, outage: bool = False):
+    calls = []
+
+    async def generate(**kwargs):
+        calls.append(1)
+        if outage and len(calls) == 1:
+            raise ConnectionError("model down")
+        said = [m["content"] for m in kwargs["prompt"] if m.get("tool_call_id")]
+        if said:
+            return GenerateResponse(text=f"answer={said[-1]}")
+        call = {"id": f"call-{len(calls)}", "name": "confirm_order", "arguments": json.dumps({})}
+        return GenerateResponse(text="", tool_calls=[call])
+
+    def init(self, *args, **kwargs):
+        self._provider, self._default_model = "openai", None
+        self._rust_lm = fake_rust_lm(generate)
+
+    monkeypatch.setattr(LMClient, "__init__", init)
+    monkeypatch.setattr(LMClient, "_convert_response", lambda self, response: response)
+
+    async def ask(shop, ctx):
+        @tool(name="confirm_order", auto_schema=True)
+        async def confirm_order(ctx) -> str:
+            """Ask."""
+            return await shop.ask()
+
+        agent = Agent(
+            name="cashier", model="openai/gpt-4o-mini", instructions="Ask.", tools=[confirm_order]
+        )
+        return (await agent.run("Get approval", context=made_with(context, shop, ctx))).output
+
+    return ask
+
+
+async def first_yes(shop: Shop) -> None:
+    assert await shop.run.attempt() is None
+    shop.run.answer("yes")
+
+
+@pytest.mark.parametrize("by", ["tool", "agent"])
+async def test_a_later_try_doesnt_ask_in_a_call_made_with_the_workflows_context(
+    monkeypatch, fake_rust_lm, by
+):
+    """A resumed run would take the yes of the first try, whatever is said now."""
+    shop = Shop(
+        in_a_tool("workflow")
+        if by == "tool"
+        else in_an_agent("workflow", monkeypatch, fake_rust_lm),
+    )
+    await first_yes(shop)
+    await shop.stops_unasked()
+
+
+@pytest.mark.parametrize("by", ["tool", "agent"])
+async def test_a_call_made_with_the_steps_context_keeps_its_result(monkeypatch, fake_rust_lm, by):
+    shop = Shop(
+        in_a_tool("step") if by == "tool" else in_an_agent("step", monkeypatch, fake_rust_lm),
+    )
+    await first_yes(shop)
+    assert await shop.run.attempt() == "charged"
+    assert shop.run.asked == ["Charge 10?"]
+
+
+async def test_a_question_after_such_a_call_isnt_asked_either():
+    """The call plans what the step asks itself."""
+
+    async def ask(shop, ctx):
+        @tool(name="plan", auto_schema=True)
+        async def plan(ctx) -> int:
+            """Plan."""
+            return shop.price
+
+        price = await plan.invoke(shop.context)
+        return await shop.context.wait_for_user(f"Charge {price}?", "approval")
+
+    shop = Shop(ask)
+    await first_yes(shop)
+    await shop.stops_unasked()
+
+
+async def test_calls_that_change_no_question_go_on():
+    async def ask(shop, ctx):
+        @tool(name="look_up", auto_schema=True)
+        async def look_up(ctx) -> str:
+            """Look up."""
+            return "found"
+
+        await look_up.invoke(shop.context)
+        return await shop.context.wait_for_user("Charge it?", "approval")
+
+    shop = Shop(ask, fails=3)
+    await first_yes(shop)
+    assert await shop.run.attempt() == "charged"
+    assert shop.run.asked == ["Charge it?"]
+
+
+async def test_a_call_that_failed_stops_no_question(monkeypatch, fake_rust_lm):
+    """The model was down in the first try, so there is no result to mix up. The
+    resumed run makes that call for the first time, and so asks once more."""
+    shop = Shop(in_an_agent("workflow", monkeypatch, fake_rust_lm, outage=True), fails=0)
+    await first_yes(shop)
+    assert shop.tries == 2
+    assert await shop.run.attempt() is None
+    assert shop.run.asked == ["Charge 10?", "Charge 10?"]
+    assert shop.charged == []
+
+
+@pytest.mark.parametrize("context", ["workflow", "step"])
+async def test_a_call_in_an_inner_step_that_failed_is_a_new_one(context):
+    """That step is another one in the next try, so its calls are counted alone."""
+    shop = Shop(in_a_tool(context), inner=True)
+    await first_yes(shop)
+    assert await shop.run.attempt() is None
+    shop.run.answer("no")
+    assert await shop.run.attempt() == "not charged: no"
+    assert shop.run.asked == ["Charge 10?", "Charge 1000?"]
+
+
+async def test_a_call_in_an_inner_step_that_finished_stops_no_question():
+    """A resumed run doesn't make it again either."""
+
+    async def ask(shop, ctx):
+        @tool(name="look_up", auto_schema=True)
+        async def look_up(ctx) -> str:
+            """Look up."""
+            return "found"
+
+        await shop.context.step("look up", lambda: look_up.invoke(shop.context))
+        return await shop.ask()
+
+    shop = Shop(ask)
+    await first_yes(shop)
+    assert await shop.run.attempt() is None
+    shop.run.answer("no")
+    assert await shop.run.attempt() == "not charged: no"
+
+
+async def test_another_call_in_a_later_try_can_ask():
+    """It is the first of its name, so a resumed run gives it the same number."""
+
+    async def ask(shop, ctx):
+        @tool(name=f"confirm_{shop.price}", auto_schema=True)
+        async def confirm(ctx) -> str:
+            """Ask."""
+            return await shop.ask()
+
+        return await confirm.invoke(shop.context)
+
+    shop = Shop(ask)
+    await first_yes(shop)
+    assert await shop.run.attempt() is None
+    shop.run.answer("no")
+    assert await shop.run.attempt() == "not charged: no"
+    assert shop.run.asked == ["Charge 10?", "Charge 1000?"]

@@ -12,10 +12,25 @@ entries.
 
 A step with retries can ask something else on a later try, and the answer to
 the try before isn't for it. So inside such a step a question is known by what
-it asks too, and the pause saves a hash of that. Without durable steps, a later
-try runs the steps inside again under new numbers, and a resumed run would take
-the results of the first ones. So the run stops before a question is asked
-where that could hide its answer.
+it asks too, and the pause saves a hash of that. A resumed run can't tell that
+it goes on in a later try, so the pause also says which answers a failed try
+used. Those are only for the same question again.
+
+A resumed run can also take the results of the first try, where a later one
+counted on. Without durable steps that happens to the steps inside without a
+key, and with them to the agent, model and tool calls made with the workflow's
+context. So the run stops before a question is asked where that could hide its
+answer.
+
+Some cases aren't noticed:
+
+- Without durable steps, a step inside without a key plans what the step with
+  retries then asks itself. Such a step needs a key. So does a tool or model
+  call that plans or asks, as its cached result is found by a number too.
+- One try asks two questions side by side, and they come in another order in
+  the resumed run.
+- The worker is lost after a try failed and before the next pause. Nothing says
+  then that it failed.
 
 Versions up to 0.20.1 numbered all of a run's questions together and saved an
 answer by that number alone. Such an answer is only used when it is certain
@@ -53,6 +68,12 @@ _ASKED_AGAIN = (
     "earlier result, so nobody was asked. Give the inner step a key of its own, or run on a runtime "
     "with durable steps, and start this run again."
 )
+_CALLED_AGAIN = (
+    "a step with retries was tried again, and was about to ask a question after an agent, model or "
+    "tool call that an earlier try had finished. A resumed run could then use the earlier result, so "
+    "nobody was asked. Make that call with the step's own context instead of the workflow's, or in a "
+    "step inside, and start this run again."
+)
 
 
 class Work:
@@ -67,8 +88,10 @@ class Work:
         retried: bool | None = False,
         resumed: bool | None = None,
         unkeyed: str = "",
+        calls: set[str] | None = None,
     ) -> None:
         self.name = name
+        self.outer = outer
         # Whether it is inside a step with retries, and whether it is one too.
         self.nested = outer is not None and outer.retried
         self.retried = bool(retried) or self.nested
@@ -87,6 +110,8 @@ class Work:
         # The steps without a key that finished inside, in this try and before it.
         self.finished: set[str] = set()
         self.finished_before: set[str] = set()
+        # The agent, model and tool calls that finished here, in any try.
+        self.finished_calls = set() if calls is None else calls
         self._start(bool(again) or (outer is not None and outer.again))
 
     def next_try(self) -> Work:
@@ -102,6 +127,12 @@ class Work:
         # Whether this is a try after one that failed in this attempt.
         self.again = again
         self.asked = 0
+        # The answers this try used, also in the work inside it, and the
+        # calls it made.
+        self.answers: set[int] = set()
+        self.made: set[str] = set()
+        # Set once a call got a number that a resumed run won't give it.
+        self.shifted = self.outer is not None and self.outer.shifted
         # Set once this try asked something else than the tries before it.
         self._other = ""
         self._calls: Counter[str] = Counter()
@@ -168,6 +199,29 @@ def current_work(own: Work) -> Work:
     return _work.get() or own
 
 
+def _around(work: Work | None) -> Iterator[Work]:
+    while work is not None:
+        yield work
+        work = work.outer
+
+
+def note_call(namespace: str, number: int) -> None:
+    """Note a call that a context numbered. The workflow's context counts on from
+    one try of a step to the next, and starts from zero in a resumed run."""
+    work = _work.get()
+    if work is not None:
+        earlier = {f"{namespace}:{before}" for before in range(number)}
+        if earlier & work.finished_calls - work.made:
+            work.shifted = True
+        work.made.add(f"{namespace}:{number}")
+
+
+def note_finished_call(call: str) -> None:
+    for work in _around(_work.get()):
+        if call in work.made:
+            work.finished_calls.add(call)
+
+
 def restart_work() -> None:
     """The body that is running starts again, so its questions and the steps
     inside it are the same ones."""
@@ -207,6 +261,8 @@ class Questions:
         self._asked_in: dict[int, list[str] | None] = {}
         # The questions this attempt reached.
         self._used: set[int] = set()
+        # The questions whose answer a try used before it failed.
+        self._failed: set[int] = set()
         # Where the last pause saved each step and each answer. A resume saves
         # its answer last.
         self._steps: dict[str, int] = {}
@@ -237,8 +293,19 @@ class Questions:
             self._stop_if_asked_again()
         number = self._number_of(name, question, input_type)
         self._used.add(number)
+        for work in _around(self._here):
+            work.answers.add(number)
         self._asked_in[number] = self._steps_around()
         return number
+
+    def failed(self) -> None:
+        """Note that the try that is running failed. The answers it used were for
+        what it did, so the next pause says so: a resumed run can't tell that
+        it goes on in a later try."""
+        names = {number: name for name, number in self._numbers.items()}
+        for number in sorted(self._here.answers):
+            self._failed.add(number)
+            self._save(number, names[number])
 
     def _steps_around(self) -> list[str]:
         return [_hash(step.name) for step in self._here.again_in]
@@ -247,6 +314,8 @@ class Questions:
         """Stop the run before a later try asks in a step that a resumed run
         could skip, or answer from the try before."""
         work = self._here
+        if work.shifted:
+            self._stops.stop_because(_CALLED_AGAIN)
         if self._durable or not work.again:
             return
         asked_in = {
@@ -300,7 +369,7 @@ class Questions:
             same = [known for known in here if asked in self._asked[known]]
             if same:
                 name = same[-1]
-            elif here and work.again:
+            elif here and (work.again or self._numbers[here[-1]] in self._failed):
                 name = work.name_if_other(asked)
             elif here:
                 # A resumed run goes on where it paused, at the latest question.
@@ -426,6 +495,8 @@ class Questions:
                 self._saved.add(name)
                 self._asked[name] = [str(event.get("asked"))]
                 self._asked_in[number] = event.get("asked_in")
+                if event.get("failed"):
+                    self._failed.add(number)
             else:
                 self._unused.add(number)
 
@@ -453,7 +524,8 @@ class Questions:
                 "input": None,
                 "result": name,
                 "asked": self._asked[name][0] if name else "",
-                "asked_in": self._steps_around(),
+                "asked_in": self._asked_in.get(number, self._steps_around()),
+                "failed": number in self._failed,
             }
         )
 

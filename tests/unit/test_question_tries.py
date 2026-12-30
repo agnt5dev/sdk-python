@@ -253,6 +253,100 @@ async def stops_unasked(run: Run, asked: int) -> None:
     assert len(run.asked) == asked
 
 
+# The run pauses for something else between the failed try and its next question.
+
+
+def after(first, then):
+    """Asks with ``first`` before a charge fails, and pauses before ``then`` after it."""
+
+    async def ask(context, order):
+        if not order.charged:
+            return await first(context, order)
+        for number in range(order.pauses):
+            card = f"card {number}"
+            await context.step(card, lambda: context.wait_for_user("Which card?"), key=card)
+        return await then(context, order)
+
+    return ask
+
+
+def order_after(first, then, *, durable, pauses=1, **how):
+    order = Order(after(first, then), durable=durable, **how)
+    order.pauses = pauses
+    return order
+
+
+@durable_or_not
+@pytest.mark.parametrize("last, result", [("no", "not charged: no"), ("yes", "charged")])
+@pytest.mark.parametrize("pauses", [1, 2])
+async def test_an_old_yes_answers_no_new_question_after_another_pause(
+    durable, last, result, pauses
+):
+    order = order_after(
+        question("Charge 10?"), question("Charge 1000?"), durable=durable, pauses=pauses
+    )
+    assert await order.finish("yes", *["visa"] * pauses, last) == result
+    assert order.run.asked == ["Charge 10?", *["Which card?"] * pauses, "Charge 1000?"]
+
+
+@durable_or_not
+async def test_the_same_question_after_another_pause_keeps_its_yes(durable):
+    order = order_after(question("Charge 10?"), question("Charge 10?"), durable=durable)
+    assert await order.finish("yes", "visa") == "charged"
+    assert order.run.asked == ["Charge 10?", "Which card?"]
+
+
+@pytest.mark.parametrize("nested", NESTED)
+async def test_an_old_yes_from_an_inner_step_that_failed_is_not_used_either(nested):
+    """The inner step asks and charges, so its own try is the one that fails."""
+
+    async def confirm(context, order):
+        amount = 1000 if order.charged else 10
+        answer = await context.wait_for_user(f"Charge {amount}?", "approval")
+        if answer == "yes" and amount == 10:
+            order.charged.append(amount)
+            raise ConnectionError("card network down")
+        return answer
+
+    ask = NESTED[nested](confirm)
+    order = order_after(ask, ask, durable=True, fails=0)
+    # A retried inner step asks again before the one around it is tried again.
+    result = await order.finish("yes", *(["no", "visa"] if "retried" in nested else ["visa", "no"]))
+    assert result == "not charged: no"
+    assert order.charged == [10]
+
+
+@durable_or_not
+@pytest.mark.parametrize("pauses", [0, 1])
+@pytest.mark.parametrize("fails", [0, 1, 3])
+async def test_a_text_with_a_time_is_asked_once_for_each_failure(durable, pauses, fails):
+    """No attempt shows the time that the one before it showed."""
+    times = iter(range(1000))
+    ask = question(lambda _: f"Charge at {next(times)}?")
+    order = order_after(ask, ask, durable=durable, pauses=pauses, fails=fails)
+    result = await order.finish(*["yes"] * (1 + fails + (pauses if fails else 0)))
+    assert result == "charged"
+    assert len(order.charged) == fails + 1
+    asked = [text for text in order.run.asked if text != "Which card?"]
+    assert len(asked) == fails + 1
+
+
+@durable_or_not
+async def test_a_text_with_a_time_keeps_its_answer_when_no_try_failed(durable):
+    """Another pause isn't a failure, so the question is still known by its place."""
+    times = iter(range(1000))
+
+    async def ask(context, order):
+        answer = await context.wait_for_user(f"Charge at {next(times)}?")
+        await context.wait_for_user("Which card?")
+        await context.wait_for_user("Which address?")
+        return answer
+
+    order = Order(ask, durable=durable, fails=0)
+    assert await order.finish("yes", "visa", "home") == "charged"
+    assert order.run.asked == ["Charge at 0?", "Which card?", "Which address?"]
+
+
 @durable_or_not
 async def test_the_same_question_is_asked_once(durable):
     order = Order(question("Charge?"), durable=durable, fails=2)

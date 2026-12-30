@@ -466,6 +466,7 @@ class Context:
     def allocate_activation_key(self, kind: str, name: str) -> str:
         """Allocate a deterministic sequential key for compatibility call paths."""
 
+        from ._questions import note_call
         from .activation import next_activation_ordinal
         from .step import in_declared_step
 
@@ -484,6 +485,7 @@ class Context:
         counter_key = (parent_id, namespace)
         ordinal = self._activation_sequences.get(counter_key, 0)
         self._activation_sequences[counter_key] = ordinal + 1
+        note_call(f"{parent_id}/{namespace}", ordinal)
         return f"{namespace}:{ordinal}"
 
     @property
