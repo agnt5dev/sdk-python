@@ -863,9 +863,9 @@ class WorkflowContext(Context):
         # Its position in the run can't name the questions inside it: that
         # shifts when a step with others inside is skipped.
         work = (
-            self._questions.called(f"function:{handler_name}")
+            ("function", self._questions.called(f"function:{handler_name}"))
             if activation_key is None
-            else f"function:{handler_name}@{activation_key}"
+            else ("function", handler_name, activation_key)
         )
 
         # Check if step already completed (for replay)
@@ -980,7 +980,7 @@ class WorkflowContext(Context):
                 try:
                     from ._workflow_function import call_workflow_function
 
-                    with inside(work):
+                    with inside(*work):
                         result = await call_workflow_function(
                             self, func_config, func_ctx, step_name, args, kwargs
                         )
@@ -1664,7 +1664,7 @@ class WorkflowContext(Context):
         from .events import Completed, ComponentType, OperationType, Paused, Resumed, Started
         from .exceptions import WaitingForUserInputException
 
-        pause_index = self._questions.next(question, input_type)
+        pause_index = self._questions.next(question, input_type, options)
         response_key = f"user_response:{self.run_id}:{pause_index}"
         step_name = f"wait_for_user_{pause_index}"
 

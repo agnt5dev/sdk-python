@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 from collections import Counter
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -50,6 +51,8 @@ class Work:
     def restart(self) -> None:
         """Count from the start, as the body runs again."""
         self.asked = 0
+        # Set once this try asked something else than the tries before it.
+        self._other = ""
         self._calls: Counter[str] = Counter()
 
     def called(self, kind: str) -> str:
@@ -59,13 +62,22 @@ class Work:
         return f"{kind}#{number}"
 
     def next_question(self) -> str:
-        number = self.asked
         self.asked += 1
-        if not self.name:
-            return str(number)
+        return self._name_with(self._other)
+
+    def name_if_other(self, question: str) -> str:
+        """The name of the latest question if it is another than the one that
+        an earlier try asked in its place."""
+        return self._name_with(_hash(self._other + question))
+
+    def went_another_way(self, question: str) -> None:
+        self._other = _hash(self._other + question)
+
+    def _name_with(self, other: str) -> str:
+        number = str(self.asked - 1) + (f"~{other}" if other else "")
         # The whole hash: a caller can choose the names of steps, and must not
         # be able to make two that are the same here.
-        return f"{_hash(self.name)}:{number}"
+        return f"{_hash(self.name)}:{number}" if self.name else number
 
 
 _work: ContextVar[Work | None] = ContextVar("agnt5_question_work", default=None)
@@ -121,6 +133,8 @@ class Questions:
         # The number each question has, by its name.
         self._numbers: dict[str, int] = {}
         self._saved: set[str] = set()
+        # What was asked under each name in this attempt.
+        self._asked: dict[str, str] = {}
         # Where the last pause saved each step and each answer. A resume saves
         # its answer last.
         self._steps: dict[str, int] = {}
@@ -142,11 +156,11 @@ class Questions:
     def called(self, kind: str) -> str:
         return self._here.called(kind)
 
-    def next(self, question: str, input_type: str) -> int:
+    def next(self, question: str, input_type: str, options: Any = None) -> int:
         """The number of the question asked now."""
         self._stops.raise_if_stopped()
         self._load()
-        name = self._here.next_question()
+        name = self._name_here(json.dumps([question, input_type, options], default=str))
         # The number an earlier version gave it, when nothing was skipped.
         reached = self._entity._pause_index
         self._entity._pause_index += 1
@@ -166,6 +180,20 @@ class Questions:
                 self._save(left, "")
         used = self._answered() | set(self._numbers.values()) | self._unused
         return self._name(name, max(used, default=-1) + 1)
+
+    def _name_here(self, asked: str) -> str:
+        """The name of the question asked now.
+
+        Work that is tried again after it failed can plan something else and
+        ask about that. The answer to the try before isn't for it.
+        """
+        work = self._here
+        name, other = work.next_question(), work.name_if_other(asked)
+        if other in self._numbers or self._asked.get(name, asked) != asked:
+            work.went_another_way(asked)
+            name = other
+        self._asked[name] = asked
+        return name
 
     def skipped(self, step: str | None = None, *, attempt: int | None = None) -> None:
         """Note work whose body this attempt doesn't run.

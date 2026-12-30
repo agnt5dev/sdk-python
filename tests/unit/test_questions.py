@@ -296,6 +296,52 @@ async def test_a_function_that_is_tried_again_asks_once(times):
     assert run.asked == ["A", "B"]
 
 
+@pytest.mark.parametrize("fails_again", [True, False])
+@pytest.mark.parametrize("durable", [True, False])
+async def test_a_try_that_asks_something_else_gets_an_answer_of_its_own(durable, fails_again):
+    """A person who approved the first plan didn't approve the next one."""
+    name = f"questions_replanned_{durable}_{fails_again}"
+    current = {"tries": 0}
+
+    @function(name=name, retries={"max_attempts": 9, "initial_interval_ms": 0})
+    async def replanned(ctx):
+        context = current["context"]
+        if not current["tries"]:
+            await context.wait_for_user("A", "approval")
+            current["tries"] += 1
+            raise ValueError("this plan failed")
+        return [await context.wait_for_user(question, "approval") for question in "BC"]
+
+    async def workflow(context):
+        current["context"] = context
+        if fails_again:
+            current["tries"] = 0
+        b, c = await context.step(replanned)
+        return {"B": b, "C": c, "D": await context.wait_for_user("D")}
+
+    run = Run(workflow, durable=durable)
+    assert await run.finish() == {"B": "two", "C": "three", "D": "four"}
+    assert run.asked == ["A", "B", "C", "D"]
+
+
+async def test_functions_and_keys_cant_be_joined_into_one_name():
+    async def body(ctx):
+        return await current["context"].wait_for_user(current["question"])
+
+    current = {}
+    first = function(name="questions_a@b")(body)
+    second = function(name="questions_a")(body)
+
+    async def workflow(context):
+        current.update(context=context, question="A")
+        a = await context.step(first, key="c")
+        current["question"] = "B"
+        return {"A": a, "B": await context.step(second, key="b@c")}
+
+    run = Run(workflow, durable=False)
+    assert await run.finish() == {"A": "one", "B": "two"}
+
+
 async def test_an_approval_after_a_step_that_asked_still_holds():
     ran = []
 
