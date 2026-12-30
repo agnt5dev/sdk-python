@@ -32,6 +32,8 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: clippy
 
       - name: Install uv
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
@@ -97,6 +99,11 @@ jobs:
 
       - name: Lint
         run: uv run --no-sync ruff check src
+
+      - name: Check the Rust code for string slicing
+        # Only the lints set in Cargo.toml: `-A clippy::all` turns off
+        # Clippy's default ones, which this code doesn't follow yet.
+        run: cargo clippy --locked --features bridge-probe -- -A clippy::all
 
       - name: Run unit tests
         # The golden fixture lives in the sibling sdk-core repository, which is
