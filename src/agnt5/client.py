@@ -682,20 +682,29 @@ class Client:
     def get_result(self, run_id: str) -> RunResponse[Any]:
         """Get the result of a completed run.
 
+        During a brief server outage (HTTP 503), the result's status is
+        ``RunStatus.UNKNOWN``. ``is_error`` is true for it too, but it doesn't
+        mean the run failed: call again, or use ``wait_for_result``, which keeps
+        trying until its timeout.
+
         Args:
             run_id: The run ID returned from submit()
 
         Returns:
-            RunResponse containing the output (check is_error for failures)
+            RunResponse containing the output (check is_error for failures,
+            and status for ``RunStatus.UNKNOWN`` first)
 
         Raises:
-            httpx.HTTPError: If the HTTP request fails
+            httpx.HTTPError: If the HTTP request fails, or the server answers
+                with an error that isn't JSON, as a proxy can during an outage
 
         Example:
             ```python
             result = client.get_result(run_id)
             if result.is_success:
                 print(result.output)
+            elif result.status == RunStatus.UNKNOWN:
+                print(f"No result yet: {result.error}")
             elif result.is_error:
                 print(f"Run failed: {result.error}")
                 result.raise_for_status()  # Raises RunError
@@ -2679,14 +2688,21 @@ class AsyncClient:
     async def get_result(self, run_id: str) -> RunResponse[Any]:
         """Get the result of a completed run.
 
+        During a brief server outage (HTTP 503), the result's status is
+        ``RunStatus.UNKNOWN``. ``is_error`` is true for it too, but it doesn't
+        mean the run failed: call again, or use ``wait_for_result``, which keeps
+        trying until its timeout.
+
         Args:
             run_id: The run ID returned from submit()
 
         Returns:
-            RunResponse containing the output (check is_error for failures)
+            RunResponse containing the output (check is_error for failures,
+            and status for ``RunStatus.UNKNOWN`` first)
 
         Raises:
-            httpx.HTTPError: If the HTTP request fails
+            httpx.HTTPError: If the HTTP request fails, or the server answers
+                with an error that isn't JSON, as a proxy can during an outage
         """
         return self._read_result(run_id, await self._fetch_result(run_id))
 
