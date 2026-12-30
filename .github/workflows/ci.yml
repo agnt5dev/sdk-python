@@ -130,6 +130,13 @@ jobs:
           AGNT5_REQUIRE_RUNTIME: "1"
         run: uv run --no-sync pytest tests/runtime -q -rxX
 
+      - name: Show why a runtime stopped
+        # When the runtime dies, the tests after it only say "Connection refused".
+        if: failure()
+        run: |
+          find /tmp/pytest-of-* -name runtime.log -print \
+            -exec grep -E "^Error|panicked|database is locked" {} \; || true
+
       - name: Show sccache stats
         if: always()
         run: sccache --show-stats

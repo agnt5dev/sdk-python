@@ -26,7 +26,7 @@ import subprocess
 import sys
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterator
@@ -110,7 +110,7 @@ class Agnt5Runtime:
         try:
             yield
         except BaseException as error:
-            exited = self.process.poll() is not None
+            exited = self._has_exited(error)
             died_of_it = exited and "database is locked" in self.log_tail(80)
             text = getattr(getattr(error, "response", None), "text", "") or str(error)
             if died_of_it or "database is locked" in text:
@@ -119,6 +119,14 @@ class Agnt5Runtime:
                     "'database is locked'"
                 )
             raise
+
+    def _has_exited(self, error: BaseException) -> bool:
+        """Whether the runtime has stopped. It closes its port a moment before
+        the process ends, so a failed connection waits for the end."""
+        if isinstance(error, httpx.TransportError):
+            with suppress(subprocess.TimeoutExpired):
+                self.process.wait(timeout=5)
+        return self.process.poll() is not None
 
     def event_types(self, run_id: str) -> list[str]:
         """The run's journal event types, in order; empty while there are none."""
