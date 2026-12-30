@@ -2084,7 +2084,7 @@ class ExecutorMixin:
             # Parse replay data from request metadata for crash recovery
             completed_steps = {}
             step_events = []
-            initial_state = {}
+            initial_state = None
             user_response = None
             resumed_workflow_correlation_id = None
             resumed_step_correlation_id = None
@@ -2171,7 +2171,8 @@ class ExecutorMixin:
                 if resumed_step_name:
                     workflow_entity._resumed_step_name = resumed_step_name
 
-            if initial_state:
+            # An empty state counts: the next pause has to save it again.
+            if initial_state is not None:
                 state_adapter = _get_state_adapter()
                 if hasattr(state_adapter, "_standalone_states"):
                     state_adapter._standalone_states[workflow_entity._state_key] = initial_state

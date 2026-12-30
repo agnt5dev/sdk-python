@@ -1840,13 +1840,14 @@ class WorkflowContext(Context):
         )
         if resume_step_events:
             checkpoint_metadata["step_events"] = _json.dumps(resume_step_events)
-        # Send the state whenever there is any, not only when this attempt
+        # Send the state whenever the run has used it, not only when this attempt
         # changed it: a resumed run that pauses again would otherwise lose it.
+        # An empty one too, or the state it had before would come back.
         # Snapshot now, after running steps drained, not at the top of the pause.
         if self._workflow_entity._state is not None:
-            state_snapshot = self._workflow_entity._state.get_state_snapshot()
-            if state_snapshot:
-                checkpoint_metadata["workflow_state"] = _json.dumps(state_snapshot)
+            checkpoint_metadata["workflow_state"] = _json.dumps(
+                self._workflow_entity._state.get_state_snapshot()
+            )
 
         workflow_paused = Paused(
             name=self._workflow_name or "workflow",
