@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agnt5 import tool
 from agnt5._serialization import serialize
 from agnt5._state_adapter import StateAdapter
 from agnt5.activation import (
@@ -95,8 +96,9 @@ class _Executor(ExecutorMixin):
         self.service_name = "test"
         self._runtime = runtime
 
-    def _activation_client_for_metadata(self, _metadata):
-        return ActivationClient(self._runtime)
+    def _activation_client_for_metadata(self, metadata):
+        durable = "durable_activation_v1" in metadata
+        return ActivationClient(self._runtime) if durable else None
 
 
 @pytest.fixture(autouse=True)
@@ -390,16 +392,18 @@ async def test_each_sleep_keeps_what_was_saved_since_the_last_question():
     assert json.loads(finished.output_data) == ["first", "second"]
 
 
-async def run_to_end(handler, *, pull):
+async def run_to_end(handler, *, pull, durable=True, send=dispatch, reply="yes"):
     """Answer every question and end every sleep, as the runtime does.
 
     The run keeps what each pause sent on top of what it had. A pull worker gets
     all of it with an answer, a push worker the pause's own and the last sleep.
     """
     runtime, base = Runtime(), base_metadata(True)
+    if not durable:
+        del base["durable_activation_v1"], base["durable_suspension_v1"]
     row, sent, pauses = base, base, []
     for _ in range(12):
-        result = await dispatch(runtime, dict(sent), handler)
+        result = await send(runtime, dict(sent), handler)
         assert result.success, result.error_message
         if result.event_type == "run.completed":
             return json.loads(result.output_data), pauses
@@ -410,9 +414,9 @@ async def run_to_end(handler, *, pull):
             row = sent = timer(row, result, result, sleep.timer_key)
             continue
         pauses.append(result.metadata)
-        row = answer(row, result, "yes")
+        row = answer(row, result, reply)
         kept = {key: row[key] for key in ("continuation_b64",) if key in row}
-        sent = row if pull else answer({**base, **kept}, result, "yes")
+        sent = row if pull else answer({**base, **kept}, result, reply)
     raise AssertionError("still pausing")
 
 
@@ -474,3 +478,41 @@ async def test_a_run_that_uses_no_state_saves_none():
     assert result == "yes"
     assert len(pauses) == 2
     assert not [pause for pause in pauses if "workflow_state" in pause]
+
+
+async def dispatch_tool(runtime, metadata, probe):
+    request = SimpleNamespace(
+        invocation_id="run-1",
+        input_data=serialize({}),
+        runtime_context=None,
+        metadata=metadata,
+        session_id="",
+        user_id="",
+        attempt=0,
+        is_streaming=False,
+        component_name=probe.name,
+    )
+    return await _Executor(runtime)._execute_tool(probe, request.input_data, request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pull", [True, False])
+@pytest.mark.parametrize("durable", [True, False])
+@pytest.mark.parametrize("empty", [True, False])
+async def test_a_tool_run_directly_keeps_its_state(empty, durable, pull):
+    # The runtime runs a tool again after a pause partway only with this policy.
+    @tool(confirmation=True, recovery_policy="idempotent_retry")
+    async def pay_out(ctx: Context) -> str:
+        """Pay the money out."""
+        await ctx.step("look up", lambda: ctx.state.set("account", "acc-1"))
+        await ctx.wait_for_user("Second look?")
+        if empty:
+            await ctx.step("forget", lambda: ctx.state.clear())
+        await ctx.wait_for_user("Third look?")
+        return f"paid to {ctx.state.get('account')}"
+
+    result, pauses = await run_to_end(
+        pay_out, pull=pull, durable=durable, send=dispatch_tool, reply="approve"
+    )
+    assert len(pauses) == 3
+    assert result == ("paid to None" if empty else "paid to acc-1")
