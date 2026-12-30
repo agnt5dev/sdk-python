@@ -95,17 +95,27 @@ def question(text):
     return ask
 
 
+# The order whose step is running. A step inside that captured it would have
+# another input on each try, as the order changes.
+_running: list[Order] = []
+
+
 def in_a_step(ask):
-    return lambda context, order: context.step("confirm", lambda: ask(context, order))
+    def nested(context, order):
+        _running[:] = [order]
+        return context.step("confirm", lambda: ask(context, _running[0]))
+
+    return nested
 
 
 def in_a_function(ask):
     # One function for the whole run, as an app has.
     current = {}
-    confirm = once(lambda: ask(current["context"], current["order"]))
+    confirm = once(lambda: ask(current["context"], _running[0]))
 
     def nested(context, order):
-        current.update(context=context, order=order)
+        _running[:] = [order]
+        current["context"] = context
         return context.step(confirm)
 
     nested.name = confirm._agnt5_config.name
@@ -460,7 +470,7 @@ INPUTS = {
 }
 
 
-def amounts(as_function, key=None, given_as=int):
+def amounts(as_function, key=None, given_as=int, captured=False):
     """A first try that asks to charge 10, and later ones to charge 1000."""
     current = {}
 
@@ -475,6 +485,9 @@ def amounts(as_function, key=None, given_as=int):
         given = {"key": f"{key}-{amount}"} if key else {}
         if as_function:
             return context.step(declared, given_as(amount), **given)
+        if captured:
+            value = given_as(amount)
+            return context.step("confirm", lambda: confirm(value))
         return context.step("confirm", confirm, given_as(amount), **given)
 
     return ask
@@ -489,7 +502,16 @@ def amounts(as_function, key=None, given_as=int):
     ],
 )
 async def test_a_yes_to_another_input_is_never_used(as_function, given_as):
-    order = Order(amounts(as_function, given_as=INPUTS[given_as]), durable=False)
+    await asks_twice_and_stops(amounts(as_function, given_as=INPUTS[given_as]))
+
+
+@pytest.mark.parametrize("given_as", INPUTS)
+async def test_a_yes_to_something_else_that_was_captured_is_never_used(given_as):
+    await asks_twice_and_stops(amounts(False, given_as=INPUTS[given_as], captured=True))
+
+
+async def asks_twice_and_stops(ask):
+    order = Order(ask, durable=False)
     for answer in ("yes", "no"):
         assert await order.run.attempt() is None
         order.run.answer(answer)

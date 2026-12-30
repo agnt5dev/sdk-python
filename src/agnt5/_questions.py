@@ -38,8 +38,9 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from enum import Enum
 from functools import partial
+from inspect import Signature
 from pathlib import PurePath
-from types import CellType, FunctionType, MethodType
+from types import CellType, FunctionType, MethodType, ModuleType
 from typing import TYPE_CHECKING, Any, TypeVar
 from weakref import WeakSet
 
@@ -538,21 +539,18 @@ class _Inputs:
         that can't be compared is never the same as another.
         """
         try:
-            return json.dumps([self._parts(work, held=True), self._parts(given)])
+            return json.dumps(self._parts([work, given]))
         except Exception:
             return uuid.uuid4().hex
 
-    def _parts(self, value: Any, held: bool = False) -> list[Any]:
-        """The parts of an argument, or of what a function holds. A function
-        often holds an object to work with, such as a client. That one is the
-        same as long as it is the same object."""
+    def _parts(self, value: Any) -> list[Any]:
         from .context import Context
 
         kind = type(value)
         named = f"{kind.__module__}.{kind.__qualname__}"
 
         def all_of(*parts: Any) -> list[Any]:
-            return [named, *(self._parts(part, held) for part in parts)]
+            return [named, *(self._parts(part) for part in parts)]
 
         # Only these types themselves: a subclass can hold more than its text says.
         if kind in _PLAIN or isinstance(value, PurePath):
@@ -571,7 +569,7 @@ class _Inputs:
         if isinstance(value, FunctionType):
             return self._function(value)
         if isinstance(value, MethodType):
-            return [named, self._parts([value.__func__, value.__self__], held=True)]
+            return all_of(value.__func__, value.__self__)
         if isinstance(value, partial):
             return all_of(value.func, value.args, value.keywords)
         if isinstance(value, BaseModel):
@@ -581,8 +579,9 @@ class _Inputs:
             return all_of({**getattr(value, "__dict__", {}), **fields})
         frame = getattr(value, "cr_frame", None) or getattr(value, "ag_frame", None)
         if frame is not None:
-            return [*self._itself(frame.f_code), self._parts(dict(frame.f_locals), held=True)]
-        if held:
+            return [*self._itself(frame.f_code), *all_of(dict(frame.f_locals))]
+        if isinstance(value, (type, ModuleType, Signature)):
+            # A signature can't change. An ``@function`` holds its own.
             return self._itself(value)
         raise TypeError(f"{named} can't be compared")
 
@@ -593,8 +592,8 @@ class _Inputs:
         self._open.add(id(function))
         try:
             cells = [_content(cell) for cell in function.__closure__ or ()]
-            held = [cells, function.__defaults__, function.__kwdefaults__]
-            return [*self._itself(function.__code__), self._parts(held, held=True)]
+            held = [cells, function.__defaults__, function.__kwdefaults__, function.__dict__]
+            return [*self._itself(function.__code__), self._parts(held)]
         finally:
             self._open.discard(id(function))
 
