@@ -7,7 +7,6 @@ pauses, and the pause ends their attempts without using up one of their tries.
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 
 import pytest
@@ -22,9 +21,8 @@ from agnt5.activation import (
     ActivationWriteResult,
     activation_id,
 )
-from agnt5.exceptions import ActivationError, ActivationErrorCode, DurableSleepSuspension
+from agnt5.exceptions import ActivationError, ActivationErrorCode
 from agnt5.function import function
-from agnt5.worker._executors import _workflow_dispatch_metadata
 
 from .test_agent_tool_pause import ToolCallingModel
 from .test_questions import Run
@@ -104,14 +102,13 @@ class Runtime(Journal):
 
 
 class Pauses(Run):
-    """``Run`` that can also sleep, with steps recorded by one write each while
-    the run has nothing recorded."""
+    """``Run`` with steps recorded by one write each while the run has nothing
+    recorded."""
 
     def __init__(self, workflow, *, writes=True, **metadata) -> None:
         super().__init__(workflow, durable_suspension_v1="true", **metadata)
         self.journal = Runtime()
         self.writes = writes
-        self.slept = 0
         # The keys of the steps that the runtime knew were running at each pause.
         self.open: list[list[str]] = []
 
@@ -124,16 +121,7 @@ class Pauses(Run):
         return super().context()
 
     async def attempt(self):
-        try:
-            result = await super().attempt()
-        except DurableSleepSuspension as sleep:
-            self.slept += 1
-            encoded = base64.urlsafe_b64encode(sleep.continuation).decode()
-            self.pause = _workflow_dispatch_metadata(
-                type("Request", (), {"metadata": {"continuation_b64": encoded}})
-            )
-            self.pause.update(timer_key=sleep.timer_key, activation_id=sleep.activation_id)
-            result = None
+        result = await super().attempt()
         if result is None:
             self.open.append(sorted(self.journal.active.values()))
             self.journal.active.clear()
@@ -144,7 +132,7 @@ class Pauses(Run):
             result = await self.attempt()
             if result is not None:
                 return result
-            if "timer_key" not in self.pause:
+            if not self.sleeping:
                 self.answer("yes")
         raise AssertionError("still pausing")
 
@@ -230,7 +218,7 @@ async def test_a_pause_uses_up_no_try(pause, by_reference, writes):
 async def test_a_lost_worker_still_uses_one_up(pause, writes):
     charge = Charge(pause, tries=2, writes=writes)
     assert await charge.run.attempt() is None
-    if "timer_key" not in charge.run.pause:
+    if not charge.run.sleeping:
         charge.run.answer("yes")
 
     # The worker is gone after it started the step again.
