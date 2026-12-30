@@ -75,7 +75,7 @@ _CALLED_AGAIN = (
     "a step with retries was tried again, and was about to ask a question after an agent, model or "
     "tool call that an earlier try had made too. A resumed run could then use another result, so "
     "nobody was asked. Make that call with the step's own context instead of the workflow's, or in a "
-    "step inside, and start this run again."
+    "step inside with a key, and start this run again."
 )
 
 

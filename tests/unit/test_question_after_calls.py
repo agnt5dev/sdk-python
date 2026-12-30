@@ -6,11 +6,14 @@ next. A resumed run counts from zero, so its calls get other results.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import random
 
 import pytest
 
-from agnt5 import Agent, tool
+from agnt5 import Agent, lm, tool
+from agnt5.context import _current_context, set_current_context
 from agnt5.exceptions import ActivationError, ActivationErrorCode
 from agnt5.function import function
 from agnt5.lm import GenerateResponse, LMClient
@@ -322,3 +325,123 @@ async def test_an_agent_doesnt_go_on_without_the_person(monkeypatch, fake_rust_l
     await first_yes(shop)
     await shop.stops_unasked()
     assert after_the_stop == []
+
+
+@pytest.mark.parametrize("how", ["workflow", "step", "keyed"])
+async def test_a_first_question_after_a_failed_try(monkeypatch, fake_rust_lm, how):
+    """Nothing went wrong in this run before, but it stops with the workflow's
+    context. It goes on with the step's own, or in a step inside with a key."""
+    amounts = iter([10, 1000, 7, 7])
+
+    async def generate(**kwargs):
+        return GenerateResponse(text=str(next(amounts)))
+
+    use_model(monkeypatch, fake_rust_lm, generate)
+    paid = []
+
+    async def ask(shop, ctx):
+        planner = Agent(name="planner", model="openai/gpt-4o-mini", instructions="Plan.")
+        context = made_with("step" if how == "step" else "workflow", shop, ctx)
+
+        async def plan():
+            return (await planner.run("How much?", context=context)).output
+
+        amount = await (shop.context.step("plan", plan, key="plan") if how == "keyed" else plan())
+        if shop.tries == 1:
+            raise ConnectionError("down")
+        answer = await shop.context.wait_for_user(f"Charge {amount}?", "approval")
+        paid.append((amount, answer))
+        return answer
+
+    shop = Shop(ask, fails=0)
+    if how == "workflow":
+        with pytest.raises(ActivationError, match="nobody was asked.*own context"):
+            await shop.run.attempt()
+        assert shop.run.asked == []
+        return
+    await first_yes(shop)
+    assert await shop.run.attempt() == "charged"
+    assert (shop.run.asked, paid) == (["Charge 10?"], [("10", "yes")])
+
+
+@pytest.mark.parametrize("by", ["model", "agent", "tool"])
+@pytest.mark.parametrize("seed", range(6))
+async def test_calls_at_once_stop_nothing_while_no_try_failed(monkeypatch, fake_rust_lm, by, seed):
+    """Whatever order they start and finish in, also when some of them ask."""
+    rng = random.Random(seed)
+
+    async def pause():
+        for _ in range(rng.randrange(4)):
+            await asyncio.sleep(0)
+
+    async def generate(**kwargs):
+        await pause()
+        return GenerateResponse(text="found")
+
+    use_model(monkeypatch, fake_rust_lm, generate)
+
+    @tool(name="look_up", auto_schema=True)
+    async def look_up(ctx) -> str:
+        """Look up."""
+        await pause()
+        return "found"
+
+    async def call(context):
+        await pause()
+        if by == "tool":
+            return await look_up.invoke(context)
+        if by == "model":
+            token = set_current_context(context)
+            try:
+                return await lm.generate(model="openai/gpt-4o-mini", prompt="Look up")
+            finally:
+                _current_context.reset(token)
+        agent = Agent(name="finder", model="openai/gpt-4o-mini", instructions="Look up.")
+        return (await agent.run("Look up", context=context)).output
+
+    async def ask(shop, ctx):
+        for _ in range(rng.randint(1, 2)):
+            await asyncio.gather(*(call(shop.context) for _ in range(rng.randint(2, 4))))
+        return await shop.ask()
+
+    shop = Shop(ask, fails=0)
+    await first_yes(shop)
+    assert await shop.run.attempt() == "charged"
+    assert shop.run.asked == ["Charge 10?"]
+
+
+@pytest.mark.parametrize("seed", range(6))
+async def test_a_failed_try_stops_no_step_beside_it(seed):
+    rng = random.Random(seed)
+    failed = []
+
+    @tool(name="look_up", auto_schema=True)
+    async def look_up(ctx) -> str:
+        """Look up."""
+        for _ in range(rng.randrange(4)):
+            await asyncio.sleep(0)
+        return "found"
+
+    @function(name=f"asks_{next(_names)}", retries={"max_attempts": 3, "initial_interval_ms": 0})
+    async def asks(ctx):
+        for _ in range(3):
+            await look_up.invoke(run.last)
+        return await run.last.wait_for_user("Charge?", "approval")
+
+    @function(name=f"fails_{next(_names)}", retries={"max_attempts": 3, "initial_interval_ms": 0})
+    async def fails(ctx):
+        await look_up.invoke(run.last)
+        if not failed:
+            failed.append(1)
+            raise ConnectionError("down")
+        await look_up.invoke(run.last)
+        return "done"
+
+    async def workflow(context):
+        return await asyncio.gather(context.step(asks), context.step(fails))
+
+    run = Run(workflow)
+    assert await run.attempt() is None
+    run.answer("no")
+    assert await run.attempt() == ["no", "done"]
+    assert run.asked == ["Charge?"]
