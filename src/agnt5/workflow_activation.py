@@ -644,7 +644,7 @@ async def run_durable_step(
         release()
         activation_cid = decision.activation_id
         activation_token = _set_current_activation(
-            decision, identity=identity, interrupted=interrupted
+            decision, identity=identity, interrupted=interrupted, again=failed_once
         )
         context._step_event_stack.append(decision.activation_id)
 
@@ -677,16 +677,21 @@ async def run_durable_step(
 
     client = context._activation_client
     failed_here = failed_before.get()
-    failed = replayed = False
+    failed = replayed = failed_once = False
 
     def on_failed(*_: Any) -> None:
-        nonlocal failed
-        failed = True
+        nonlocal failed, failed_once
+        failed = failed_once = True
         release()
 
     def on_failure_replayed() -> None:
         nonlocal failed, replayed
         failed = replayed = True
+
+    def on_skipped(_attempt: int | None) -> None:
+        # Its attempt says nothing: a step that is recorded with one write
+        # leaves none when it pauses.
+        context._questions.skipped(step_key)
 
     async def run_once(request: BeginActivationRequest) -> T:
         nonlocal earlier, failed
@@ -714,6 +719,7 @@ async def run_durable_step(
             step_writes=_step_writes(context),
             before_execute=before_execute,
             on_failure_replayed=on_failure_replayed,
+            on_skipped=on_skipped,
         )
         return result
 
@@ -749,6 +755,7 @@ async def run_durable_step(
                 raise
     finally:
         release()
+        context._questions.ended(identity)
     if outer is not None:
         for earlier_failure in failed_here:
             if earlier_failure in outer.failures:

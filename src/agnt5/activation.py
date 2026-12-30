@@ -21,7 +21,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum, IntEnum
 from typing import Any, Awaitable, Callable, Iterator, Protocol, TypeVar
 
-from . import exceptions
+from . import _questions, exceptions
 from ._serialization import serialize
 from .exceptions import (
     ActivationError,
@@ -659,7 +659,11 @@ def display_parent_scope(correlation_id: str) -> Iterator[None]:
 
 
 def _set_current_activation(
-    decision: ActivationDecision, *, identity: str = "", interrupted: bool | None = None
+    decision: ActivationDecision,
+    *,
+    identity: str = "",
+    interrupted: bool | None = None,
+    again: bool = False,
 ) -> tuple[Token, ...]:
     activation_token = _current_activation.set(
         ActivationExecution(
@@ -680,13 +684,15 @@ def _set_current_activation(
         _display_parent_correlation_id.set(""),
         _activation_ordinals.set({}),
         _enclosing.set(enclosing),
+        _questions.enter(enclosing.identity, again=again),
     )
 
 
 def _reset_current_activation(token: tuple[Token, ...]) -> None:
-    activation_token, display_parent_token, ordinals_token, enclosing_token = token
+    activation_token, display_parent_token, ordinals_token, enclosing_token, questions_token = token
     _enclosing.reset(enclosing_token)
     _activation_ordinals.reset(ordinals_token)
+    _questions.leave(questions_token)
     _display_parent_correlation_id.reset(display_parent_token)
     _current_activation.reset(activation_token)
 
@@ -1635,6 +1641,7 @@ class ActivationClient:
         step_writes: StepWrites | None = None,
         before_execute: Callable[[ActivationDecision], Awaitable[Earlier | None]] | None = None,
         on_failure_replayed: Callable[[], None] | None = None,
+        on_skipped: Callable[[int | None], None] | None = None,
     ) -> tuple[T, ActivationDecision | ActivationCompletionReceipt]:
         """Execute or replay one activation, returning only after durable acceptance.
 
@@ -1665,6 +1672,9 @@ class ActivationClient:
 
         ``on_failure_replayed`` is called before the error of a failure an
         earlier attempt recorded is raised again.
+
+        ``on_skipped`` is called when the work isn't run because it ended
+        before, with the attempt it ended as, or None when that isn't known.
         """
 
         if max_attempts is not None and max_attempts < 1:
@@ -1720,6 +1730,8 @@ class ActivationClient:
                             activation_id=decision.activation_id,
                             attempt=decision.attempt,
                         )
+                    if on_skipped is not None and not admitted:
+                        on_skipped(decision.attempt)
                     if on_admitted is not None and not admitted:
                         on_admitted(decision)
                     result = decode_output(decision.replay_output)
@@ -1739,6 +1751,8 @@ class ActivationClient:
                 if failure_is_result or failure_is_raised_again:
                     recorded = _recorded_failure(decision, failure_error_code)
                     if recorded is not None:
+                        if on_skipped is not None and not admitted:
+                            on_skipped(decision.attempt)
                         if on_failure_replayed is not None:
                             on_failure_replayed()
                         raise recorded if failure_is_result else _first_error(decision, recorded)
@@ -1755,6 +1769,8 @@ class ActivationClient:
                     earlier = await before_execute(decision)
                     before_execute = None
                     if earlier is not None:
+                        if on_skipped is not None:
+                            on_skipped(None)
                         ran = _BodyOutcome(result=earlier.result)
                         ran_attempt = decision.attempt
                 if on_admitted is not None and not admitted:

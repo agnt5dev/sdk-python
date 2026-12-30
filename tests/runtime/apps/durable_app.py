@@ -58,10 +58,28 @@ async def ask_for_approval(ctx: WorkflowContext, run_key: str) -> dict:
     return {"answer": answer}
 
 
+@workflow
+async def ask_in_a_step_then_outside(ctx: WorkflowContext, run_key: str) -> dict:
+    async def ask(question: str) -> str | None:
+        record(f"asked {question}:{run_key}")
+        return await ctx.wait_for_user(question=question, input_type="text")
+
+    async def body() -> str | None:
+        return await ask("Which order?")
+
+    return {"order": await ctx.step("choose", body), "refund": await ask("Refund it?")}
+
+
 async def main() -> None:
     worker = Worker(
         service_name="sdk-runtime-tests",
-        workflows=[refund_order, sleep_between_steps, charge_twice, ask_for_approval],
+        workflows=[
+            refund_order,
+            sleep_between_steps,
+            charge_twice,
+            ask_for_approval,
+            ask_in_a_step_then_outside,
+        ],
         worker_mode="pull",
     )
     await worker.run()

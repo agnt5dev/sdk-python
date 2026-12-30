@@ -20,6 +20,7 @@ import httpx
 
 from ._context_param import takes_context
 from ._ids import generate_cid
+from ._questions import CheckpointedQuestions, inside
 from ._run_clock import NOW_KIND, NOW_NAME, RunClock, instant
 from ._serialization import deserialize, serialize
 from ._step_identity import READ_IN_STEP, SavedSteps, StepCall
@@ -161,8 +162,9 @@ class WorkerlessContext:
         self._events: list[dict[str, Any]] = []
         self._deadline_ms = deadline_ms
         self._yield_before_timeout_ms = yield_before_timeout_ms
-        self._pause_index = 0
-        self._user_responses = _user_responses_from_metadata(self.metadata)
+        self._questions = CheckpointedQuestions(
+            self._checkpoints, _user_responses_from_metadata(self.metadata)
+        )
         self._signal_responses = _signal_responses_from_metadata(self.metadata)
         self.correlation_id = generate_cid()
         self.parent_correlation_id = ""
@@ -222,7 +224,7 @@ class WorkerlessContext:
 
         token = _enclosing_step.set(_EnclosingStep(call.label, call.name))
         try:
-            with call.running():
+            with call.running(), inside("step", call.label):
                 if inspect.isawaitable(func):
                     result = await func
                 elif callable(func):
@@ -278,10 +280,9 @@ class WorkerlessContext:
         allow_custom: bool = False,
         skippable: bool = False,
     ) -> str | None:
-        pause_index = self._pause_index
-        self._pause_index += 1
-        if pause_index in self._user_responses:
-            return self._user_responses[pause_index]
+        pause_index, answered, answer = self._questions.next()
+        if answered:
+            return answer
 
         step_name = f"wait_for_user_{pause_index}"
         raise WorkerlessWaitingForUserInput(

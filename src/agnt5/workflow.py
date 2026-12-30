@@ -30,6 +30,7 @@ from typing import (
 
 from ._capture import SpanPayloadPolicy
 from ._ids import generate_cid
+from ._questions import Questions, inside
 from ._run_clock import NOW_KIND, NOW_NAME, instant
 from ._schema_utils import extract_function_metadata, extract_function_schemas
 from ._serialization import serialize_to_str
@@ -203,6 +204,7 @@ class WorkflowContext(Context):
         # The same with the steps inside others, as earlier versions counted.
         self._old_step_counter: int = 0
         self._step_numbers = StepNumbers(trace_metadata)
+        self._questions = Questions(workflow_entity, trace_metadata, self._step_numbers)
         self._sequence_number: int = 0  # Global sequence for checkpoints
         self._checkpoint_client = checkpoint_client
         self._activation_client = activation_client
@@ -858,8 +860,17 @@ class WorkflowContext(Context):
             ) or not self._workflow_entity.has_completed_step(step_name):
                 saved_name = by_key
 
+        # Its position in the run can't name the questions inside it: that
+        # shifts when a step with others inside is skipped.
+        work = (
+            ("function", self._questions.called(f"function:{handler_name}"))
+            if activation_key is None
+            else ("function", handler_name, activation_key)
+        )
+
         # Check if step already completed (for replay)
         if self._workflow_entity.has_completed_step(saved_name):
+            self._questions.skipped(saved_name)
             result = self._workflow_entity.get_completed_step(saved_name)
             self._logger.info(f"🔄 Replaying cached step: {step_name}")
             # Emit a step.completed event with cache_hit metadata so tests can
@@ -969,9 +980,10 @@ class WorkflowContext(Context):
                 try:
                     from ._workflow_function import call_workflow_function
 
-                    result = await call_workflow_function(
-                        self, func_config, func_ctx, step_name, args, kwargs
-                    )
+                    with inside(*work):
+                        result = await call_workflow_function(
+                            self, func_config, func_ctx, step_name, args, kwargs
+                        )
                 finally:
                     from .context import _current_context
 
@@ -1232,6 +1244,7 @@ class WorkflowContext(Context):
                     # Deserialize cached output
                     cached_value = json.loads(result.cached_output.decode("utf-8"))
                     self._logger.info(f"🔄 Replaying memoized step from platform: {name}")
+                    self._questions.skipped(self._saved_steps.key_of(call))
                     # Also record locally for consistency
                     self._saved_steps.save(call, cached_value)
                     return cached_value
@@ -1241,8 +1254,14 @@ class WorkflowContext(Context):
                 )
 
         # Fall back to local memoization (for backward compatibility)
-        saved, result = self._saved_steps.result(call)
+        try:
+            saved, result = self._saved_steps.result(call)
+        except Exception:
+            # The step failed before, and does so again without running.
+            self._questions.skipped()
+            raise
         if saved:
+            self._questions.skipped(self._saved_steps.key_of(call))
             self._logger.info(f"🔄 Replaying checkpoint from local cache: {name}")
             return result
 
@@ -1268,7 +1287,11 @@ class WorkflowContext(Context):
         start_time = time.time()
         try:
             # Execute and checkpoint
-            with self.memo_child_scope("step", step_key), call.running():
+            with (
+                self.memo_child_scope("step", step_key),
+                call.running(),
+                inside("step", call.label),
+            ):
                 if inspect.isasyncgen(func_or_awaitable):
                     # Direct async generator - consume while forwarding events
                     result = await self._consume_streaming_result(func_or_awaitable, name)
@@ -1641,19 +1664,13 @@ class WorkflowContext(Context):
         from .events import Completed, ComponentType, OperationType, Paused, Resumed, Started
         from .exceptions import WaitingForUserInputException
 
-        # Generate unique step name for this user input request
-        # Each wait_for_user call gets a unique key based on pause_index
-        # This allows multi-step HITL workflows where each pause gets its own response
-        pause_index = self._workflow_entity._pause_index
+        pause_index = self._questions.next(question, input_type, options)
         response_key = f"user_response:{self.run_id}:{pause_index}"
         step_name = f"wait_for_user_{pause_index}"
 
         parent_correlation_id = (
             self._step_event_stack[-1] if self._step_event_stack else self._correlation_id
         )
-
-        # Increment pause index for next call (whether we replay or pause)
-        self._workflow_entity._pause_index += 1
 
         # IMPORTANT: Check for cached response FIRST (before emitting step.started)
         # On resume, we need to emit: workflow.resumed -> workflow.step.completed (with original ID)
@@ -2035,7 +2052,8 @@ class WorkflowEntity:
         # runtime for these again, so a pause by reference leaves them out.
         self._runtime_recorded_steps: set[str] = set()
 
-        # HITL pause tracking - each wait_for_user gets unique index
+        # How many questions this attempt reached. Versions up to 0.20.1 numbered
+        # them by it.
         self._pause_index: int = 0
 
         # Resumed step info for proper event pairing after HITL resume

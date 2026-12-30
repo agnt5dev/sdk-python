@@ -138,3 +138,41 @@ def test_a_paused_run_continues_with_the_answer(agnt5_runtime, workers):
     assert result.output == {"answer": "approved"}
     assert workers.effects().count(f"before_pause:{run_key}") == 1
     assert workers.effects().count(f"after_pause:{run_key}") == 1
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "known runtime bug: a run whose question was asked inside a step doesn't go on "
+        "with the answer"
+    ),
+)
+def test_a_question_after_one_in_a_finished_step_gets_its_own_answer(agnt5_runtime, workers):
+    worker = workers.start()
+    run_key = uuid.uuid4().hex[:8]
+    run_id = (
+        agnt5_runtime.client()
+        .submit("ask_in_a_step_then_outside", {"run_key": run_key}, component_type="workflow")
+        .run_id
+    )
+
+    for question, answer in (("Which order?", "order 7"), ("Refund it?", "no")):
+        agnt5_runtime.wait_until(
+            lambda question=question: (
+                f"asked {question}:{run_key}" in workers.effects()
+                and agnt5_runtime.status(run_id) == "paused"
+            ),
+            timeout=30,
+            what=f"the question {question!r}",
+            on_timeout=worker.log_tail,
+        )
+        resumed = httpx.post(
+            f"{agnt5_runtime.http_url}/v1/runs/{run_id}/resume",
+            json={"user_response": answer},
+            timeout=10,
+        )
+        assert resumed.status_code == 200, resumed.text
+
+    result = agnt5_runtime.client().wait_for_result(run_id, timeout=60)
+    assert result.is_success, f"{result.error}\n{worker.log_tail()}"
+    assert result.output == {"order": "order 7", "refund": "no"}
