@@ -317,6 +317,72 @@ async def test_an_old_yes_from_an_inner_step_that_failed_is_not_used_either(nest
 
 
 @durable_or_not
+@pytest.mark.parametrize("inner", [False, True])
+@pytest.mark.parametrize("price, answers", [(1000, ["visa", "no"]), (10, ["visa"])])
+async def test_a_try_that_fails_before_it_reads_the_yes_counts_too(durable, inner, price, answers):
+    """The yes was for the try before, whether or not this one got that far."""
+
+    async def ask(context, order):
+        if order.tries == 2:
+            raise ConnectionError("down")
+        if order.tries > 2:
+            await context.step("card", lambda: context.wait_for_user("Which card?"), key="card")
+        amount = price if order.tries > 2 else 10
+        confirm = question(f"Charge {amount}?")
+        if inner:
+            return await context.step("confirm", lambda: confirm(context, order), key="confirm")
+        return await confirm(context, order)
+
+    order = Order(ask, durable=durable, fails=0)
+    result = await order.finish("yes", *answers)
+    assert result == ("charged" if price == 10 else "not charged: no")
+    assert order.run.asked == ["Charge 10?", "Which card?", "Charge 1000?"][: len(answers) + 1]
+
+
+@durable_or_not
+async def test_a_failed_try_leaves_the_answers_of_other_steps_alone(durable):
+    """A text with a time isn't asked again when only a step beside or inside failed."""
+    times = iter(range(1000))
+    failed = []
+
+    async def fails():
+        await run.last.wait_for_user("Beside?")
+        if "beside" not in failed:
+            failed.append("beside")
+            raise ConnectionError("down")
+
+    async def fails_inside():
+        if "inside" not in failed:
+            failed.append("inside")
+            raise ConnectionError("down")
+
+    beside, inside = retried(fails), retried(fails_inside)
+
+    async def ship():
+        answer = await run.last.wait_for_user(f"Ship at {next(times)}?")
+        await run.last.step(inside, key="inside")
+        await run.last.wait_for_user("Which card?")
+        await run.last.wait_for_user("Which address?")
+        return answer
+
+    asks = retried(ship)
+
+    async def workflow(context):
+        return (await asyncio.gather(context.step(asks), context.step(beside)))[0]
+
+    run = Run(workflow, durable=durable)
+    answers = {"Beside?": "ok", "Which card?": "visa", "Which address?": "home"}
+    for _ in answers:
+        assert await run.attempt() is None
+        run.answer(answers.get(run.asked[-1], "yes"))
+    assert await run.attempt() is None
+    run.answer(answers.get(run.asked[-1], "yes"))
+    assert await run.attempt() == "yes"
+    assert sorted(run.asked) == ["Beside?", "Ship at 0?", "Which address?", "Which card?"]
+    assert sorted(failed) == ["beside", "inside"]
+
+
+@durable_or_not
 @pytest.mark.parametrize("pauses", [0, 1])
 @pytest.mark.parametrize("fails", [0, 1, 3])
 async def test_a_text_with_a_time_is_asked_once_for_each_failure(durable, pauses, fails):

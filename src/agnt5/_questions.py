@@ -13,8 +13,8 @@ entries.
 A step with retries can ask something else on a later try, and the answer to
 the try before isn't for it. So inside such a step a question is known by what
 it asks too, and the pause saves a hash of that. A resumed run can't tell that
-it goes on in a later try, so the pause also says which answers a failed try
-used. Those are only for the same question again.
+it goes on in a later try, so the pause also says which answers came before a
+try that failed, read or not. Those are only for the same question again.
 
 A later try can also count on where a resumed run starts from the first number,
 and so gets another result. Without durable steps that happens to the steps
@@ -127,9 +127,7 @@ class Work:
         # Whether this is a try after one that failed in this attempt.
         self.again = again
         self.asked = 0
-        # The answers this try used, also in the work inside it, and the
-        # calls it made.
-        self.answers: set[int] = set()
+        # The calls this try made.
         self.made: set[tuple[str, int]] = set()
         # Set once a call got a number that a resumed run won't give it.
         self.shifted = self.outer is not None and self.outer.shifted
@@ -254,7 +252,9 @@ class Questions:
         self._asked_in: dict[int, list[str] | None] = {}
         # The questions this attempt reached.
         self._used: set[int] = set()
-        # The questions whose answer a try used before it failed.
+        # The work each question was asked in, from the inside out, and the
+        # questions whose answer came before a try of such work failed.
+        self._within: dict[int, list[str]] = {}
         self._failed: set[int] = set()
         # Where the last pause saved each step and each answer. A resume saves
         # its answer last.
@@ -286,19 +286,22 @@ class Questions:
             self._stop_if_asked_again()
         number = self._number_of(name, question, input_type)
         self._used.add(number)
-        for work in _around(self._here):
-            work.answers.add(number)
+        self._within[number] = self._work_around()
         self._asked_in[number] = self._steps_around()
         return number
 
     def failed(self) -> None:
-        """Note that the try that is running failed. The answers it used were for
-        what it did, so the next pause says so: a resumed run can't tell that
-        it goes on in a later try."""
-        names = {number: name for name, number in self._numbers.items()}
-        for number in sorted(self._here.answers):
-            self._failed.add(number)
-            self._save(number, names[number])
+        """Note that the try that is running failed. The answers given in this work
+        so far were for that try or one before it, whether it read them or not. The
+        next pause says so: a resumed run can't tell that it goes on in a later try."""
+        self._load()
+        for name, number in self._numbers.items():
+            if _hash(self._here.name) in self._within[number] and number in self._answered():
+                self._failed.add(number)
+                self._save(number, name)
+
+    def _work_around(self) -> list[str]:
+        return [_hash(work.name) for work in _around(self._here)]
 
     def _steps_around(self) -> list[str]:
         return [_hash(step.name) for step in self._here.again_in]
@@ -488,6 +491,8 @@ class Questions:
                 self._saved.add(name)
                 self._asked[name] = [str(event.get("asked"))]
                 self._asked_in[number] = event.get("asked_in")
+                # Without the list, the name says which work asked it.
+                self._within[number] = event.get("within") or [name.partition(":")[0]]
                 if event.get("failed"):
                     self._failed.add(number)
             else:
@@ -518,6 +523,7 @@ class Questions:
                 "result": name,
                 "asked": self._asked[name][0] if name else "",
                 "asked_in": self._asked_in.get(number, self._steps_around()),
+                "within": self._within.get(number, self._work_around()),
                 "failed": number in self._failed,
             }
         )
