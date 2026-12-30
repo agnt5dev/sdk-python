@@ -304,38 +304,63 @@ async def test_steps_of_one_name_that_swap_places_dont_swap_results(asks_before)
     assert sorted(got) == [("a", "a"), ("a", "a"), ("b", "b"), ("b", "b")]
 
 
-@pytest.mark.parametrize("asks_later", [False, True])
-async def test_questions_of_steps_with_one_name_are_asked_once_each(asks_later):
-    """Also when the run paused again since, and those steps didn't run."""
-    fails, used = [1, 1], []
+async def confirmed_together(first_try, later_try, *, asks_later=False, given=False):
+    """Two steps of one name that ask, each in its own task and after a wait of
+    its own. The first time that both have an answer, the try fails."""
+    current, used, tries = [], [], []
+
+    async def confirm(item, wait):
+        await asyncio.sleep(wait)
+        ask = lambda *_: current[-1].wait_for_user(f"Ship {item}?")  # noqa: E731
+        answer = await current[-1].step("confirm", ask, *[item] * given)
+        used.append((item, answer))
+
+    async def body():
+        await together(*(confirm(*branch) for branch in (later_try if tries else first_try)))
+        if asks_later:
+            await current[-1].wait_for_user("Go on?")
+        tries.append(1)
+        if len(tries) == 1:
+            raise ConnectionError("down")
+        return "done"
+
+    step = retried(body)
 
     async def workflow(context):
-        async def body():
-            async def confirm(item):
-                ask = lambda: context.wait_for_user(f"Ship {item}?")  # noqa: E731
-                used.append((item, await context.step("confirm", ask)))
-
-            await together(confirm("a"), confirm("b"))
-            if asks_later:
-                await context.wait_for_user("Go on?")
-            if fails:
-                raise ConnectionError(fails.pop())
-            return "done"
-
-        return await context.step(outer(body))
-
-    current = {}
-    step = retried(lambda: current["body"]())
-
-    def outer(body):
-        current["body"] = body
-        return step
+        current.append(context)
+        return await context.step(step)
 
     run = Run(workflow, durable=False)
-    while await run.attempt() is None:
-        run.answer(f"answer to {run.asked[-1]}")
-    assert sorted(run.asked) == [*["Go on?"] * asks_later, "Ship a?", "Ship b?"]
-    assert set(used) == {("a", "answer to Ship a?"), ("b", "answer to Ship b?")}
+    try:
+        while await run.attempt() is None:
+            run.answer(f"answer to {run.asked[-1]}")
+    finally:
+        assert set(used) <= {("a", "answer to Ship a?"), ("b", "answer to Ship b?")}
+    return run.asked
+
+
+A, B, LATE_A = ("a", 0), ("b", 0.01), ("a", 0.02)
+
+
+@pytest.mark.parametrize("asks_later", [False, True])
+@pytest.mark.parametrize("later_try", [(A, B), (LATE_A, B)])
+async def test_an_answer_is_never_used_when_steps_of_one_name_can_swap_places(
+    later_try, asks_later
+):
+    """Also when the run paused again since, and those steps didn't run."""
+    with pytest.raises(ActivationError, match="at the same time") as caught:
+        await confirmed_together((A, B), later_try, asks_later=asks_later)
+    assert caught.value.code is ActivationErrorCode.NON_DETERMINISTIC_REPLAY
+
+
+async def test_a_step_that_a_later_try_calls_beside_the_one_that_asked_stops_the_run():
+    with pytest.raises(ActivationError, match="at the same time"):
+        await confirmed_together((A,), (A, B))
+
+
+async def test_steps_of_one_name_with_an_input_each_are_asked_once_each():
+    asked = await confirmed_together((A, B), (LATE_A, B), given=True)
+    assert sorted(asked) == ["Ship a?", "Ship b?"]
 
 
 # Another input for a step inside.

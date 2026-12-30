@@ -38,7 +38,7 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from enum import Enum
 from pathlib import PurePath
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, NoReturn, TypeVar
 from weakref import WeakSet
 
 from pydantic import BaseModel
@@ -126,14 +126,20 @@ class Work:
         self._callers: dict[str, asyncio.Task[Any] | None] = {}
 
     def numbered(
-        self, step: str, given: Any, new: Callable[[], T], asked_in: set[str]
+        self,
+        step: str,
+        given: Any,
+        new: Callable[[], T],
+        asked_in: set[str],
+        stop: Callable[[str], NoReturn],
     ) -> tuple[T, dict[str, Any]]:
         """The number of a step called now, and what ``inside`` has to know of
         the call.
 
         A later try finds its steps by their order, as a resumed run does. A
         call with another input is another step. ``asked_in`` has the calls in
-        which a question was asked.
+        which a question was asked. ``stop`` ends the run when this can be any
+        of several of those.
         """
         if not self.retried:
             return new(), {}
@@ -142,13 +148,17 @@ class Work:
         numbers = self.tries.calls.setdefault(call, [])
         known = self.tries.same_input.setdefault(same, [])
         caller = _current_task()
-        if same not in self._callers and same in self.tries.mixed and same not in asked_in:
-            # Run them again: in another order, each would get the other's
-            # result. Once the step asked, a resumed run goes by their order
-            # too, and running them again would lose the answer.
-            self._reached[same] = len(known)
-        elif self._callers.get(same, caller) is not caller:
+        first = same not in self._callers
+        if self._callers.get(same, caller) is not caller:
             self.tries.mixed.add(same)
+        if same in self.tries.mixed and self.again:
+            if same in asked_in:
+                # Each could get the answer given to another.
+                stop(_OTHER_INPUT)
+            if first:
+                # Run them again: in another order, each would get the other's
+                # result.
+                self._reached[same] = len(known)
         self._callers[same] = caller
         position, at = self._reached[call], self._reached[same]
         self._reached.update((call, same))
@@ -281,7 +291,7 @@ class Questions:
 
     def numbered(self, step: str, given: Any, new: Callable[[], T]) -> tuple[T, dict[str, Any]]:
         self._load()
-        return self._here.numbered(step, given, new, self._asked_in)
+        return self._here.numbered(step, given, new, self._asked_in, self._stops.stop_because)
 
     def next(self, question: str, input_type: str, options: Any = None) -> int:
         """The number of the question asked now."""
@@ -555,7 +565,7 @@ def _shown(given: Any) -> str:
     """
     try:
         return json.dumps(_parts(given))
-    except (TypeError, ValueError, RecursionError):
+    except Exception:
         return uuid.uuid4().hex
 
 
