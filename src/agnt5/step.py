@@ -115,7 +115,7 @@ async def run_declared_step(
     kwargs: dict[str, Any],
     key: str | None,
 ) -> Any:
-    from .activation import refuse_unrecorded_steps, stable_step_key
+    from .activation import refuse_unrecorded_steps
     from .exceptions import ActivationError, ActivationErrorCode
     from .workflow_activation import run_durable_step
 
@@ -125,7 +125,8 @@ async def run_declared_step(
             ActivationErrorCode.DURABILITY_UNAVAILABLE,
             "@step requires runtime durable activation support",
         )
-    step_key = stable_step_key(config.name, context._next_step_ordinal(parent_scoped=True), key)
+    place = context._place_declared_step(config.name, key)
+    step_key = place.key
     saved_args, saved_kwargs = deepcopy((args, kwargs))
     memo_namespace = context.allocate_memo_child_scope("step", step_key)
     parent_cid = (
@@ -251,6 +252,7 @@ async def run_declared_step(
         context,
         name=config.name,
         step_key=step_key,
+        place=place,
         handler_name=config.name,
         input_value={"args": list(saved_args), "kwargs": saved_kwargs},
         execute=execute,

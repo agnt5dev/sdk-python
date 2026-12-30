@@ -438,6 +438,7 @@ PAUSE_KEYS = (
     "step_name",
     "step_correlation_id",
     "workflow_correlation_id",
+    "step_numbering",
 )
 
 

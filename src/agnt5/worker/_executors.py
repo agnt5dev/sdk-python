@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Callable, Coroutine, Dict
 from .._context_param import takes_context
 from .._ids import generate_cid
 from .._serialization import deserialize, serialize
+from .._step_numbers import STEP_NUMBERING
 from .._telemetry import setup_module_logger
 from ..exceptions import _ApprovalPending, _failure_code
 from ..progress import discard_execution as discard_progress_execution
@@ -189,6 +190,10 @@ def _workflow_dispatch_metadata(request: Any) -> dict[str, str]:
             continuation.get("workflow_correlation_id"), str
         ):
             metadata["workflow_correlation_id"] = continuation["workflow_correlation_id"]
+        # From this pause alone: a run's metadata can still hold an earlier one's.
+        metadata.pop(STEP_NUMBERING, None)
+        if isinstance(continuation.get(STEP_NUMBERING), str):
+            metadata[STEP_NUMBERING] = continuation[STEP_NUMBERING]
     except (ValueError, TypeError, json.JSONDecodeError) as e:
         # The continuation carries the run's completed steps and state. A run
         # resumed without them would start from empty state and save it over
@@ -2266,6 +2271,7 @@ class ExecutorMixin:
                         result = await config.handler(ctx, **input_dict)
                     else:
                         result = await config.handler(ctx)
+                ctx._step_numbers.raise_if_stopped()
 
             except WaitingForUserInputException:
                 # Re-raise to be handled in the outer exception handler

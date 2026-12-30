@@ -35,6 +35,14 @@ from ._schema_utils import extract_function_metadata, extract_function_schemas
 from ._serialization import serialize_to_str
 from ._state_adapter import StateInterface, _get_state_adapter
 from ._step_identity import SavedSteps, StepCall
+from ._step_numbers import (
+    INNER_STEPS,
+    STEP_NUMBERING,
+    StepNumbers,
+    StepPlace,
+    inner_sleep_name,
+    inner_step_key,
+)
 from ._telemetry import setup_module_logger
 from .activation import RESUME_STATE_BY_REFERENCE_V1
 from .context import Context, get_current_context, set_current_context
@@ -42,7 +50,7 @@ from .function import FunctionContext
 from .types import HandlerFunc, TriggerSpec, WorkflowConfig
 
 if TYPE_CHECKING:
-    from .activation import StepWrites
+    from .activation import Enclosing, StepWrites
 
 logger = setup_module_logger(__name__)
 
@@ -191,7 +199,10 @@ class WorkflowContext(Context):
         # Whether the first pause of a name was saved by a version that knew a
         # pause by its name alone. A second one waits for the answer.
         self._old_pauses: Dict[str, asyncio.Future[bool]] = {}
-        self._step_counter: int = 0  # Track step sequence
+        self._step_counter: int = 0  # The workflow's own steps and pauses
+        # The same with the steps inside others, as earlier versions counted.
+        self._old_step_counter: int = 0
+        self._step_numbers = StepNumbers(trace_metadata)
         self._sequence_number: int = 0  # Global sequence for checkpoints
         self._checkpoint_client = checkpoint_client
         self._activation_client = activation_client
@@ -256,7 +267,81 @@ class WorkflowContext(Context):
             return nested
         ordinal = self._step_counter
         self._step_counter += 1
+        self._old_step_counter += 1
         return ordinal
+
+    def _enclosing_step(self) -> Optional["Enclosing"]:
+        """What a step called now is inside, or None for the workflow's own."""
+        from .activation import current_enclosing
+
+        return current_enclosing() if self._activation_client is not None else None
+
+    def _place_declared_step(self, name: str, key: Optional[str] = None) -> StepPlace:
+        """Number a ``@step``, or any step inside one: within the step it is in."""
+        from .activation import stable_step_key
+
+        ordinal = self._next_step_ordinal(parent_scoped=True)
+        outer = self._enclosing_step()
+        if outer is None:
+            return self._place_own_step(name, key, ordinal)
+        return StepPlace(
+            name, stable_step_key(name, ordinal, key), ordinal, outer, outer.activation_id
+        )
+
+    def _place_step(self, name: str, key: Optional[str] = None) -> StepPlace:
+        """Number a step that isn't declared with ``@step``."""
+        from .activation import next_activation_ordinal, stable_step_key
+        from .step import in_declared_step
+
+        if in_declared_step():
+            return self._place_declared_step(name, key)
+        outer = self._enclosing_step()
+        if outer is None:
+            return self._place_own_step(name, key, self._next_step_ordinal())
+        old_ordinal = self._old_step_counter
+        self._old_step_counter += 1
+        # By name, so that a step of another name that is tried again and
+        # finishes this time doesn't move it.
+        ordinal = next_activation_ordinal(f"{INNER_STEPS}:{name}") or 0
+        if key is not None:
+            # A key was never a number, so it stays what it was: one step in
+            # the whole run.
+            return StepPlace(name, stable_step_key(name, ordinal, key), ordinal, outer)
+        return StepPlace(
+            name,
+            inner_step_key(name, outer.identity, ordinal),
+            ordinal,
+            outer,
+            outer.identity,
+            old_ordinal=old_ordinal,
+        )
+
+    def _place_own_step(self, name: str, key: Optional[str], ordinal: int) -> StepPlace:
+        """Number one of the workflow's own steps."""
+        from .activation import stable_step_key
+
+        numbers = self._step_numbers
+        step_key = stable_step_key(name, ordinal, key)
+        if step_key in numbers.reused:
+            # The result under this key is an inner step's.
+            numbers.stop(name)
+        return StepPlace(name, step_key, ordinal, may_have_moved=key is None)
+
+    def _unnamed_sleep(self) -> str:
+        """Name a pause without a name by its place."""
+        from .activation import next_activation_ordinal
+
+        outer = self._enclosing_step()
+        if outer is None:
+            return f"sleep_{self._next_step_ordinal()}"
+        old_name = f"sleep_{self._old_step_counter}"
+        self._old_step_counter += 1
+        if self._step_numbers.old_run and (
+            (self._trace_metadata or {}).get("timer_key") == f"sleep:{old_name}"
+            or self._workflow_entity.has_completed_step(f"sleep:{old_name}")
+        ):
+            return old_name
+        return inner_sleep_name(outer.identity, next_activation_ordinal(INNER_STEPS) or 0)
 
     def get_event_metadata(self) -> Dict[str, str]:
         """Get workflow-specific metadata for events.
@@ -730,11 +815,11 @@ class WorkflowContext(Context):
             handler_name = handler
 
         # Generate unique step name for lifecycle display and a stable activation key.
-        from .activation import refuse_unrecorded_steps, stable_step_key
+        from .activation import refuse_unrecorded_steps
 
-        ordinal = self._next_step_ordinal()
-        step_name = f"{handler_name}_{ordinal}"
-        step_key = stable_step_key(handler_name, ordinal, activation_key)
+        place = self._place_step(handler_name, activation_key)
+        step_name = f"{handler_name}_{place.ordinal}"
+        step_key = place.key
 
         if self._activation_client is not None:
             from .workflow_activation import execute_function_callable, run_durable_step
@@ -744,6 +829,7 @@ class WorkflowContext(Context):
                 self,
                 name=step_name,
                 step_key=step_key,
+                place=place,
                 handler_name=handler_name,
                 input_value=input_value,
                 execute=lambda step_correlation_id: execute_function_callable(
@@ -1069,10 +1155,8 @@ class WorkflowContext(Context):
         Returns:
             The result of the function/awaitable
         """
-        from .activation import stable_step_key
-
         # Generate step key for platform memoization
-        step_key = stable_step_key(name, self._next_step_ordinal(), activation_key)
+        place = self._place_step(name, activation_key)
         if self._activation_client is not None:
             # The runtime finds the step by its key. Counting it here would also
             # count it as a pause, when it has a pause's name.
@@ -1080,7 +1164,7 @@ class WorkflowContext(Context):
         else:
             call = self._saved_steps.next(name, activation_key)
         return await self._checkpoint_under_key(
-            name, call, step_key, func_or_awaitable, args, kwargs
+            name, call, place.key, func_or_awaitable, args, kwargs, place
         )
 
     async def _checkpoint_under_key(
@@ -1091,6 +1175,7 @@ class WorkflowContext(Context):
         func_or_awaitable: Union[Callable[..., Awaitable[T]], Awaitable[T]],
         args: tuple[Any, ...] = (),
         kwargs: Optional[dict[str, Any]] = None,
+        place: Optional[StepPlace] = None,
     ) -> T:
         """Checkpoint under a finished key. ``call`` finds the result in the
         steps a pause carries. The callable's own arguments are passed whole,
@@ -1111,6 +1196,7 @@ class WorkflowContext(Context):
                 self,
                 name=name,
                 step_key=step_key,
+                place=place,
                 handler_name="checkpoint",
                 input_value=input_value,
                 execute=lambda _step_correlation_id: execute_checkpoint_callable(
@@ -1347,8 +1433,8 @@ class WorkflowContext(Context):
         assert_workflow_wait_boundary()
 
         # Generate unique step name for this sleep
-        ordinal = self._next_step_ordinal()
-        sleep_name = name or f"sleep_{ordinal}"
+        numbered = self._unnamed_sleep()
+        sleep_name = name or numbered
         step_key = f"sleep:{sleep_name}"
 
         if (self._trace_metadata or {}).get("durable_suspension_v1") == "true":
@@ -1585,6 +1671,7 @@ class WorkflowContext(Context):
             # emitting again would repeat the same events on every resume.
             is_resumed_pause = pause_index == self._workflow_entity._resumed_pause_index
             if is_resumed_pause:
+                self._step_numbers.past_pause = True
                 # Use the ORIGINAL step correlation ID from the pause, so the
                 # step's started and completed events pair up.
                 original_step_correlation_id = (
@@ -1711,6 +1798,9 @@ class WorkflowContext(Context):
             "allow_custom": str(allow_custom),
             "skippable": str(skippable),
         }
+        marker = self._step_numbers.marker(f"pause:{step_correlation_id}")
+        if marker is not None:
+            checkpoint_metadata[STEP_NUMBERING] = marker
         if options:
             checkpoint_metadata["options"] = _json.dumps(options)
         # Send only what resume reads. The runtime counts pause metadata several

@@ -123,12 +123,27 @@ jobs:
           (cd "$dir" && sha256sum -c agnt5-runtime.sha256)
           echo "AGNT5_RUNTIME_BIN=$dir/agnt5-runtime" >> "$GITHUB_ENV"
 
+      - name: Install a released SDK
+        # Tests that move a run between versions start it, or finish it, on
+        # this one: the last version that numbered steps the earlier way.
+        run: |
+          uv venv "$RUNNER_TEMP/released-sdk"
+          uv pip install --python "$RUNNER_TEMP/released-sdk" agnt5==0.20.1
+          echo "AGNT5_RELEASED_SDK_PYTHON=$RUNNER_TEMP/released-sdk/bin/python" >> "$GITHUB_ENV"
+
       - name: Run tests against the real runtime
         # Fail rather than skip if the runtime binary is missing, so this step
         # can't pass without running anything.
         env:
           AGNT5_REQUIRE_RUNTIME: "1"
         run: uv run --no-sync pytest tests/runtime -q -rxX
+
+      - name: Show why a runtime stopped
+        # When the runtime dies, the tests after it only say "Connection refused".
+        if: failure()
+        run: |
+          find /tmp/pytest-of-* -name runtime.log -print \
+            -exec grep -E "^Error|panicked|database is locked" {} \; || true
 
       - name: Show sccache stats
         if: always()
