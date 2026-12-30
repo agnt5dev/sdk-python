@@ -784,7 +784,9 @@ class Client:
             try:
                 return self.resolve_output(result)
             except httpx.HTTPStatusError as error:
-                if not _is_unavailable(error) or time.time() - start_time >= timeout:
+                # Another try would start after the timeout.
+                late = time.time() - start_time + poll_interval >= timeout
+                if late or not _is_unavailable(error):
                     raise
             time.sleep(poll_interval)
 
@@ -2769,7 +2771,9 @@ class AsyncClient:
             try:
                 return await self.resolve_output(result)
             except httpx.HTTPStatusError as error:
-                if not _is_unavailable(error) or time.monotonic() - started >= timeout:
+                # Another try would start after the timeout.
+                late = time.monotonic() - started + poll_interval >= timeout
+                if late or not _is_unavailable(error):
                     raise
             await asyncio.sleep(poll_interval)
 

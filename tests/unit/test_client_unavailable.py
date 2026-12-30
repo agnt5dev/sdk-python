@@ -99,6 +99,15 @@ async def test_wait_for_output_raises_the_503_when_its_time_is_up(client_class):
     assert gateway.calls.count("/v1/runs/run-1/output") > 1
 
 
+async def test_wait_for_output_does_not_try_again_past_its_timeout(client_class):
+    stored = {"run_id": "run-1", "status": "completed", "output_ref": OUTPUT_REF}
+    gateway = Gateway(result=[stored], output=[BUSY, {"output": "late"}])
+    with pytest.raises(httpx.HTTPStatusError, match="503"):
+        await call(
+            client_class, gateway, "wait_for_output", "run-1", timeout=0.1, poll_interval=0.3
+        )
+
+
 async def test_wait_for_output_still_raises_a_failed_run(client_class):
     failed = {"run_id": "run-1", "status": "failed", "error": "card declined"}
     with pytest.raises(RunError, match="card declined"):
