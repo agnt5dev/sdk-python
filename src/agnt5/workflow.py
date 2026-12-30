@@ -6,6 +6,7 @@ import asyncio
 import functools
 import inspect
 import json
+import sys
 import time
 import uuid
 import warnings
@@ -2518,12 +2519,16 @@ def workflow(
             return {"status": "skipped", "reason": "payment not successful"}
     """
     if webhook_secret:
-        # Warn here, not inside decorator(), so stacklevel=2 lands on the
-        # user's @workflow(...) line. The value is dropped, never stored.
-        # FutureWarning rather than DeprecationWarning: Python hides the latter
-        # outside __main__, and this warning carries the advice to rotate a
-        # secret that was public, so users must see it.
+        # The value is dropped, never stored. FutureWarning rather than
+        # DeprecationWarning: Python hides the latter outside __main__, and this
+        # warning carries the advice to rotate a secret that was public, so users
+        # must see it.
+        # Python prints the source line a warning points at. On the user's line
+        # that can be the secret itself, which then reaches the worker's logs, so
+        # the warning points here and names the user's line in its text.
+        caller = sys._getframe(1)
         warnings.warn(
+            f"{caller.f_code.co_filename}:{caller.f_lineno}: "
             "workflow(webhook_secret=...) is deprecated and ignored: the secret is no "
             "longer sent with the workflow, because component metadata is public. "
             "Store the signing secret on a webhook integration in AGNT5 and "
@@ -2532,7 +2537,7 @@ def workflow(
             "A future release removes webhook_secret. Rotate any secret you passed here: "
             "change it where the sender signs deliveries, then on the AGNT5 integration.",
             FutureWarning,
-            stacklevel=2,
+            stacklevel=1,
         )
 
     def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
