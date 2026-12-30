@@ -115,11 +115,12 @@ async def run_declared_step(
     kwargs: dict[str, Any],
     key: str | None,
 ) -> Any:
-    from .activation import stable_step_key
+    from .activation import refuse_unrecorded_steps, stable_step_key
     from .exceptions import ActivationError, ActivationErrorCode
     from .workflow_activation import run_durable_step
 
     if context._activation_client is None:
+        refuse_unrecorded_steps(context._trace_metadata)
         raise ActivationError(
             ActivationErrorCode.DURABILITY_UNAVAILABLE,
             "@step requires runtime durable activation support",

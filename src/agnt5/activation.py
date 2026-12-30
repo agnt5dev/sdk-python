@@ -14,6 +14,7 @@ import math
 import struct
 import sys
 import time
+from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, replace
@@ -2221,6 +2222,21 @@ def activation_id(
     return f"actv1_{digest}"
 
 
+def refuse_unrecorded_steps(metadata: Mapping[str, str] | None) -> None:
+    """Raise when this worker's own settings keep it from recording steps.
+
+    The native layer names the cause in the dispatch. Without it, the runtime
+    offers no durable steps or there is no worker, and steps run unrecorded.
+    """
+    cause = (metadata or {}).get("durable_activation_unavailable")
+    if cause:
+        raise ActivationError(
+            ActivationErrorCode.DURABILITY_UNAVAILABLE,
+            "this worker can't record steps or pauses, so a restart would run them again: "
+            + cause,
+        )
+
+
 def stable_step_key(name: str, ordinal: int, explicit_key: str | None = None) -> str:
     """Return the additive explicit key or sequential compatibility fallback."""
 
@@ -2598,7 +2614,12 @@ def _first_error(decision: ActivationDecision, recorded: _RecordedError) -> Exce
     """The error ``recorded`` stands for, as the class the work first raised,
     or ``recorded`` itself when that class can't be raised again."""
 
-    data = _recorded_error_data(decision) or {}
+    return _error_as_first_raised(_recorded_error_data(decision) or {}, recorded)
+
+
+def _error_as_first_raised(data: dict[str, Any], recorded: _RecordedError) -> Exception:
+    """``_first_error`` for error data wherever it was saved."""
+
     message = str(recorded)
     try:
         cls = _recorded_class(data)
@@ -2623,6 +2644,7 @@ def _first_error(decision: ActivationDecision, recorded: _RecordedError) -> Exce
             error = cls.__new__(cls)
             # A KeyError shows its key quoted.
             error.args = (ast.literal_eval(message),) if cls is KeyError else (message,)
+            error.__dict__.update(data.get("attributes") or {})
         return error if str(error) == message else recorded
     except Exception:
         return recorded

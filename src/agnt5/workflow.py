@@ -34,6 +34,7 @@ from ._run_clock import NOW_KIND, NOW_NAME, instant
 from ._schema_utils import extract_function_metadata, extract_function_schemas
 from ._serialization import serialize_to_str
 from ._state_adapter import StateInterface, _get_state_adapter
+from ._step_identity import SavedSteps, StepCall
 from ._telemetry import setup_module_logger
 from .activation import RESUME_STATE_BY_REFERENCE_V1
 from .context import Context, get_current_context, set_current_context
@@ -181,6 +182,15 @@ class WorkflowContext(Context):
         self._is_streaming = is_streaming
         self._span_payload_policy = span_payload_policy or self._span_payload_policy
         self._workflow_entity = workflow_entity
+        self._saved_steps = SavedSteps(
+            lambda: workflow_entity._completed_steps,
+            lambda key, value: workflow_entity.record_step_completion(
+                key, "checkpoint", None, value
+            ),
+        )
+        # Whether the first pause of a name was saved by a version that knew a
+        # pause by its name alone. A second one waits for the answer.
+        self._old_pauses: Dict[str, asyncio.Future[bool]] = {}
         self._step_counter: int = 0  # Track step sequence
         self._sequence_number: int = 0  # Global sequence for checkpoints
         self._checkpoint_client = checkpoint_client
@@ -214,6 +224,9 @@ class WorkflowContext(Context):
         in_worker = self._worker is not None or self._checkpoint_client is not None
         if durable or self._activation_client is not None or not in_worker:
             return await super().now()
+        from .activation import refuse_unrecorded_steps
+
+        refuse_unrecorded_steps(self._trace_metadata)
         # A runtime without durable activations records steps by name, so the
         # name says which read this is and which step it is inside.
         scope = self.current_memo_namespace()
@@ -223,7 +236,7 @@ class WorkflowContext(Context):
         async def read() -> str:
             return str(self._run_clock.read())
 
-        ns = int(await self._checkpoint_under_key(name, name, read))
+        ns = int(await self._checkpoint_under_key(name, StepCall(name, 0), name, read))
         self._run_clock.observe(ns)
         return instant(ns)
 
@@ -717,7 +730,7 @@ class WorkflowContext(Context):
             handler_name = handler
 
         # Generate unique step name for lifecycle display and a stable activation key.
-        from .activation import stable_step_key
+        from .activation import refuse_unrecorded_steps, stable_step_key
 
         ordinal = self._next_step_ordinal()
         step_name = f"{handler_name}_{ordinal}"
@@ -744,12 +757,24 @@ class WorkflowContext(Context):
                 ),
             )
 
+        refuse_unrecorded_steps(self._trace_metadata)
+
         # Generate unique event_id for this step (for hierarchy tracking)
         step_event_id = str(uuid.uuid4())
 
+        # An explicit key finds the step wherever it moved to. The versions
+        # before ignored it and saved the step under its position.
+        saved_name = step_name
+        if activation_key is not None:
+            by_key = self._saved_steps.saved_with_key(handler_name, activation_key)
+            if self._workflow_entity.has_completed_step(
+                by_key
+            ) or not self._workflow_entity.has_completed_step(step_name):
+                saved_name = by_key
+
         # Check if step already completed (for replay)
-        if self._workflow_entity.has_completed_step(step_name):
-            result = self._workflow_entity.get_completed_step(step_name)
+        if self._workflow_entity.has_completed_step(saved_name):
+            result = self._workflow_entity.get_completed_step(saved_name)
             self._logger.info(f"🔄 Replaying cached step: {step_name}")
             # Emit a step.completed event with cache_hit metadata so tests can
             # prove replay happened (vs re-execution which emits started+completed)
@@ -871,7 +896,7 @@ class WorkflowContext(Context):
 
                 # Record step completion in WorkflowEntity
                 self._workflow_entity.record_step_completion(
-                    step_name, handler_name, args or kwargs, result
+                    saved_name, handler_name, args or kwargs, result
                 )
 
                 # Emit function.completed event (before workflow.step.completed)
@@ -1048,18 +1073,28 @@ class WorkflowContext(Context):
 
         # Generate step key for platform memoization
         step_key = stable_step_key(name, self._next_step_ordinal(), activation_key)
-        return await self._checkpoint_under_key(name, step_key, func_or_awaitable, args, kwargs)
+        if self._activation_client is not None:
+            # The runtime finds the step by its key. Counting it here would also
+            # count it as a pause, when it has a pause's name.
+            call = StepCall(name, 0)
+        else:
+            call = self._saved_steps.next(name, activation_key)
+        return await self._checkpoint_under_key(
+            name, call, step_key, func_or_awaitable, args, kwargs
+        )
 
     async def _checkpoint_under_key(
         self,
         name: str,
+        call: StepCall,
         step_key: str,
         func_or_awaitable: Union[Callable[..., Awaitable[T]], Awaitable[T]],
         args: tuple[Any, ...] = (),
         kwargs: Optional[dict[str, Any]] = None,
     ) -> T:
-        """Checkpoint under a finished key. The callable's own arguments are
-        passed whole, so none of their names can clash with these."""
+        """Checkpoint under a finished key. ``call`` finds the result in the
+        steps a pause carries. The callable's own arguments are passed whole,
+        so none of their names can clash with these."""
         import inspect
         import json
         import time
@@ -1082,6 +1117,10 @@ class WorkflowContext(Context):
                     self, name, step_key, func_or_awaitable, args, kwargs
                 ),
             )
+
+        from .activation import refuse_unrecorded_steps
+
+        refuse_unrecorded_steps(self._trace_metadata)
 
         # Generate identifiers for this step and its event correlation.
         step_event_id = str(uuid.uuid4())
@@ -1108,9 +1147,7 @@ class WorkflowContext(Context):
                     cached_value = json.loads(result.cached_output.decode("utf-8"))
                     self._logger.info(f"🔄 Replaying memoized step from platform: {name}")
                     # Also record locally for consistency
-                    self._workflow_entity.record_step_completion(
-                        name, "checkpoint", None, cached_value
-                    )
+                    self._saved_steps.save(call, cached_value)
                     return cached_value
             except Exception as e:
                 self._logger.warning(
@@ -1118,8 +1155,8 @@ class WorkflowContext(Context):
                 )
 
         # Fall back to local memoization (for backward compatibility)
-        if self._workflow_entity.has_completed_step(name):
-            result = self._workflow_entity.get_completed_step(name)
+        saved, result = self._saved_steps.result(call)
+        if saved:
             self._logger.info(f"🔄 Replaying checkpoint from local cache: {name}")
             return result
 
@@ -1145,7 +1182,7 @@ class WorkflowContext(Context):
         start_time = time.time()
         try:
             # Execute and checkpoint
-            with self.memo_child_scope("step", step_key):
+            with self.memo_child_scope("step", step_key), call.running():
                 if inspect.isasyncgen(func_or_awaitable):
                     # Direct async generator - consume while forwarding events
                     result = await self._consume_streaming_result(func_or_awaitable, name)
@@ -1171,7 +1208,7 @@ class WorkflowContext(Context):
             latency_ms = int((time.time() - start_time) * 1000)
 
             # Record step completion locally for in-memory replay
-            self._workflow_entity.record_step_completion(name, "checkpoint", None, result)
+            self._saved_steps.save(call, result)
 
             # Record to platform for persistent memoization
             if self._checkpoint_client:
@@ -1221,6 +1258,8 @@ class WorkflowContext(Context):
             return result
 
         except Exception as e:
+            self._saved_steps.fail(call, e)
+
             # Pop this step's event_id from the stack (execution failed)
             if self._step_event_stack:
                 popped_id = self._step_event_stack.pop()
@@ -1320,18 +1359,23 @@ class WorkflowContext(Context):
                     ActivationErrorCode.DURABILITY_UNAVAILABLE,
                     "runtime negotiated durable_suspension_v1 but no activation client is available",
                 )
-            from .workflow_activation import run_durable_sleep
+            from .workflow_activation import run_durable_sleep, run_named_sleep
 
-            await run_durable_sleep(
-                self,
-                timer_key=step_key,
-                delay_ms=max(1, math.ceil(seconds * 1000)),
-            )
+            delay_ms = max(1, math.ceil(seconds * 1000))
+            if name:
+                await run_named_sleep(self, step_key, delay_ms)
+            else:
+                await run_durable_sleep(self, timer_key=step_key, delay_ms=delay_ms)
             return
 
+        from .activation import refuse_unrecorded_steps
+
+        refuse_unrecorded_steps(self._trace_metadata)
+
         # Check if sleep was already started (replay scenario)
-        if self._workflow_entity.has_completed_step(step_key):
-            sleep_record = self._workflow_entity.get_completed_step(step_key)
+        call = self._saved_steps.next(step_key)
+        saved, sleep_record = self._saved_steps.result(call)
+        if saved:
             start_time = sleep_record.get("start_time", 0)
             duration = sleep_record.get("duration", seconds)
             elapsed = time.time() - start_time
@@ -1354,7 +1398,7 @@ class WorkflowContext(Context):
             "start_time": time.time(),
             "duration": seconds,
         }
-        self._workflow_entity.record_step_completion(step_key, "sleep", None, sleep_record)
+        self._saved_steps.save(call, sleep_record)
 
         # Emit checkpoint for observability
         step_correlation_id = generate_cid()

@@ -388,6 +388,9 @@ class Context:
             return await self._run_clock.caller.now()
         client = getattr(self, "_activation_client", None)
         if client is None:
+            from .activation import refuse_unrecorded_steps
+
+            refuse_unrecorded_steps(self._trace_metadata)
             if (self._trace_metadata or {}).get("durable_activation_v1") == "true":
                 from .exceptions import ActivationError, ActivationErrorCode
 

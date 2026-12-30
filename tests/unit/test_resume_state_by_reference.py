@@ -256,8 +256,12 @@ async def test_sleep_continuation_leaves_out_steps_the_runtime_recorded(research
         await context.sleep(1, name="second")
 
     continuation = json.loads(caught.value.continuation)
-    assert continuation["completed_steps"] == {"legacy": "kept"}
-    assert [event["step_name"] for event in continuation["step_events"]] == ["legacy"]
+    # The open pause's note says which call of its name it is.
+    assert continuation["completed_steps"] == {"legacy": "kept", "__agnt5__/step@sleep:second": 0}
+    assert [event["step_name"] for event in continuation["step_events"]] == [
+        "legacy",
+        "__agnt5__/step@sleep:second",
+    ]
 
 
 @pytest.mark.asyncio
@@ -278,8 +282,11 @@ async def test_a_timer_resumed_by_its_fire_stays_in_the_pause():
     metadata = await pause(context)
 
     continuation = json.loads(caught.value.continuation)
-    assert continuation["completed_steps"] == {"sleep:first": None}
-    assert saved_step_names(metadata) == ["sleep:first"]
+    assert continuation["completed_steps"] == {
+        "sleep:first": None,
+        "__agnt5__/step@sleep:second": 0,
+    }
+    assert saved_step_names(metadata) == ["sleep:first", "__agnt5__/step@sleep:second"]
     assert transport.begin_requests[0].stable_key == "sleep:second"
 
 
@@ -294,7 +301,11 @@ async def test_sleep_continuation_without_the_capability_keeps_every_step(resear
         await context.sleep(1, name="second")
 
     continuation = json.loads(caught.value.continuation)
-    assert set(continuation["completed_steps"]) == {"step:research:0", "sleep:first"}
+    assert set(continuation["completed_steps"]) == {
+        "step:research:0",
+        "sleep:first",
+        "__agnt5__/step@sleep:second",
+    }
 
 
 # A resumed dispatch no longer carries recorded steps, so the worker can't tell

@@ -66,6 +66,36 @@ def test_durable_sleep_survives_a_worker_crash(agnt5_runtime, workers):
     assert elapsed >= 6.0
 
 
+def test_two_steps_and_two_pauses_of_one_name_survive_a_worker_crash(agnt5_runtime, workers):
+    """Each call is its own, also after a new worker replays the ones before."""
+    first = workers.start()
+    client = agnt5_runtime.client()
+    run_key = uuid.uuid4().hex[:8]
+
+    started = time.monotonic()
+    submitted = client.submit(
+        "charge_twice", {"run_key": run_key, "seconds": 4.0}, component_type="workflow"
+    )
+    agnt5_runtime.wait_until(
+        lambda: agnt5_runtime.event_types(submitted.run_id).count("timer.scheduled") == 2,
+        # A resumed run can wait 60 s for its worker's old lease: see the
+        # known runtime bug below.
+        timeout=120,
+        what="the runtime to schedule the second pause's timer",
+        on_timeout=first.log_tail,
+    )
+    first.kill()
+    second = workers.start()
+
+    result = client.wait_for_result(submitted.run_id, timeout=150)
+    assert result.is_success, f"{result.error}\n{second.log_tail()}"
+    charges = [f"charge-0:{run_key}", f"charge-1:{run_key}"]
+    assert result.output == {"charges": charges}
+    assert [effect for effect in workers.effects() if run_key in effect] == charges
+    assert agnt5_runtime.event_types(submitted.run_id).count("timer.scheduled") == 2
+    assert time.monotonic() - started >= 8.0
+
+
 @pytest.mark.xfail(
     strict=True,
     reason=(
