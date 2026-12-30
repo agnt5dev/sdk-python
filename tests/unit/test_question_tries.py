@@ -14,13 +14,14 @@ import json
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import pytest
 from pydantic import BaseModel, Field
 
-from agnt5._questions import _shown
+from agnt5._questions import _Inputs
 from agnt5.exceptions import ActivationError, ActivationErrorCode
 from agnt5.function import function
 
@@ -304,19 +305,58 @@ async def test_steps_of_one_name_that_swap_places_dont_swap_results(asks_before)
     assert sorted(got) == [("a", "a"), ("a", "a"), ("b", "b"), ("b", "b")]
 
 
-async def confirmed_together(first_try, later_try, *, asks_later=False, given=False):
-    """Two steps of one name that ask, each in its own task and after a wait of
-    its own. The first time that both have an answer, the try fails."""
+def by_function(ask, item):
+    return (lambda: ask(item),)
+
+
+def by_argument(ask, item):
+    return ask, item
+
+
+def by_coroutine(ask, item):
+    return (ask(item),)
+
+
+def by_partial(ask, item):
+    return (partial(ask, item),)
+
+
+def by_method(ask, item):
+    return (Shipment(ask, item).confirm,)
+
+
+@dataclass
+class Shipment:
+    ask: Any
+    item: str
+
+    async def confirm(self):
+        return await self.ask(self.item)
+
+
+GIVEN = [by_function, by_argument, by_coroutine, by_partial, by_method]
+
+
+async def confirmed(first_try, later_try, given=by_function, *, asks_later=False, one_by_one=False):
+    """Steps of one name that ask, each for an item. The first try fails once it
+    has the answers. In parallel, each item comes with how long it waits."""
     current, used, tries = [], [], []
 
-    async def confirm(item, wait):
+    async def ask(item):
+        return await current[-1].wait_for_user(f"Ship {item}?")
+
+    async def confirm(item, wait=0):
         await asyncio.sleep(wait)
-        ask = lambda *_: current[-1].wait_for_user(f"Ship {item}?")  # noqa: E731
-        answer = await current[-1].step("confirm", ask, *[item] * given)
-        used.append((item, answer))
+        used.append((item, await current[-1].step("confirm", *given(ask, item))))
 
     async def body():
-        await together(*(confirm(*branch) for branch in (later_try if tries else first_try)))
+        branches = later_try if tries else first_try
+        if one_by_one:
+            for branch in branches:
+                # Each still in a task of its own.
+                await asyncio.create_task(confirm(*branch))
+        else:
+            await together(*(confirm(*branch) for branch in branches))
         if asks_later:
             await current[-1].wait_for_user("Go on?")
         tries.append(1)
@@ -342,25 +382,32 @@ async def confirmed_together(first_try, later_try, *, asks_later=False, given=Fa
 A, B, LATE_A = ("a", 0), ("b", 0.01), ("a", 0.02)
 
 
+@pytest.mark.parametrize("given", GIVEN)
 @pytest.mark.parametrize("asks_later", [False, True])
 @pytest.mark.parametrize("later_try", [(A, B), (LATE_A, B)])
-async def test_an_answer_is_never_used_when_steps_of_one_name_can_swap_places(
-    later_try, asks_later
-):
+async def test_steps_of_one_name_keep_their_own_answers_in_any_order(later_try, asks_later, given):
     """Also when the run paused again since, and those steps didn't run."""
-    with pytest.raises(ActivationError, match="at the same time") as caught:
-        await confirmed_together((A, B), later_try, asks_later=asks_later)
+    asked = await confirmed((A, B), later_try, given, asks_later=asks_later)
+    assert sorted(asked) == [*["Go on?"] * asks_later, "Ship a?", "Ship b?"]
+
+
+@pytest.mark.parametrize("one_by_one", [True, False])
+async def test_steps_of_one_name_are_asked_once_each_one_after_the_other(one_by_one):
+    asked = await confirmed((A, B), (B, A), one_by_one=one_by_one)
+    assert sorted(asked) == ["Ship a?", "Ship b?"]
+
+
+@pytest.mark.parametrize("one_by_one", [True, False])
+@pytest.mark.parametrize("given", GIVEN)
+async def test_a_step_that_a_later_try_adds_never_gets_the_answer_of_another(given, one_by_one):
+    """It asks its own question, and a resumed run would mix them up."""
+    with pytest.raises(ActivationError, match="another input") as caught:
+        await confirmed((A,), (B, LATE_A), given, one_by_one=one_by_one)
     assert caught.value.code is ActivationErrorCode.NON_DETERMINISTIC_REPLAY
 
 
-async def test_a_step_that_a_later_try_calls_beside_the_one_that_asked_stops_the_run():
-    with pytest.raises(ActivationError, match="at the same time"):
-        await confirmed_together((A,), (A, B))
-
-
-async def test_steps_of_one_name_with_an_input_each_are_asked_once_each():
-    asked = await confirmed_together((A, B), (LATE_A, B), given=True)
-    assert sorted(asked) == ["Ship a?", "Ship b?"]
+async def test_a_step_that_a_later_try_adds_at_the_end_goes_on():
+    assert await confirmed((A,), (A, B)) == ["Ship a?", "Ship b?"]
 
 
 # Another input for a step inside.
@@ -490,11 +537,24 @@ def text(owner):
     ],
 )
 async def test_inputs_that_are_not_certainly_the_same_are_different(one, other):
-    assert _shown(one) != _shown(other)
+    inputs = _Inputs()
+    assert inputs.shown(None, one) != inputs.shown(None, other)
 
 
 async def test_the_same_input_is_the_same_in_another_order():
-    assert _shown({"a": {1, "b"}, "c": 2}) == _shown({"c": 2, "a": {"b", 1}})
+    inputs, one, other = _Inputs(), {"a": {1, "b"}, "c": 2}, {"c": 2, "a": {"b", 1}}
+    assert inputs.shown(None, one) == inputs.shown(None, other)
+
+
+async def test_a_function_that_calls_itself_is_the_same_one():
+    def count(n):
+        def down():
+            return down if n else None
+
+        return down
+
+    inputs = _Inputs()
+    assert inputs.shown(count(1)) == inputs.shown(count(1)) != inputs.shown(count(2))
 
 
 @pytest.mark.parametrize("as_function", [True, False])

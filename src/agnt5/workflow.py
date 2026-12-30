@@ -857,10 +857,10 @@ class WorkflowContext(Context):
 
         # An explicit key finds the step wherever it moved to. The versions
         # before ignored it and saved the step under its position.
-        saved_name, how = step_name, {}
+        saved_name, other_input = step_name, False
         if activation_key is None:
-            saved_name, how = self._questions.numbered(
-                f"function:{handler_name}", (args, kwargs), lambda: step_name
+            saved_name, other_input = self._questions.numbered(
+                f"function:{handler_name}", (None, args, kwargs), lambda: step_name
             )
         else:
             by_key = self._saved_steps.saved_with_key(handler_name, activation_key)
@@ -993,7 +993,7 @@ class WorkflowContext(Context):
                     with inside(
                         *work,
                         retried=retries is not None and retries.max_attempts > 1,
-                        **how,
+                        other_input=other_input,
                     ):
                         result = await call_workflow_function(
                             self, func_config, func_ctx, step_name, args, kwargs
@@ -1183,7 +1183,7 @@ class WorkflowContext(Context):
         """
         # Generate step key for platform memoization
         place = self._place_step(name, activation_key)
-        how: dict[str, Any] = {}
+        other_input = False
         if self._activation_client is not None:
             # The runtime finds the step by its key. Counting it here would also
             # count it as a pause, when it has a pause's name.
@@ -1191,11 +1191,13 @@ class WorkflowContext(Context):
         elif activation_key is not None:
             call = self._saved_steps.next(name, activation_key)
         else:
-            call, how = self._questions.numbered(
-                f"step:{name}", (args, kwargs), lambda: self._saved_steps.next(name)
+            call, other_input = self._questions.numbered(
+                f"step:{name}",
+                (func_or_awaitable, args, kwargs),
+                lambda: self._saved_steps.next(name),
             )
         return await self._checkpoint_under_key(
-            name, call, place.key, func_or_awaitable, args, kwargs, place, how
+            name, call, place.key, func_or_awaitable, args, kwargs, place, other_input
         )
 
     async def _checkpoint_under_key(
@@ -1207,10 +1209,10 @@ class WorkflowContext(Context):
         args: tuple[Any, ...] = (),
         kwargs: Optional[dict[str, Any]] = None,
         place: Optional[StepPlace] = None,
-        how: Optional[dict[str, Any]] = None,
+        other_input: bool = False,
     ) -> T:
         """Checkpoint under a finished key. ``call`` finds the result in the
-        steps a pause carries, and ``how`` is for ``inside``. The callable's own arguments are passed whole,
+        steps a pause carries, and ``other_input`` is from ``numbered``. The callable's own arguments are passed whole,
         so none of their names can clash with these."""
         import inspect
         import json
@@ -1310,7 +1312,7 @@ class WorkflowContext(Context):
             with (
                 self.memo_child_scope("step", step_key),
                 call.running(),
-                inside("step", call.label, **(how or {})),
+                inside("step", call.label, other_input=other_input),
             ):
                 if inspect.isasyncgen(func_or_awaitable):
                     # Direct async generator - consume while forwarding events
