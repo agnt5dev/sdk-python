@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import io
 import json
+import re
 import time
 import warnings
 from typing import Any, cast
@@ -674,6 +675,8 @@ def test_webhook_secret_warning_names_the_integration_and_trigger_to_use() -> No
     assert WEBHOOK_SECRET_VALUE not in message
     assert "integration" in message
     assert "webhook(" in message
+    # It is still accepted, so the warning can't name a release that is out.
+    assert not re.search(r"\d+\.\d+", message)
     # Points at the user's decorator line, not at SDK internals.
     assert warning.filename == __file__
 

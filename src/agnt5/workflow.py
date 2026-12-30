@@ -2450,7 +2450,7 @@ def workflow(
             ``triggers=[webhook(source, event=...)]``.
 
             .. deprecated:: 0.17.1
-                Removed in 0.18.0.
+                Still accepted, and ignored. A future release removes it.
         triggers: Typed trigger declarations such as event("user.created")
 
     Example (standard workflow):
@@ -2529,7 +2529,7 @@ def workflow(
             "Store the signing secret on a webhook integration in AGNT5 and "
             'subscribe with triggers=[webhook("<source>", event="<event>")]; the '
             "gateway verifies each delivery against the integration's secret. "
-            "webhook_secret will be removed in 0.18.0. Rotate any secret you passed here: "
+            "A future release removes webhook_secret. Rotate any secret you passed here: "
             "change it where the sender signs deliveries, then on the AGNT5 integration.",
             FutureWarning,
             stacklevel=2,
