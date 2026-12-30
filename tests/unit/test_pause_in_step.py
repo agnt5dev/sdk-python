@@ -462,3 +462,38 @@ async def test_the_pause_says_so_in_a_way_that_earlier_versions_ignore():
     ]
     assert [event["result"] for event in saved] == ["1"]
     assert saved[0]["step_name"].startswith("__agnt5__/")
+
+
+@pytest.mark.parametrize("writes", [True, False])
+@pytest.mark.parametrize(
+    "price, asked", [(1000, ["Charge 10?", "Charge 1000?"]), (10, ["Charge 10?"])]
+)
+async def test_a_sleep_after_a_failed_try_keeps_its_answer_for_the_same_question_only(
+    writes, price, asked
+):
+    charged = []
+
+    async def body():
+        if charged:
+            await run.last.sleep(60, name="cool off")
+        amount = price if charged else 10
+        if await run.last.wait_for_user(f"Charge {amount}?", "approval") != "yes":
+            return "not charged"
+        charged.append(amount)
+        if len(charged) == 1:
+            raise ConnectionError("card network down")
+        return "charged"
+
+    pay = step(body, tries=2)
+    run = Pauses(lambda context: context.step(pay), writes=writes)
+    assert await run.attempt() is None
+    run.answer("yes")
+    assert await run.attempt() is None
+    assert run.slept == 1
+    result = await run.attempt()
+    if price == 1000:
+        run.answer("no")
+        result = await run.attempt()
+    assert result == ("charged" if price == 10 else "not charged")
+    assert charged == ([10, 10] if price == 10 else [10])
+    assert run.asked == asked
