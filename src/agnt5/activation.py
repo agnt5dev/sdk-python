@@ -2614,7 +2614,12 @@ def _first_error(decision: ActivationDecision, recorded: _RecordedError) -> Exce
     """The error ``recorded`` stands for, as the class the work first raised,
     or ``recorded`` itself when that class can't be raised again."""
 
-    data = _recorded_error_data(decision) or {}
+    return _error_as_first_raised(_recorded_error_data(decision) or {}, recorded)
+
+
+def _error_as_first_raised(data: dict[str, Any], recorded: _RecordedError) -> Exception:
+    """``_first_error`` for error data wherever it was saved."""
+
     message = str(recorded)
     try:
         cls = _recorded_class(data)
@@ -2639,6 +2644,7 @@ def _first_error(decision: ActivationDecision, recorded: _RecordedError) -> Exce
             error = cls.__new__(cls)
             # A KeyError shows its key quoted.
             error.args = (ast.literal_eval(message),) if cls is KeyError else (message,)
+            error.__dict__.update(data.get("attributes") or {})
         return error if str(error) == message else recorded
     except Exception:
         return recorded

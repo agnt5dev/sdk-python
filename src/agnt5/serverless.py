@@ -22,6 +22,7 @@ from ._context_param import takes_context
 from ._ids import generate_cid
 from ._run_clock import NOW_KIND, NOW_NAME, RunClock, instant
 from ._serialization import deserialize, serialize
+from ._step_identity import READ_IN_STEP, SavedSteps, StepCall
 from .agent import AgentContext, AgentRegistry
 from .context import runtime_context_from_metadata, set_current_context
 from .function import FunctionContext, FunctionRegistry
@@ -103,8 +104,9 @@ class _EnclosingStep:
     """A step whose body is running. It counts its own ``now`` reads: a resumed
     invocation skips the body, which must not shift the reads after it."""
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, name: str) -> None:
         self.path = path
+        self.name = name
         self._reads = 0
 
     def next_ordinal(self) -> int:
@@ -146,6 +148,16 @@ class WorkerlessContext:
         self.logger = logging.getLogger(f"agnt5.workerless.{component_name}")
         self._state: dict[str, Any] = {}
         self._checkpoints = dict(checkpoints or {})
+        # Reads inside a step that a version before saved, under the step's bare
+        # name. This version puts a note beside its own there.
+        self._old_reads = {
+            key
+            for key in self._checkpoints
+            if f"/{NOW_KIND}:{NOW_NAME}:" in key
+            and key.startswith("step:")
+            and READ_IN_STEP + key.removeprefix("step:") not in self._checkpoints
+        }
+        self._steps = SavedSteps(lambda: self._checkpoints, self.set_checkpoint, prefix="step:")
         self._events: list[dict[str, Any]] = []
         self._deadline_ms = deadline_ms
         self._yield_before_timeout_ms = yield_before_timeout_ms
@@ -176,37 +188,56 @@ class WorkerlessContext:
         unnamed step, a read is known by its position in the run: call this
         before starting parallel branches, not inside them.
         """
-        # Steps are remembered by name alone, so the name says which read this
-        # is and which step it is inside.
+        # A read is remembered by its name, which says which read this is and
+        # which step it is inside.
         enclosing = _enclosing_step.get()
         if enclosing is None:
-            scope, ordinal = "", self._run_clock.next_ordinal()
+            saved = f"step:{NOW_KIND}:{NOW_NAME}:{self._run_clock.next_ordinal()}"
         else:
-            scope, ordinal = f"{enclosing.path}/", enclosing.next_ordinal()
-        name = f"{scope}{NOW_KIND}:{NOW_NAME}:{ordinal}"
-        ns = int(await self.step(name, lambda: str(self._run_clock.read())))
+            read = f"{NOW_KIND}:{NOW_NAME}:{enclosing.next_ordinal()}"
+            saved = f"step:{enclosing.name}/{read}"
+            if saved not in self._old_reads:
+                self._steps.reached(enclosing.path)
+                ours = f"{READ_IN_STEP}{enclosing.path}/{read}"
+                if enclosing.path == enclosing.name:
+                    # The versions before find it here too.
+                    self._checkpoints[ours] = True
+                else:
+                    saved = ours
+        if saved not in self._checkpoints:
+            self._checkpoints[saved] = str(self._run_clock.read())
+        ns = int(self._checkpoints[saved])
         self._run_clock.observe(ns)
         return instant(ns)
 
     async def step(self, name: str, func: Callable[[], Any] | Awaitable[Any]) -> Any:
-        checkpoint_key = f"step:{name}"
-        if checkpoint_key in self._checkpoints:
-            return self._checkpoints[checkpoint_key]
+        return await self._run_step(self._steps.next(name), func)
 
-        token = _enclosing_step.set(_EnclosingStep(name))
+    async def _run_step(
+        self, call: StepCall, func: Callable[[], Any] | Awaitable[Any]
+    ) -> Any:
+        saved, result = self._steps.result(call)
+        if saved:
+            return result
+
+        token = _enclosing_step.set(_EnclosingStep(call.label, call.name))
         try:
-            if inspect.isawaitable(func):
-                result = await func
-            elif callable(func):
-                result = func()
-                if inspect.isawaitable(result):
-                    result = await result
-            else:
-                raise TypeError("ctx.step() expects an awaitable or callable")
+            with call.running():
+                if inspect.isawaitable(func):
+                    result = await func
+                elif callable(func):
+                    result = func()
+                    if inspect.isawaitable(result):
+                        result = await result
+                else:
+                    raise TypeError("ctx.step() expects an awaitable or callable")
+        except Exception as error:
+            self._steps.fail(call, error)
+            raise
         finally:
             _enclosing_step.reset(token)
 
-        self._checkpoints[checkpoint_key] = result
+        self._steps.save(call, result)
         return result
 
     async def yield_if_needed(self, reason: str = "budget") -> None:
@@ -226,8 +257,8 @@ class WorkerlessContext:
         if seconds == 0:
             return
 
-        timer_key = name or f"sleep_{int(seconds * 1000)}ms"
-        started_at_ms = await self.step(timer_key, lambda: int(time.time() * 1000))
+        call = self._steps.next(name or f"sleep_{int(seconds * 1000)}ms")
+        started_at_ms = await self._run_step(call, lambda: int(time.time() * 1000))
         ready_at_ms = int(started_at_ms) + int(seconds * 1000)
         if int(time.time() * 1000) >= ready_at_ms:
             return
@@ -235,7 +266,7 @@ class WorkerlessContext:
             reason="timer",
             checkpoint=self.checkpoint_snapshot(),
             ready_at_ms=ready_at_ms,
-            timer_key=timer_key,
+            timer_key=call.name if self._steps.is_old(call.name) else call.label,
         )
 
     async def wait_for_user(

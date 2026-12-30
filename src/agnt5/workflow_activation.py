@@ -106,15 +106,70 @@ def _record_timer(
     )
 
 
+# What a named pause finished by its worker records, where the versions before
+# recorded null. They ignore it.
+_NAMED_PAUSE_OUTPUT = {"call": 0}
+
+
+async def run_named_sleep(context: WorkflowContext, timer_key: str, delay_ms: int) -> None:
+    """Run one call of a named pause: the first one, the second, and so on.
+
+    The versions before knew a pause by its name alone and skipped the later
+    ones. The first call keeps their key, so a run that moves between versions
+    doesn't start its pause again. When a version before saved it, the run may
+    have skipped the second one already, so the name keeps the old rule.
+    """
+    saved_steps = context._saved_steps
+    call = saved_steps.next(timer_key)
+    if call.number == 0:
+        known = asyncio.get_running_loop().create_future()
+        context._old_pauses[timer_key] = known
+
+        def decide(old: bool) -> None:
+            if known.done():
+                return
+            known.set_result(old)
+            if not old and not saved_steps.has_note(timer_key):
+                saved_steps.note_first(call)
+
+        try:
+            await run_durable_sleep(
+                context, timer_key=timer_key, delay_ms=delay_ms, decide_old=decide
+            )
+        finally:
+            if not known.done():
+                known.set_result(False)
+        return
+
+    # Shielded, so cancelling this pause doesn't cancel what the others wait for.
+    if await asyncio.shield(context._old_pauses[timer_key]):
+        saved_steps.note_old_answer(timer_key)
+        await run_durable_sleep(context, timer_key=timer_key, delay_ms=delay_ms)
+        return
+    name = timer_key.removeprefix("sleep:")
+    await run_durable_sleep(context, timer_key=f"sleep#{call.number}:{name}", delay_ms=delay_ms)
+
+
 async def run_durable_sleep(
     context: WorkflowContext,
     *,
     timer_key: str,
     delay_ms: int,
+    decide_old: Callable[[bool], None] | None = None,
 ) -> None:
-    """Admit a timer activation, then suspend, or wait here while steps are in flight."""
+    """Admit a timer activation, then suspend, or wait here while steps are in flight.
 
+    ``decide_old`` is told whether a version before saved this pause, as soon
+    as that is known.
+    """
+
+    def decide(old: bool) -> None:
+        if decide_old is not None:
+            decide_old(old)
+
+    noted = context._saved_steps.has_note(timer_key)
     if context._workflow_entity.has_completed_step(timer_key):
+        decide(not noted)
         return
 
     metadata, project_id, definition = _activation_definition(context)
@@ -160,6 +215,7 @@ async def run_durable_sleep(
                 "timer resume authority does not match the deterministic sleep activation",
                 activation_id=resumed_activation_id,
             )
+        decide(not noted)
         # A fired timer's activation stays suspended in the runtime, so a later
         # begin for it would wait, not replay. Its pause keeps it instead.
         _record_timer(context, timer_key, input_value, recorded_by_runtime=False)
@@ -169,6 +225,8 @@ async def run_durable_sleep(
     with client.track(context.run_id):
         decision = await client.begin(request)
         if decision.kind is ActivationDecisionKind.REPLAY:
+            output = decision.replay_output
+            decide(not noted and (not output or deserialize(output) != _NAMED_PAUSE_OUTPUT))
             _record_timer(context, timer_key, input_value, recorded_by_runtime=True)
             return
         if decision.kind is not ActivationDecisionKind.EXECUTE:
@@ -176,12 +234,15 @@ async def run_durable_sleep(
 
             raise _decision_error(decision)
 
+        decide(False)
         remaining_ms = await _wait_while_steps_in_flight(context, delay_ms)
         if remaining_ms <= 0:
             await client.complete(
                 request,
                 decision,
-                output=encode_activation_input(None),
+                output=encode_activation_input(
+                    None if decide_old is None else _NAMED_PAUSE_OUTPUT
+                ),
                 usage=ActivationUsage(latency_ms=delay_ms),
             )
             _record_timer(context, timer_key, input_value, recorded_by_runtime=True)
