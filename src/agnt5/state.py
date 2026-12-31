@@ -33,6 +33,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Literal, NoReturn, Optional, Tuple, Union
 
 from ._state_adapter import StateAdapter as EntityStateAdapter
+from ._state_adapter import StateLock
 from .exceptions import (
     AgentInstanceError,
     AgentInstancesUnavailableError,
@@ -273,6 +274,7 @@ class _RunState:
         # checked against it, so a write made by someone else after our read
         # is refused rather than overwritten.
         self._version: Optional[int] = None
+        self._lock = StateLock()
 
     async def _ensure_loaded(self) -> None:
         """Lazy-load state from platform on first access."""
@@ -308,8 +310,9 @@ class _RunState:
             phase = await ctx.state.get("phase", "init")
             count = await ctx.state.get("iteration_count", 0)
         """
-        await self._ensure_loaded()
-        return self._cache.get(key, default)  # type: ignore
+        async with self._lock:
+            await self._ensure_loaded()
+            return self._cache.get(key, default)  # type: ignore
 
     async def set(self, key: str, value: Any) -> None:
         """
@@ -323,8 +326,11 @@ class _RunState:
             await ctx.state.set("phase", "research")
             await ctx.state.set("agents_completed", ["researcher", "writer"])
         """
-        await self._ensure_loaded()
+        async with self._lock:
+            await self._ensure_loaded()
+            await self._put(key, value)
 
+    async def _put(self, key: str, value: Any) -> None:
         # Update in-memory cache
         self._cache[key] = value  # type: ignore
 
@@ -343,12 +349,13 @@ class _RunState:
         Example:
             await ctx.state.delete("temp_data")
         """
-        await self._ensure_loaded()
+        async with self._lock:
+            await self._ensure_loaded()
 
-        if key in self._cache:  # type: ignore
-            del self._cache[key]  # type: ignore
-            await self._save()
-            logger.debug(f"Deleted state key '{key}' from {self._scope}:{self._scope_id[:8]}...")
+            if key in self._cache:  # type: ignore
+                del self._cache[key]  # type: ignore
+                await self._save()
+                logger.debug(f"Deleted state key '{key}' from {self._scope}:{self._scope_id[:8]}...")
 
     async def clear(self) -> None:
         """
@@ -357,9 +364,10 @@ class _RunState:
         Example:
             await ctx.state.clear()
         """
-        await self._ensure_loaded()
-        self._cache = {}  # type: ignore
-        await self._save()
+        async with self._lock:
+            await self._ensure_loaded()
+            self._cache = {}  # type: ignore
+            await self._save()
         logger.debug(f"Cleared all state for {self._scope}:{self._scope_id[:8]}...")
 
     async def keys(self) -> list:
@@ -372,34 +380,37 @@ class _RunState:
         Example:
             all_keys = await ctx.state.keys()
         """
-        await self._ensure_loaded()
-        return list(self._cache.keys())  # type: ignore
+        async with self._lock:
+            await self._ensure_loaded()
+            return list(self._cache.keys())  # type: ignore
 
     async def edit(self, key: str, old_text: str, new_text: str) -> None:
         """Replace the one exact occurrence of ``old_text`` in a text value."""
-        await self._ensure_loaded()
-        if key not in self._cache:  # type: ignore
-            raise _refused_edit(key, "no_value", f"There is no value for {key!r} to edit.")
-        current = self._cache[key]  # type: ignore
-        if not isinstance(current, str):
-            raise _refused_edit(key, "not_text", f"The value for {key!r} isn't text.")
-        found = current.count(old_text)
-        if found != 1:
-            reason = "text_not_found" if found == 0 else "text_ambiguous"
-            raise _refused_edit(
-                key,
-                reason,
-                f"The text to replace occurs {found} times in {key!r}; it must occur once.",
-            )
-        await self.set(key, current.replace(old_text, new_text, 1))
+        async with self._lock:
+            await self._ensure_loaded()
+            if key not in self._cache:  # type: ignore
+                raise _refused_edit(key, "no_value", f"There is no value for {key!r} to edit.")
+            current = self._cache[key]  # type: ignore
+            if not isinstance(current, str):
+                raise _refused_edit(key, "not_text", f"The value for {key!r} isn't text.")
+            found = current.count(old_text)
+            if found != 1:
+                reason = "text_not_found" if found == 0 else "text_ambiguous"
+                raise _refused_edit(
+                    key,
+                    reason,
+                    f"The text to replace occurs {found} times in {key!r}; it must occur once.",
+                )
+            await self._put(key, current.replace(old_text, new_text, 1))
 
     async def append(self, key: str, text: str) -> None:
         """Add ``text`` to the end of a text value, creating it if there is none."""
-        await self._ensure_loaded()
-        current = self._cache.get(key, "")  # type: ignore
-        if not isinstance(current, str):
-            raise _refused_edit(key, "not_text", f"The value for {key!r} isn't text.")
-        await self.set(key, current + text)
+        async with self._lock:
+            await self._ensure_loaded()
+            current = self._cache.get(key, "")  # type: ignore
+            if not isinstance(current, str):
+                raise _refused_edit(key, "not_text", f"The value for {key!r} isn't text.")
+            await self._put(key, current + text)
 
     async def _save(self) -> None:
         """Save state to platform with optimistic locking."""

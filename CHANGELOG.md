@@ -58,6 +58,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Conversation and session calls name the run that makes them, as state calls did.
 - `ctx.now()` in a workflow called directly from inside a run, without a context, returns that run's time and is recorded there. It read the machine's clock, and read it again when the run was retried or resumed.
 - Printing or logging a chat message whose text is long and has accents, emoji or non-Latin characters no longer raises `PanicException`, which `except Exception` doesn't catch.
+- Changes made at the same time to `ctx.state`, `ctx.session.state`, `ctx.user.state` or `ctx.memory`, with `asyncio.gather` or by an agent's tools and child agents, are all kept. One was saved and the others raised `StateConflictError`. This holds for changes made through one context and the agents run with it; a change that another worker made in between is still refused.
 
 ## [0.20.1] - 2026-12-28
 

@@ -55,6 +55,9 @@ class AgentContext(Context):
     _agent_running = False
     # What a child agent started beside others reads as its history.
     _starting_history: Optional[List[Message]] = None
+    # The context this one was copied from, which makes the state and memory
+    # that both use.
+    _copied_from: Optional["AgentContext"] = None
 
     def __init__(
         self,
@@ -190,11 +193,14 @@ class AgentContext(Context):
 
         A running agent marks its place in the run, its sandbox and its
         conversation on its context. Several nested agents can run at once,
-        so each marks its own copy. The counts that name records stay shared.
+        so each marks its own copy. The counts that name records stay shared,
+        and so do state and memory: each keeps the version it last saved, so
+        with one per copy the writes of all but one would be refused.
         """
 
         self.__dict__.setdefault("_eval_tool_fault_counts", {})
         nested = copy.copy(self)
+        nested._copied_from = self._copied_from or self
         nested._agent_running = False
         nested._starting_history = None
         nested._agent_data = dict(getattr(self, "_agent_data", {}))
@@ -303,16 +309,17 @@ class AgentContext(Context):
         """
         from ..state import StateManager, is_durable_run
 
+        owner = self._copied_from or self
         if is_durable_run(self._trace_metadata):
             # The runtime stamped this run durable: ctx.state is the
             # instance's state, and every context of the run shares one, so
             # its reads and changes are counted and kept together.
-            root = self
+            root = owner
             while (
                 isinstance(root.parent_context, AgentContext)
                 and root.parent_context.run_id == self.run_id
             ):
-                root = root.parent_context
+                root = root.parent_context._copied_from or root.parent_context
             if not hasattr(root, '_run_state_manager'):
                 root._run_state_manager = StateManager(
                     state_adapter=root._state_adapter,
@@ -322,13 +329,13 @@ class AgentContext(Context):
                 )
             return root._run_state_manager
 
-        if not hasattr(self, '_run_state_manager'):
-            self._run_state_manager = StateManager(
+        if not hasattr(owner, '_run_state_manager'):
+            owner._run_state_manager = StateManager(
                 state_adapter=self._state_adapter,
                 scope="run",
                 scope_id=self._run_id,
             )
-        return self._run_state_manager
+        return owner._run_state_manager
 
     @property
     def session(self):
@@ -351,12 +358,13 @@ class AgentContext(Context):
         """
         from ..state import SessionContext
 
-        if not hasattr(self, '_session_context'):
-            self._session_context = SessionContext(
+        owner = self._copied_from or self
+        if not hasattr(owner, '_session_context'):
+            owner._session_context = SessionContext(
                 state_adapter=self._state_adapter,
                 session_id=self._session_id,
             )
-        return self._session_context
+        return owner._session_context
 
     @property
     def user(self):
@@ -383,12 +391,13 @@ class AgentContext(Context):
 
         from ..state import UserContext
 
-        if not hasattr(self, '_user_context'):
-            self._user_context = UserContext(
+        owner = self._copied_from or self
+        if not hasattr(owner, '_user_context'):
+            owner._user_context = UserContext(
                 state_adapter=self._state_adapter,
                 user_id=self._user_id,
             )
-        return self._user_context
+        return owner._user_context
 
     @property
     def memory(self):
@@ -421,8 +430,9 @@ class AgentContext(Context):
         """
         from ..memory import MemoryAccessor
 
-        if not hasattr(self, '_memory_accessor'):
-            self._memory_accessor = MemoryAccessor(
+        owner = self._copied_from or self
+        if not hasattr(owner, '_memory_accessor'):
+            owner._memory_accessor = MemoryAccessor(
                 state_adapter=self._state_adapter,
                 session_id=self._session_id,
                 user_id=self._user_id,
@@ -432,7 +442,7 @@ class AgentContext(Context):
                 deployment_id=(self._trace_metadata or {}).get("deployment_id"),
             )
 
-        return self._memory_accessor
+        return owner._memory_accessor
 
     @property
     def conversation(self):

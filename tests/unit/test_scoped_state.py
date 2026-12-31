@@ -1,3 +1,6 @@
+import asyncio
+import threading
+
 import pytest
 
 from agnt5._state_adapter import (
@@ -156,3 +159,99 @@ async def test_successful_workflow_persistence_marks_changes_durable_without_cle
 
     assert entity.state.has_changes()
     assert not entity.state.has_unpersisted_changes()
+
+
+class SlowStore(StateAdapter):
+    """A store that lets every other task run before it answers."""
+
+    async def _let_others_run(self):
+        for _ in range(10):
+            await asyncio.sleep(0)
+
+    async def load_with_version(self, *args, **kwargs):
+        await self._let_others_run()
+        return await super().load_with_version(*args, **kwargs)
+
+    async def save_state(self, *args, **kwargs):
+        await self._let_others_run()
+        return await super().save_state(*args, **kwargs)
+
+
+SHARED = {
+    "run state": lambda ctx: ctx.state,
+    "session state": lambda ctx: ctx.session.state,
+    "user state": lambda ctx: ctx.user.state,
+    "memory": lambda ctx: ctx.memory,
+    "user memory": lambda ctx: ctx.memory.user(),
+}
+
+
+def slow_context():
+    return AgentContext(
+        run_id="run-1",
+        agent_name="assistant",
+        session_id="session-1",
+        user_id="user-1",
+        state_manager=SlowStore(),
+    )
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["one agent", "agents run by it"])
+@pytest.mark.parametrize("values", SHARED.values(), ids=SHARED)
+async def test_writes_made_together_are_all_kept(values, nested):
+    ctx = slow_context()
+    contexts = [ctx._for_nested_agent() if nested else ctx for _ in range(3)]
+
+    await asyncio.gather(*(values(c).set(f"key-{n}", n) for n, c in enumerate(contexts)))
+
+    assert sorted(await values(ctx).keys()) == ["key-0", "key-1", "key-2"]
+    # What the store kept, not only what this context remembers.
+    again = AgentContext(
+        run_id="run-1",
+        agent_name="assistant",
+        session_id="session-1",
+        user_id="user-1",
+        state_manager=ctx._state_adapter,
+    )
+    assert [await values(again).get(f"key-{n}") for n in range(3)] == [0, 1, 2]
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["one agent", "agents run by it"])
+async def test_working_memory_merges_made_together_are_all_kept(nested):
+    ctx = slow_context()
+    contexts = [ctx._for_nested_agent() if nested else ctx for _ in range(3)]
+
+    await asyncio.gather(
+        *(c.memory.working.merge({f"key-{n}": n}) for n, c in enumerate(contexts))
+    )
+
+    assert await ctx.memory.working.get() == {"key-0": 0, "key-1": 1, "key-2": 2}
+
+
+async def test_text_appended_together_is_all_kept():
+    ctx = slow_context()
+    await asyncio.gather(*(ctx.state.append("log", letter) for letter in "abc"))
+    assert await ctx.state.get("log") == "abc"
+
+
+async def test_a_write_that_is_stopped_while_it_waits_leaves_the_others_going():
+    ctx = slow_context()
+    writes = [asyncio.create_task(ctx.state.set(f"key-{n}", n)) for n in range(3)]
+    await asyncio.sleep(0)
+    writes[1].cancel()
+    await asyncio.gather(*writes, return_exceptions=True)
+    assert sorted(await ctx.state.keys()) == ["key-0", "key-2"]
+
+
+async def test_plain_def_tools_can_write_state_at_the_same_time():
+    """Each has an event loop of its own, in its own thread."""
+    ctx = slow_context()
+    together = threading.Barrier(4, timeout=10)
+
+    def write(n):
+        together.wait()
+        for turn in range(20):
+            asyncio.run(ctx.state.set(f"key-{n}-{turn}", n))
+
+    await asyncio.gather(*(asyncio.to_thread(write, n) for n in range(4)))
+    assert len(await ctx.state.keys()) == 80

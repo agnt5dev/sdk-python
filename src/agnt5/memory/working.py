@@ -15,6 +15,7 @@ import copy
 import logging
 from typing import Any, Dict, Optional
 
+from .._state_adapter import StateLock
 from ..exceptions import StateConflictError
 from .types import MemoryScope
 
@@ -72,6 +73,7 @@ class WorkingMemory:
         # checked against it, so a write made by someone else after our read
         # is refused rather than overwritten.
         self._version: Optional[int] = None
+        self._lock = StateLock()
 
     async def _ensure_loaded(self) -> None:
         """Lazy-load from runtime on first access."""
@@ -101,8 +103,9 @@ class WorkingMemory:
             data = await ctx.memory.working.get()
             turn = data.get("turn_count", 0)
         """
-        await self._ensure_loaded()
-        return copy.deepcopy(self._cache)  # type: ignore[arg-type]
+        async with self._lock:
+            await self._ensure_loaded()
+            return copy.deepcopy(self._cache)  # type: ignore[arg-type]
 
     async def set(self, value: Dict[str, Any]) -> None:
         """Replace the entire working memory document.
@@ -113,9 +116,10 @@ class WorkingMemory:
         Example:
             await ctx.memory.working.set({"topic": "AI", "turn_count": 1})
         """
-        self._cache = copy.deepcopy(value)
-        self._cache_loaded = True
-        await self._save()
+        async with self._lock:
+            self._cache = copy.deepcopy(value)
+            self._cache_loaded = True
+            await self._save()
 
     async def merge(self, partial: Dict[str, Any]) -> None:
         """Shallow-merge updates into working memory.
@@ -129,15 +133,16 @@ class WorkingMemory:
         Example:
             await ctx.memory.working.merge({"turn_count": 2, "old_key": None})
         """
-        await self._ensure_loaded()
+        async with self._lock:
+            await self._ensure_loaded()
 
-        for key, value in partial.items():
-            if value is None:
-                self._cache.pop(key, None)  # type: ignore[union-attr]
-            else:
-                self._cache[key] = value  # type: ignore[index]
+            for key, value in partial.items():
+                if value is None:
+                    self._cache.pop(key, None)  # type: ignore[union-attr]
+                else:
+                    self._cache[key] = value  # type: ignore[index]
 
-        await self._save()
+            await self._save()
 
     async def clear(self) -> None:
         """Clear all working memory.
@@ -145,9 +150,10 @@ class WorkingMemory:
         Example:
             await ctx.memory.working.clear()
         """
-        self._cache = {}
-        self._cache_loaded = True
-        await self._save()
+        async with self._lock:
+            self._cache = {}
+            self._cache_loaded = True
+            await self._save()
 
     async def _save(self) -> None:
         """Persist to runtime with optimistic locking."""

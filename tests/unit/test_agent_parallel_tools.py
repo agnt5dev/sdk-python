@@ -6,6 +6,7 @@ import json
 import pytest
 
 from agnt5 import Agent, Context, tool
+from agnt5._state_adapter import StateAdapter
 from agnt5.activation import ActivationClient
 from agnt5.agent import AgentContext, handoff
 from agnt5.agent._tool_calls import group_tool_calls
@@ -333,3 +334,51 @@ def test_an_agent_that_brings_its_callers_sandbox_runs_alone():
     assert [len(group) for group in group_tool_calls(calls, agent.tools, context)] == [2]
     context.sandbox = sandbox
     assert [len(group) for group in group_tool_calls(calls, agent.tools, context)] == [1, 1]
+
+
+class SlowStore(StateAdapter):
+    """A store that lets every other task run before it answers."""
+
+    async def save_state(self, *args, **kwargs):
+        for _ in range(10):
+            await asyncio.sleep(0)
+        return await super().save_state(*args, **kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nested", [False, True], ids=["tools", "child agents"])
+async def test_calls_run_together_keep_each_others_state(nested):
+    meeting = Meeting(2)
+
+    @tool(name="remember")
+    async def remember(ctx: Context, key: str) -> str:
+        """Remember a key."""
+        await meeting.join()
+        await ctx.state.set(key, True)
+        return "saved"
+
+    calls = [("1", {"key": "a"}), ("2", {"key": "b"})]
+    if nested:
+        children = [
+            Agent(
+                name=arguments["key"],
+                model=ScriptedModel(
+                    reply_with(("c", "remember", arguments)), GenerateResponse(text="ok")
+                ),
+                instructions="work",
+                tools=[remember],
+            )
+            for _, arguments in calls
+        ]
+        reply = reply_with(*((i, f"ask_{a['key']}", {"message": "go"}) for i, a in calls))
+    else:
+        children = [remember]
+        reply = reply_with(*((i, "remember", a) for i, a in calls))
+    model = ScriptedModel(reply, GenerateResponse(text="done"))
+    context = AgentContext(run_id="run", agent_name="parent", state_manager=SlowStore())
+    await Agent(name="parent", model=model, instructions="go", tools=children).run(
+        "go", context=context
+    )
+
+    assert results_sent(model) == (['"ok"', '"ok"'] if nested else ['"saved"', '"saved"'])
+    assert sorted(await context.state.keys()) == ["a", "b"]

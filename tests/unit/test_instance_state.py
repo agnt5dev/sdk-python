@@ -702,6 +702,26 @@ async def test_a_timer_isnt_set_when_the_reads_before_it_cant_be_kept(
     assert state_engine.changes[-1]["reads"] == ["state:get:notes:0"]
 
 
+async def test_agents_run_together_keep_their_reads_together(instance_context, state_engine):
+    """Each works on a copy of the context, made before any of them reads."""
+    from agnt5.state import keep_pending_reads
+
+    ctx = instance_context()
+    copies = [ctx._for_nested_agent() for _ in range(2)]
+    for copy, key in zip(copies, ("notes", "plan"), strict=True):
+        await copy.state.get(key)
+
+    kept = []
+
+    async def keep(run_id, metadata, reads):
+        kept.extend(read_id for read_id, _ in reads)
+        return 0
+
+    ctx._worker.keep_instance_state_reads_async = keep
+    await keep_pending_reads(RUN_ID)
+    assert kept == ["state:get:notes:0", "state:get:plan:0"]
+
+
 async def test_a_keep_waits_for_another_tasks_keep_still_in_flight(instance_context, state_engine):
     # Two gathered tasks: one keeps the run's reads and is still waiting for
     # the runtime when the other reaches its own activation. The second must
