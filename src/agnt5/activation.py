@@ -1693,7 +1693,7 @@ class ActivationClient:
 
         if max_attempts is not None and max_attempts < 1:
             raise ValueError("max_attempts must be positive")
-        changes = changes_of_step(request.run_id)
+        changes = changes_of_step(request.run_id, request.stable_key)
         spec = _RunSpec(
             execute=execute,
             encode_output=encode_output,
@@ -1715,7 +1715,10 @@ class ActivationClient:
             failure_is_raised_again=failure_is_raised_again,
             changes=changes,
         )
-        with self.track(request.run_id):
+        with (
+            self.track(request.run_id),
+            changes.all_tries() if changes is not None else nullcontext(),
+        ):
             # A body that already ran under a write the runtime didn't take,
             # recorded with the classic calls instead of running again, and
             # the attempt it ran as.
@@ -1832,8 +1835,9 @@ class ActivationClient:
                         and failure.retryable
                         and receipt.status.upper() == "RETRY_READY"
                     ):
-                        if retry_delay is not None:
-                            await retry_delay(decision.attempt)
+                        with changes.waiting() if changes is not None else nullcontext():
+                            if retry_delay is not None:
+                                await retry_delay(decision.attempt)
                         continue
                     raise user_error
 
@@ -2001,9 +2005,7 @@ class ActivationClient:
             if spec.completion_usage is not None
             else ActivationUsage()
         )
-        evidence = (
-            spec.completion_evidence(result) if spec.completion_evidence is not None else ()
-        )
+        evidence = spec.completion_evidence(result) if spec.completion_evidence is not None else ()
         if spec.changes is not None:
             evidence = spec.changes.recorded_with(evidence)
         return ActivationWriteCompletion(
@@ -2179,8 +2181,10 @@ class ActivationClient:
                     ):
                         # The next attempt writes attempt + 1.
                         step_writes.record_retry(expected_id, attempt)
-                        if spec.retry_delay is not None:
-                            await spec.retry_delay(attempt)
+                        waiting = spec.changes.waiting() if spec.changes else nullcontext()
+                        with waiting:
+                            if spec.retry_delay is not None:
+                                await spec.retry_delay(attempt)
                         return _Retry()
                     raise outcome.error
                 completed = ActivationCompletionReceipt(
@@ -2455,8 +2459,7 @@ def refuse_unrecorded_steps(metadata: Mapping[str, str] | None) -> None:
     if cause:
         raise ActivationError(
             ActivationErrorCode.DURABILITY_UNAVAILABLE,
-            "this worker can't record steps or pauses, so a restart would run them again: "
-            + cause,
+            "this worker can't record steps or pauses, so a restart would run them again: " + cause,
         )
 
 

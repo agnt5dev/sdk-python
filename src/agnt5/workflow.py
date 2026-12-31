@@ -2470,8 +2470,9 @@ class WorkflowState(StateInterface):
             super().set(key, value)
             return
         with steps.lock:
+            held = self._state.get(key)
             super().set(key, value)
-            steps.changed(key, value)
+            steps.changed(key, value, held=held)
 
     def _delete(self, key: str) -> None:
         """``_set`` for a deletion."""

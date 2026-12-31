@@ -34,9 +34,8 @@ from agnt5.workflow import WorkflowEntity, WorkflowState
 
 from .test_serverless import call_asgi
 
-FIXTURES = json.loads(
-    (Path(__file__).parent.parent / "fixtures" / "step_state_v1.json").read_text()
-)["cases"]
+SHARED = json.loads((Path(__file__).parent.parent / "fixtures" / "step_state_v1.json").read_text())
+FIXTURES = SHARED["cases"]
 ON = {"activation_replay_evidence_v1": "true"}
 
 
@@ -62,9 +61,9 @@ def start():
         stop_using_log(token)
 
 
-def reach(record, asked=lambda: None):
+def reach(record, asked=lambda: None, name=""):
     payload = record if isinstance(record, bytes) else json.dumps(record).encode()
-    changes = changes_of_step("run-1")
+    changes = changes_of_step("run-1", name)
     changes.asking()
     asked()
     changes.replay([ActivationEvidence.inline(STEP_CHANGES, payload)])
@@ -130,7 +129,11 @@ def test_shared_case(start, case):
     make()
     _running_step.set(steps["around"] if "around" in trying else None)
     for number, record in enumerate(case["records"]):
-        reach(record, asked=while_asked if number == 0 else lambda: None)
+        reach(
+            record,
+            asked=while_asked if number == 0 else lambda: None,
+            name=case["steps"][number] if "steps" in case else "",
+        )
     _running_step.set(None)
     ran = [name for name in ("beside", "other") if name in trying or case.get(f"{name}_finished")]
     for name in list(trying):
@@ -146,6 +149,94 @@ def test_shared_case(start, case):
             for record in records:
                 reach(record)
             check(entity, case)
+
+
+def containers(value):
+    """The lists and dicts in ``value``, by path."""
+    found = {}
+
+    def walk(path, value):
+        if isinstance(value, (dict, list)):
+            found[path] = value
+            for step, child in value.items() if isinstance(value, dict) else enumerate(value):
+                walk((*path, step), child)
+
+    walk((), value)
+    return found
+
+
+def put_together(shape, was, edit):
+    """What ``shape`` says, with each ``$was`` the container that ``was`` has there."""
+    if isinstance(shape, dict) and "$was" in shape:
+        kept = was[tuple(shape["$was"])]
+        if edit and "$now" in shape:
+            now = put_together(shape["$now"], was, edit)
+            kept.clear()
+            kept.update(now) if isinstance(kept, dict) else kept.extend(now)
+        return kept
+    if isinstance(shape, dict):
+        return {key: put_together(child, was, edit) for key, child in shape.items()}
+    if isinstance(shape, list):
+        return [put_together(child, was, edit) for child in shape]
+    return shape
+
+
+def before_the_edit(shape):
+    value = {}
+
+    def build(shape):
+        if isinstance(shape, dict) and "$was" in shape:
+            found = value["rows"]
+            for step in shape["$was"]:
+                found = found[step]
+            return found
+        made = type(shape)() if isinstance(shape, (dict, list)) else shape
+        value.setdefault("rows", made)
+        if isinstance(shape, dict):
+            for key, child in shape.items():
+                made[key] = build(child)
+        elif isinstance(shape, list):
+            for child in shape:
+                made.append(build(child))
+        return made
+
+    return build(shape)
+
+
+def check_held(shape, value, was, path=()):
+    if isinstance(shape, dict) and "$was" in shape:
+        assert value is was[tuple(shape["$was"])], f"{path} isn't the held one"
+        shape = shape.get("$now")
+    elif isinstance(value, (dict, list)):
+        assert all(value is not held for held in was.values()), f"{path} isn't new"
+    if isinstance(shape, dict):
+        for key, child in shape.items():
+            check_held(child, value[key], was, (*path, key))
+    elif isinstance(shape, list):
+        for index, child in enumerate(shape):
+            check_held(child, value[index], was, (*path, index))
+
+
+@pytest.mark.parametrize("case", SHARED["edits"], ids=[case["name"] for case in SHARED["edits"]])
+def test_shared_edit(start, case):
+    entity = start()
+    entity.state.set("rows", before_the_edit(case["before"]))
+    changes = changes_of_step("run-1")
+    with changes.running():
+        put_together(case["after"], containers(entity.state.get("rows")), edit=True)
+    after = json.loads(json.dumps(entity.state.get("rows")))
+    [record] = recorded(changes)
+    [change] = record["changes"]
+    assert change["value"] == after
+    assert sorted(change["edited"], key=repr) == sorted(case["edited"], key=repr)
+
+    entity = start()
+    held = before_the_edit(case["before"])
+    was = containers(held)
+    entity.state.set("rows", held)
+    reach(record)
+    assert entity.state.get("rows") == after
+    check_held(case["after"], entity.state.get("rows"), was)
 
 
 def test_a_finished_inner_steps_value_stays_when_a_clear_before_it_is_kept(start):
@@ -254,15 +345,17 @@ def test_edits_of_the_whole_dict_come_back(start, edit, left):
 @pytest.mark.parametrize("edit", ["replaced", "removed", "edited"])
 def test_the_whole_dict_can_be_edited_before_a_step_brings_its_saved_value_back(start, edit):
     entity = start(
-        {"state": {"doc": "text", "rows": [1]}, "through": {"at": 11, "too_large": [10, 11]}}
+        {
+            "state": {"doc": "text", "rows": [1]},
+            "through": {"at": 13, "too_large": [10, 11, 12, 13]},
+        }
     )
-    changes = [
-        {"key": "doc", "at": 10, "too_large": True},
-        {"key": "rows", "at": 11, "too_large": True},
-    ]
-    record = {"cleared_at": None, "changes": changes}
     whole = entity.state.to_dict()
-    for _ in range(2):
+    for ats in ((10, 11), (12, 13)):
+        changes = [
+            {"key": key, "at": at, "too_large": True} for key, at in zip(("doc", "rows"), ats)
+        ]
+        record = {"cleared_at": None, "changes": changes}
         if edit == "replaced":
             whole.update(doc="other", rows=[2])
         elif edit == "removed":
@@ -391,6 +484,23 @@ def test_an_outer_step_records_what_a_skipped_inner_one_changed(start):
     assert change["value"] == "paid"
     # It followed the outer step's own change, so it is the later one.
     assert change["at"] > 10
+
+
+def test_an_outer_step_records_that_a_large_value_was_deleted_before_the_pause(start):
+    """The saved state says that the key is gone, so its value isn't lost."""
+    saved = {"state": {}, "through": {"at": 100, "too_large": [50]}}
+    entity = start(saved)
+    outer = changes_of_step("run-1")
+    with outer.running():
+        entity.state.set("doc", "from the new try")
+        reach({"cleared_at": None, "changes": [{"key": "doc", "at": 50, "too_large": True}]})
+        assert entity.state.get("doc", "none") == "none"
+    [record] = recorded(outer)
+    assert [change.get("deleted") for change in record["changes"]] == [True]
+
+    entity = start(saved)
+    reach(record)
+    assert entity.state.get("doc", "none") == "none"
 
 
 def test_a_value_set_while_the_runtime_answers_stays(start):

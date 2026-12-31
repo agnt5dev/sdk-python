@@ -26,9 +26,8 @@ from agnt5.workflow import WorkflowEntity, WorkflowState
 
 LOST = "lost"
 
-SCRIPTS = json.loads(
-    (Path(__file__).parent.parent / "fixtures" / "step_state_v1.json").read_text()
-)["scripts"]
+SHARED = json.loads((Path(__file__).parent.parent / "fixtures" / "step_state_v1.json").read_text())
+SCRIPTS, RUNS = SHARED["scripts"], SHARED["runs"]
 
 
 @pytest.fixture(autouse=True)
@@ -63,6 +62,7 @@ class Run:
             self.entity, {"activation_replay_evidence_v1": "true", **self.saved}
         )
         self.running = {}
+        self.ended = {}
 
     def pause(self):
         """Save the state, as a question does. The next worker starts with it."""
@@ -85,18 +85,25 @@ class Run:
     def within(self, step, act):
         """Do ``act`` as the code of ``step`` would."""
         log = _step_state.use_log(self.entity._step_state)
-        outer = _running_step.set(self.running[step][0] if step else None)
+        changes = self.running[step][0] if step in self.running else self.ended.get(step)
+        outer = _running_step.set(changes)
         try:
             return act()
         finally:
             _running_step.reset(outer)
             _step_state.stop_using_log(log)
 
-    def start(self, step, inside=None):
+    def call(self, step, inside=None):
+        """Its code only runs once the runtime has answered."""
         self.inside[step] = inside
-        changes = self.within(inside, lambda: changes_of_step("run-1"))
+        changes = self.within(inside, lambda: changes_of_step("run-1", step))
+        changes.begins()
         changes.asking()
         self.running[step] = (changes, None)
+
+    def start(self, step, inside=None):
+        if step not in self.running:
+            self.call(step, inside)
         self.begin_try(step)
 
     def begin_try(self, step):
@@ -110,22 +117,29 @@ class Run:
 
     def try_again(self, step):
         self.end_try(step)
+        with self.running[step][0].waiting():
+            pass
         self.begin_try(step)
 
-    def finish(self, step):
+    def finish(self, step, returned=True):
         self.end_try(step)
         changes, _ = self.running.pop(step)
+        self.ended[step] = changes
         self.records[step] = [
             item.payload for item in changes.recorded_with(()) if item.evidence_type == STEP_CHANGES
         ]
+        if returned:
+            changes.ends()
 
     def reach(self, step, inside=None):
         """Skip ``step``, which finished before."""
-        changes = self.within(inside, lambda: changes_of_step("run-1"))
-        changes.asking()
+        if step not in self.running:
+            self.call(step, inside)
+        changes, _ = self.running.pop(step)
         changes.replay(
             ActivationEvidence.inline(STEP_CHANGES, record) for record in self.records[step]
         )
+        changes.ends()
 
     def next_worker(self, order):
         """What the run reads after another worker skipped its steps."""
@@ -168,6 +182,85 @@ def test_shared_script(script):
     for order in permutations(run.finished()):
         run.next_worker(order)
         assert run.state.to_dict() == script["values"]
+
+
+def spelled_out(value, held=None):
+    if isinstance(value, dict) and "$text" in value:
+        return "x" * value["$text"]
+    if isinstance(value, dict) and "$rows" in value:
+        first, last = value["$rows"]
+        return [{"id": n} for n in range(first, last + 1)]
+    if isinstance(value, dict) and "$held" in value:
+        return held[value["$held"]]
+    if isinstance(value, dict):
+        return {key: spelled_out(child, held) for key, child in value.items()}
+    return [spelled_out(child, held) for child in value] if isinstance(value, list) else value
+
+
+@pytest.mark.parametrize("case", RUNS, ids=[case["name"] for case in RUNS])
+def test_shared_run(case):
+    run = Run()
+    if "saved" in case:
+        saved = case["saved"]
+        run.saved = {
+            "workflow_state": json.dumps(saved["state"]),
+            THROUGH: json.dumps(saved["through"]),
+        }
+        run.lose_worker()
+    for step, record in case.get("records", {}).items():
+        run.records[step] = [json.dumps(record).encode()]
+        run.inside[step] = None
+    held = {}
+    for act in case["acts"]:
+        do, step = act["do"], act.get("step")
+        if do == "set":
+            value = held[act["held"]] if "held" in act else spelled_out(act["value"], held)
+            run.within(step, lambda act=act, value=value: run.state.set(act["key"], value))
+        elif do == "get":
+            value = run.within(step, lambda act=act: run.state.get(act["key"]))
+            for part in act.get("path", ()):
+                value = value[part]
+            held[act["as"]] = value
+        elif do == "put":
+            held[act["in"]][act["at"]] = spelled_out(act["value"])
+        elif do == "append":
+            held[act["in"]].append(spelled_out(act["value"]))
+        elif do == "insert":
+            held[act["in"]].insert(act["at"], spelled_out(act["value"], held))
+        elif do == "remove":
+            del held[act["in"]][act["at"]]
+        elif do == "pause":
+            run.pause()
+            through = json.loads(run.saved[THROUGH])
+            assert sorted(through.get("late", {})) == sorted(act["late"])
+            if "unless_set" in act:
+                assert sorted(through.get("late_unless_set", {})) == sorted(act["unless_set"])
+            held = {}
+        elif do == "lose_worker":
+            run.saved = {}
+            run.lose_worker()
+            held = {}
+        elif do in ("call", "start", "reach"):
+            getattr(run, do)(step, act.get("inside"))
+        elif do == "finish":
+            run.finish(step)
+            if "changes" in act:
+                records = [json.loads(record) for record in run.records[step]]
+                changes = [change for record in records for change in record["changes"]]
+                for change in changes:
+                    del change["at"]
+                    if "sha256" in change:
+                        change["sha256"] = len(change["sha256"]) == 64
+                assert changes == act["changes"]
+        else:
+            assert do == "try_again"
+            run.try_again(step)
+    for key, value in case["values"].items():
+        assert run.read(key) == spelled_out(value), key
+    assert [run.read(key) for key in case["absent"]] == ["nothing"] * len(case["absent"])
+    assert [run.read(key) for key in case["unreadable"]] == [LOST] * len(case["unreadable"])
+    if "through" in case:
+        assert run.entity._step_state.through() == case["through"]
 
 
 # A random run. Its steps are the branches of the workflow, which run beside each
@@ -336,3 +429,16 @@ def test_a_record_without_keys_changes_no_other_key_on_the_worker_that_wrote_it(
     run.reach("inner", "around")
     run.reach("beside")
     assert run.state.to_dict() == {"a": "a", "b": "b"}
+
+
+def test_a_change_isnt_taken_for_that_of_the_step_around_it():
+    """Two workers can give both the same time."""
+    run = Run()
+    run.start("outer")
+    run.within("outer", lambda: run.state.set("log", "outer"))
+    run.try_again("outer")
+    at = run.running["outer"][0]._latest.of("log").at
+    inner = {"cleared_at": None, "changes": [{"key": "log", "at": at, "value": "inner"}]}
+    run.records["inner"] = [json.dumps(inner).encode()]
+    run.reach("inner", "outer")
+    assert run.read("log") == "inner"
