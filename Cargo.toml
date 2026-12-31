@@ -70,4 +70,4 @@ string_slice = "deny"
 # Until the sdk-core release that hands recorded evidence back. Replace it with
 # that version before this is merged.
 [patch.crates-io]
-agnt5-sdk-core = { git = "https://github.com/agnt5dev/sdk-core", rev = "9c84f1a851075b4b5e15340326713a1ccd986d1f" }
+agnt5-sdk-core = { git = "https://github.com/agnt5dev/sdk-core", rev = "9ac92341141ea1d2f44c4a4f576a4c188297876d" }
