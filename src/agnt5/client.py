@@ -267,6 +267,33 @@ def _is_unavailable(error: httpx.HTTPStatusError) -> bool:
     return error.response.status_code == 503
 
 
+def _unavailable_result(run_id: str, response: httpx.Response) -> RunResponse[Any]:
+    """The result for a 503. A proxy can answer with a body of its own, so only
+    the error is read from it: nothing in it counts as the run's status or output."""
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        data = {}
+    error = data.get("error")
+    detail = error if isinstance(error, dict) else {"message": error}
+    metadata = data.get("metadata")
+    return parse_run_response(
+        {
+            "run_id": run_id,
+            "status_code": 500,
+            "status": "unknown",
+            "error": {
+                "code": str(detail.get("code") or data.get("error_code") or "SERVICE_UNAVAILABLE"),
+                "message": str(detail.get("message") or "Service unavailable"),
+                "details": detail.get("details"),
+            },
+            "metadata": metadata if isinstance(metadata, dict) else None,
+        }
+    )
+
+
 class Client:
     """Client for invoking AGNT5 components.
 
@@ -682,10 +709,10 @@ class Client:
     def get_result(self, run_id: str) -> RunResponse[Any]:
         """Get the result of a completed run.
 
-        During a brief server outage (HTTP 503), the result's status is
-        ``RunStatus.UNKNOWN``. ``is_error`` is true for it too, but it doesn't
-        mean the run failed: call again, or use ``wait_for_result``, which keeps
-        trying until its timeout.
+        Every HTTP 503, as in a brief server outage, returns the status
+        ``RunStatus.UNKNOWN``, whatever its body holds. ``is_error`` is true for
+        it too, but it doesn't mean the run failed: call again, or use
+        ``wait_for_result``, which keeps trying until its timeout.
 
         Args:
             run_id: The run ID returned from submit()
@@ -696,7 +723,7 @@ class Client:
 
         Raises:
             httpx.HTTPError: If the HTTP request fails, or the server answers
-                with an error that isn't JSON, as a proxy can during an outage
+                with an error other than 404 or 503 that isn't JSON
 
         Example:
             ```python
@@ -726,6 +753,9 @@ class Client:
 
     @staticmethod
     def _read_result(run_id: str, response: httpx.Response) -> RunResponse[Any]:
+        if response.status_code == 503:
+            return _unavailable_result(run_id, response)
+
         # Handle 404 - run not complete or not found
         if response.status_code == 404:
             try:
@@ -2688,10 +2718,10 @@ class AsyncClient:
     async def get_result(self, run_id: str) -> RunResponse[Any]:
         """Get the result of a completed run.
 
-        During a brief server outage (HTTP 503), the result's status is
-        ``RunStatus.UNKNOWN``. ``is_error`` is true for it too, but it doesn't
-        mean the run failed: call again, or use ``wait_for_result``, which keeps
-        trying until its timeout.
+        Every HTTP 503, as in a brief server outage, returns the status
+        ``RunStatus.UNKNOWN``, whatever its body holds. ``is_error`` is true for
+        it too, but it doesn't mean the run failed: call again, or use
+        ``wait_for_result``, which keeps trying until its timeout.
 
         Args:
             run_id: The run ID returned from submit()
@@ -2702,7 +2732,7 @@ class AsyncClient:
 
         Raises:
             httpx.HTTPError: If the HTTP request fails, or the server answers
-                with an error that isn't JSON, as a proxy can during an outage
+                with an error other than 404 or 503 that isn't JSON
         """
         return self._read_result(run_id, await self._fetch_result(run_id))
 
@@ -2721,6 +2751,9 @@ class AsyncClient:
 
     @staticmethod
     def _read_result(run_id: str, response: httpx.Response) -> RunResponse[Any]:
+        if response.status_code == 503:
+            return _unavailable_result(run_id, response)
+
         if response.status_code == 404:
             try:
                 error_data = response.json()
