@@ -18,7 +18,7 @@ from typing import (
     Tuple,
 )
 
-from ..exceptions import _fails_the_run
+from ..exceptions import WaitingForUserInputException, _fails_the_run
 from ..tool import tool_policy_decides
 
 
@@ -76,6 +76,9 @@ class ToolCallRun:
     duration_ms: int = 0
     #: The calls to child agents before this one that run beside it.
     children_before: List["ToolCallRun"] = field(default_factory=list)
+    #: The calls before this one, among those beside it, that may ask a person.
+    #: Set only if this one may too.
+    asking_before: List["ToolCallRun"] = field(default_factory=list)
     ended: asyncio.Event = field(default_factory=asyncio.Event)
 
     async def callback_turn(self) -> None:
@@ -97,6 +100,12 @@ class ToolCallRun:
         """Run the call and keep how it ended."""
         try:
             if self.start is not None and self.error is None:
+                # A person gets one question at a time. A call that asked beside
+                # another would only run to its question again.
+                for before in self.asking_before:
+                    await before.ended.wait()
+                    if isinstance(before.error, (WaitingForUserInputException, CallHeldBack)):
+                        raise CallHeldBack
                 if self.reservation is not None:
                     _reservation.set(self.reservation)
                 self.result = await self.start()
@@ -151,6 +160,16 @@ def _agent_can_overlap(agent: Any) -> bool:
             if tool._runs_in_order and nested.sandbox is None:
                 return False  # It works in the workspace of the agent calling it.
     return True
+
+
+def _may_ask(tool: Any) -> bool:
+    if tool is None or tool.wrapped_agent is None:
+        return tool is not None and tool._may_ask
+    return any(
+        nested_tool._may_ask
+        for agent in _agents_under(tool.wrapped_agent)
+        for nested_tool in agent.tools.values()
+    )
 
 
 def _sandboxes(tool: Any) -> Set[int]:
@@ -240,10 +259,14 @@ async def finished_calls(
         yield runs[0]
         return
     children: List[ToolCallRun] = []
+    asking: List[ToolCallRun] = []
     for run in runs:
         run.children_before = list(children)
         if run.tool is not None and run.tool.wrapped_agent is not None:
             children.append(run)
+        if _may_ask(run.tool):
+            run.asking_before = list(asking)
+            asking.append(run)
 
     slots = asyncio.Semaphore(limit or len(runs))
 
