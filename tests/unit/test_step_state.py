@@ -192,6 +192,87 @@ def test_a_steps_last_change_to_each_key_is_recorded(start):
     assert record["changes"][0]["at"] < record["changes"][1]["at"]
 
 
+def replaced_in_the_dict(state):
+    state.to_dict()["a"] = 2
+    state.to_dict()
+
+
+def added_and_removed_in_the_dict(state):
+    state.to_dict()["a"] = 2
+    del state.to_dict()["old"]
+    state.to_dict()
+
+
+def edited_in_the_dict_after_a_set(state):
+    whole = state.to_dict()
+    state.set("a", 1)
+    whole["a"] = 2
+
+
+def read_whole_in_a_step_inside(state):
+    state.to_dict()["a"] = 2
+    with changes_of_step("run-1").running():
+        state.to_dict()
+
+
+def set_in_a_step_inside(state):
+    state.to_dict()["a"] = 1
+    with changes_of_step("run-1").running():
+        state.set("a", 2)
+
+
+def cleared_after_an_edit_in_the_dict(state):
+    state.to_dict()["old"] = 1
+    state.clear()
+    state.to_dict()["a"] = 2
+
+
+@pytest.mark.parametrize(
+    ("edit", "left"),
+    [
+        (replaced_in_the_dict, {"old": 0, "a": 2}),
+        (added_and_removed_in_the_dict, {"a": 2}),
+        (edited_in_the_dict_after_a_set, {"old": 0, "a": 2}),
+        (read_whole_in_a_step_inside, {"old": 0, "a": 2}),
+        (set_in_a_step_inside, {"old": 0, "a": 2}),
+        (cleared_after_an_edit_in_the_dict, {"a": 2}),
+    ],
+)
+def test_edits_of_the_whole_dict_come_back(start, edit, left):
+    saved = {"state": {"old": 0}, "through": {}}
+    entity = start(saved)
+    changes = changes_of_step("run-1")
+    with changes.running():
+        edit(entity.state)
+    assert entity.state.to_dict() == left
+    [record] = recorded(changes)
+    entity = start(saved)
+    reach(record)
+    assert entity.state.to_dict() == left
+
+
+def test_reading_the_whole_dict_twice_records_nothing(start):
+    entity = start({"state": {"old": [1]}, "through": {}})
+    changes = changes_of_step("run-1")
+    with changes.running():
+        entity.state.to_dict()
+        entity.state.to_dict()
+    assert recorded(changes) == []
+
+
+def test_an_edit_of_the_whole_dict_is_recorded_by_one_of_two_steps(start):
+    entity = start({"state": {"old": 0}, "through": {}})
+    one, two = changes_of_step("run-1"), changes_of_step("run-1")
+    with one.running():
+        whole = entity.state.to_dict()
+        _running_step.set(None)
+        with two.running():
+            entity.state.to_dict()
+            whole["a"] = 2
+        _running_step.set(one)
+    assert len(recorded(one)) + len(recorded(two)) == 1
+
+
 def test_a_clear_is_recorded_with_what_followed_it(start):
     entity = start({"state": {"old": 1}, "through": {"at": 5}})
     changes = changes_of_step("run-1")

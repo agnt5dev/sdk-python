@@ -229,6 +229,8 @@ class StepStateLog:
         self._not_lost = set(self._saved.not_lost)
         # Changes recorded here without their value, by ``at``, and when.
         self._made_here: dict[int, int] = {}
+        # The running steps that were handed the whole state as a dict.
+        self._have_whole: set[StepChanges] = set()
 
     # What WorkflowState calls. The caller holds ``lock`` for a change, and has
     # already made it in the state itself.
@@ -271,7 +273,11 @@ class StepStateLog:
             for key in list(self._values):
                 self.read(key)
             for step in self._open_steps():
-                step._whole = (self._seq, dict(self._values))
+                # An earlier copy stays: what it doesn't match is still to be
+                # noted, when the step ends.
+                if step._whole is None:
+                    step._whole = dict(self._values)
+                    self._have_whole.add(step)
 
     def changed(self, key: Any, value: Any = _DELETED) -> None:
         self._touch(key, value)
@@ -284,6 +290,8 @@ class StepStateLog:
         self._seq += 1
         self._touched.update(dict.fromkeys(self._values, self._seq))
         self._values.clear()
+        for step in self._have_whole:
+            step._whole = {}
         self._unread.clear()
         self._lost.clear()
         self._not_lost.clear()
@@ -344,6 +352,12 @@ class StepStateLog:
     def _touch(self, key: Any, value: Any) -> None:
         self._seq += 1
         self._touched[key] = self._seq
+        for step in self._have_whole:
+            if step._whole is not None:
+                if key in self._values:
+                    step._whole[key] = self._values[key]
+                else:
+                    step._whole.pop(key, None)
         self._unread.discard(key)
         self._lost.discard(key)
         if self._all_lost:
@@ -451,7 +465,9 @@ class StepChanges:
         self._open = False
         self._latest = _Latest()
         self._reads: dict[Any, tuple[Any, bytes]] = {}
-        self._whole: tuple[int, dict[Any, Any]] | None = None
+        # The state as this step knows it, once it was handed out as a dict.
+        # Where the state differs, that dict was edited.
+        self._whole: dict[Any, Any] | None = None
         self._asked_at = 0
         # The changes as the last try left them, ready to be recorded.
         self._written: _Written | None = None
@@ -640,12 +656,13 @@ class StepChanges:
             self._note_edits()
             self._reads.clear()
             self._whole = None
+            log._have_whole.discard(self)
             self._written = _Written(self._latest) if self._latest else None
 
     def _note_edits(self) -> None:
         log = self._log
         steps = [self, *(step for step in self._enclosing() if step._open)]
-        values = log._values if self._reads or self._whole or self._latest else {}
+        values = log._values if self._reads or self._whole is not None or self._latest else {}
 
         def note(key: Any, value: Any) -> None:
             log._touch(key, value)
@@ -669,10 +686,10 @@ class StepChanges:
                 note(key, change.value)
         if self._whole is not None:
             # The dict itself was handed out, so keys can come and go unseen.
-            since, whole = self._whole
+            whole = self._whole
             for key in [*values, *(key for key in whole if key not in values)]:
                 value = values.get(key, _DELETED)
-                if value is not whole.get(key, _DELETED) and not log._touched_since(key, since):
+                if value is not whole.get(key, _DELETED):
                     note(key, value)
 
 
