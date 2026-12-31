@@ -1301,6 +1301,9 @@ class _RecordedError(AGNT5Error):
         self.error_type = error_type
         # What _account_failure said of it.
         self.account = account or {}
+        # Whether it was a task group's error that held a read of lost state.
+        # Only its message is recorded, which doesn't say.
+        self.reads_lost_state = False
 
 
 def _account_failure(error: BaseException) -> dict[str, Any]:
@@ -1380,6 +1383,8 @@ def _reads_lost_state(error: BaseException) -> bool:
     error that holds one."""
     if isinstance(error, BaseExceptionGroup):
         return any(_reads_lost_state(each) for each in error.exceptions)
+    if isinstance(error, _RecordedError):
+        return error.reads_lost_state
     return isinstance(error, _LostStateValueError)
 
 

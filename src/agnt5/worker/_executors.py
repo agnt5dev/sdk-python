@@ -19,7 +19,7 @@ from .._serialization import deserialize, serialize
 from .._step_numbers import STEP_NUMBERING
 from .._step_state import THROUGH, log_for_dispatch, stop_using_log, use_log
 from .._telemetry import setup_module_logger
-from ..exceptions import _ApprovalPending, _failure_code, _LostStateValueError
+from ..exceptions import _ApprovalPending, _failure_code, _reads_lost_state
 from ..progress import discard_execution as discard_progress_execution
 from ..state import forget_instance_state
 from ._memory import record_worker_memory
@@ -449,7 +449,7 @@ def _run_failure_metadata(error: BaseException) -> dict[str, str]:
         if current is None or id(current) in seen:
             continue
         seen.add(id(current))
-        if isinstance(current, _LostStateValueError):
+        if _reads_lost_state(current):
             return {"workerless_retryable": "false"}
         # A step, a task group or the handler can wrap it. An error the
         # handler raised after it caught this one is its own.

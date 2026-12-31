@@ -40,6 +40,7 @@ from .exceptions import (
     _fails_the_run,
     _failure_code,
     _is_checkpoint_failure,
+    _LostStateValueError,
     _mark_checkpoint_failure,
     _ModelInputError,
     _reads_lost_state,
@@ -2585,6 +2586,8 @@ def failure_error_data(error: BaseException) -> dict[str, Any]:
         data.update(error.error_data())
     if account := _account_failure(error):
         data["account"] = account
+    if not isinstance(error, _LostStateValueError) and _reads_lost_state(error):
+        data["reads_lost_state"] = True
     return data
 
 
@@ -2771,11 +2774,13 @@ def _recorded_failure(decision: ActivationDecision, error_code: str) -> _Recorde
         )
         return None
     account = data.get("account")
-    return _RecordedError(
+    recorded = _RecordedError(
         data["message"],
         error_type=str(data.get("type") or ""),
         account=account if isinstance(account, dict) else None,
     )
+    recorded.reads_lost_state = data.get("reads_lost_state") is True
+    return recorded
 
 
 # What a replay needs to raise AGNT5's own errors again as they were. A user's

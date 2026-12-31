@@ -779,6 +779,28 @@ async def test_a_run_that_reads_a_lost_value_isnt_tried_again(base, journal, whe
     assert len(handler_reads) <= 1
 
 
+@pytest.mark.parametrize("read", [in_a_step, in_a_task_group])
+async def test_a_step_that_failed_on_a_lost_value_still_ends_the_run_on_the_next_worker(
+    base, journal, read
+):
+    """The worker is lost after the step's failure is recorded, and before the run's."""
+    fail = dies_once()
+
+    async def where(ctx):
+        try:
+            await ctx.step("read", lambda: read(ctx))
+        except Exception:
+            fail()
+            raise
+
+    handler = reads_lost(where)
+    runtime = Runtime()
+    await lose_worker(runtime, base, handler)
+    await lose_worker(runtime, base, handler)
+    _, tried_again = failure(await dispatch(runtime, base, handler), journal)
+    assert not tried_again
+
+
 async def test_a_run_that_handles_a_lost_value_goes_on(base, journal):
     async def where(ctx):
         try:
