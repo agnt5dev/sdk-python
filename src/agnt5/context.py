@@ -613,6 +613,7 @@ class Context:
                 run_id=self._run_id,
                 base_metadata=trace_base or None,
                 defer_lifecycle=defer_lifecycle,
+                execution=self._progress_execution,
             )
             if self._worker is not None:
                 self._emitter.set_worker(self._worker)
