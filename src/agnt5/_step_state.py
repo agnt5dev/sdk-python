@@ -379,6 +379,29 @@ class StepStateLog:
         self._put(key, _UNKNOWN if self._saved.lacks(key) else _DELETED)
         return _UNKNOWN
 
+    def _made_after_all(self, kept: _Change) -> None:
+        """Give ``kept``, and what followed it, a later ``at``.
+
+        Another worker's clock was ahead, so a recorded change that lost to
+        ``kept`` has the later ``at``. The next worker only has the records to
+        go by, and would choose the other one.
+
+        What followed ``kept`` moves with it, in the same order, or it would
+        come before ``kept`` there. Only a change that still decides what a key
+        holds moves: a replaced one would come back. And only while a step that
+        records it still runs. So a value that a step set after a kept clear is
+        gone on the next worker if that step has finished by now: its record is
+        written. That takes two workers whose clocks disagree, and is left so.
+        """
+        latest = self._latest
+        deciding = [*latest.by_key.values(), *([latest.every] if latest.every else [])]
+        for change in sorted(deciding, key=lambda change: change.seq):
+            step = change.step
+            while step is not None and not step._open:
+                step = step._outer
+            if step is not None and change.seq >= kept.seq:
+                change.at = self._next_at()
+
     def _touched_since(self, key: Any, seq: int) -> bool:
         return self._touched.get(key, 0) > seq
 
@@ -595,24 +618,11 @@ class StepChanges:
                 step = step._outer
             if by._open and known.seq > self._asked_at:
                 if known.at <= change.at:
-                    by._made_after_all(known)
+                    self._log._made_after_all(known)
                 return False
             if by in self._enclosing():
                 return True
         return change.at >= known.at
-
-    def _made_after_all(self, change: _Change) -> None:
-        """Give this step's ``change``, and those that followed it, a later ``at``.
-
-        Another worker's clock was ahead, so a recorded change that lost to
-        this one has the later ``at``. The next worker only has the two
-        records to go by, and would choose the other one.
-        """
-        latest = self._latest
-        own = [*latest.by_key.values(), *([latest.every] if latest.every else [])]
-        for each in sorted(own, key=lambda each: each.seq):
-            if each.step is self and each.seq >= change.seq:
-                each.at = self._log._next_at()
 
     def _enclosing(self) -> list[StepChanges]:
         steps = []

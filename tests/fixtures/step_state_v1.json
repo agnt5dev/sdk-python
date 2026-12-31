@@ -3,8 +3,9 @@
     "Shared by the Python and TypeScript SDKs: what a run's state is after it skips finished steps.",
     "saved: the pause the run goes on from. state is its workflow_state and through its workflow_state_through. A missing saved means no pause, and a missing through means that an SDK without it saved the state.",
     "records: the workflow_state_changes_v1 item of each finished step, in the order the run reaches them. The steps ran side by side, none inside another.",
-    "running: changes that a step made on this worker, now, before the run reaches the records. step says which one: beside is a step that still runs beside the finished ones, and around is the step that the finished ones are inside. Its at is the worker's clock in microseconds, so it is later than 10 and earlier than 4503599627370496. With when asking it is made after the worker asked the runtime about the first record's step, and before the answer. An entry with clear clears the state.",
-    "next_worker: true means that the beside step then ends and the worker is lost. The next worker reaches the records and the beside step's own record, in either order, and every key holds the same as before.",
+    "running: changes that a step made on this worker, now, before the run reaches the records. step says which one: beside is a step that still runs beside the finished ones, and around is the step that the finished ones are inside. other is a second step, which runs beside the beside step and the finished ones. The changes are made in the order they are listed. Its at is the worker's clock in microseconds, so it is later than 10 and earlier than 4503599627370496. With when asking it is made after the worker asked the runtime about the first record's step, and before the answer. An entry with clear clears the state.",
+    "other_finished: true means that the other step ends after its last change and before the runtime answers, so its record is written by then. Without it the other step still runs when the answer comes.",
+    "next_worker: true means that the beside step, and the other step if it still runs, then end and the worker is lost. The next worker reaches the records and the own records of those steps, in any order, and every key holds the same as before.",
     "values, absent, unreadable: what the keys hold then. Reading an unreadable key raises StateLoadError. An absent one reads as if it was never set.",
     "through: what the next pause saves beside the state. Missing where it holds the worker's clock."
   ],
@@ -205,6 +206,39 @@
       "records": [{"cleared_at": 4503599627370496, "changes": [{"key": "own", "at": 4503599627370497, "value": 1}]}],
       "next_worker": true,
       "values": {"k": "running", "own": 1}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "a second running step's later value stays when a value before it is kept",
+      "running": [
+        {"step": "beside", "when": "asking", "key": "k", "value": "running"},
+        {"step": "beside", "when": "asking", "key": "a", "value": "beside"},
+        {"step": "other", "when": "asking", "key": "a", "value": "other"}
+      ],
+      "records": [{"cleared_at": null, "changes": [{"key": "k", "at": 4503599627370496, "value": "recorded"}]}],
+      "next_worker": true,
+      "values": {"k": "running", "a": "other"}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "a second step's later value stays when a value before it is kept, though that step has finished",
+      "running": [
+        {"step": "beside", "when": "asking", "key": "k", "value": "running"},
+        {"step": "beside", "when": "asking", "key": "a", "value": "beside"},
+        {"step": "other", "when": "asking", "key": "a", "value": "other"}
+      ],
+      "other_finished": true,
+      "records": [{"cleared_at": null, "changes": [{"key": "k", "at": 4503599627370496, "value": "recorded"}]}],
+      "next_worker": true,
+      "values": {"k": "running", "a": "other"}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "a second running step's value stays when a clear before it is kept",
+      "running": [
+        {"step": "beside", "when": "asking", "clear": true},
+        {"step": "other", "when": "asking", "key": "a", "value": "other"}
+      ],
+      "records": [{"cleared_at": null, "changes": [{"key": "k", "at": 4503599627370496, "value": "recorded"}]}],
+      "next_worker": true,
+      "values": {"a": "other"}, "absent": ["k"], "unreadable": []
     }
   ]
 }

@@ -1,7 +1,7 @@
 """How recorded step changes become state again, without a run around them."""
 
 import json
-from contextlib import nullcontext
+from itertools import permutations
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -92,41 +92,87 @@ def check(entity, case):
 def test_shared_case(start, case):
     entity = start(case.get("saved"))
     running = case.get("running", ())
-    beside, around = changes_of_step("run-1"), changes_of_step("run-1")
-    inside = any(change["step"] == "around" for change in running)
+    steps = {name: changes_of_step("run-1") for name in ("beside", "other", "around")}
+    trying = {
+        name: step.running()
+        for name, step in steps.items()
+        if any(change["step"] == name for change in running)
+    }
 
-    def make(step, when=None):
-        """Make the running steps' changes, as if in that step."""
-        outer = _running_step.set(step)
+    def make(when=None):
+        """Make the running steps' changes, each as if in its own step."""
+        outer = _running_step.get()
         for change in running:
-            if (change["step"] == "around", change.get("when")) == (step is around, when):
-                if change.get("clear"):
-                    entity.state.clear()
-                else:
-                    entity.state.set(change["key"], change["value"])
-        _running_step.reset(outer)
+            if change.get("when") != when:
+                continue
+            _running_step.set(steps[change["step"]])
+            if change.get("clear"):
+                entity.state.clear()
+            else:
+                entity.state.set(change["key"], change["value"])
+        _running_step.set(outer)
 
-    with beside.running():
-        make(beside)
-        # Both run at once: what is reached next isn't inside ``beside``.
-        outer = _running_step.set(None)
-        with around.running() if inside else nullcontext():
-            make(around)
-            for number, record in enumerate(case["records"]):
-                reach(record, asked=lambda: make(beside, "asking") if number == 0 else None)
-        _running_step.reset(outer)
+    def end(name):
+        outer = _running_step.get()
+        _running_step.set(steps[name])
+        trying.pop(name).__exit__(None, None, None)
+        _running_step.set(outer)
+
+    def while_asked():
+        make("asking")
+        if case.get("other_finished"):
+            end("other")
+
+    for step in trying.values():
+        step.__enter__()
+        # They run at once: none is inside another.
+        _running_step.set(None)
+    make()
+    _running_step.set(steps["around"] if "around" in trying else None)
+    for number, record in enumerate(case["records"]):
+        reach(record, asked=while_asked if number == 0 else lambda: None)
+    _running_step.set(None)
+    ran = [name for name in ("beside", "other") if name in trying or case.get(f"{name}_finished")]
+    for name in list(trying):
+        end(name)
     check(entity, case)
     if "through" in case:
         assert entity._step_state.through() == case["through"]
     if case.get("next_worker"):
-        for records in (
-            [*case["records"], *recorded(beside)],
-            [*recorded(beside), *case["records"]],
-        ):
+        own = [record for name in ran for record in recorded(steps[name])]
+        assert len(own) == len(ran)
+        for records in permutations([*case["records"], *own]):
             entity = start(case.get("saved"))
             for record in records:
                 reach(record)
             check(entity, case)
+
+
+def test_a_finished_inner_steps_value_stays_when_a_clear_before_it_is_kept(start):
+    """The step around it still runs, and records the inner step's value too."""
+    record = {"cleared_at": None, "changes": [{"key": "k", "at": 1 << 52, "value": "recorded"}]}
+    entity = start()
+    outer = changes_of_step("run-1")
+
+    def while_asked():
+        before = _running_step.get()
+        _running_step.set(outer)
+        entity.state.clear()
+        with changes_of_step("run-1").running():
+            entity.state.set("a", "inner")
+        _running_step.set(before)
+
+    with outer.running():
+        _running_step.set(None)
+        reach(record, asked=while_asked)
+        _running_step.set(outer)
+    assert entity.state.to_dict() == {"a": "inner"}
+    [own] = recorded(outer)
+    for records in permutations([record, own]):
+        entity = start()
+        for each in records:
+            reach(each)
+        assert entity.state.to_dict() == {"a": "inner"}
 
 
 def test_a_steps_last_change_to_each_key_is_recorded(start):
