@@ -1116,6 +1116,52 @@ async def test_a_tools_read_of_a_lost_value_isnt_given_to_the_model(
     assert len(model.replies) == 1, "the model was asked again, without the value"
 
 
+@pytest.mark.parametrize("in_step", [False, True])
+@pytest.mark.parametrize("change", ["append", "set"])
+async def test_reading_a_stream_again_doesnt_repeat_or_undo_what_followed_it(
+    base, journal, monkeypatch, in_step, change
+):
+    """The code that reads a stream runs again when the recorded call is
+    skipped. The callback ran after it, so its changes come after it again."""
+    streaming_provider(monkeypatch, "one", "two")
+
+    def note(ctx, what):
+        if change == "set":
+            ctx.state.set("notes", what)
+        else:
+            ctx.state.get("notes").append(what)
+
+    seen = []
+
+    def handler_on(lost):
+        async def handler(ctx):
+            async def read():
+                ctx.state.set("notes", [])
+                agent = Agent(
+                    name="writer",
+                    model="openai/gpt-4o-mini",
+                    instructions="Write.",
+                    after_model_callback=lambda _ctx, _request, _response: note(ctx, "called"),
+                )
+                async for event in agent.stream("Count", context=ctx):
+                    if event.event_type == "lm.content_block.completed":
+                        seen.append(event)
+                        note(ctx, "read")
+                if lost:
+                    raise Killed
+
+            await (ctx.step("read", read) if in_step else read())
+            return ctx.state.get("notes")
+
+        return handler
+
+    runtime = Runtime()
+    await lose_worker(runtime, base, handler_on(True))
+    finished = await dispatch(runtime, base, handler_on(False))
+    assert len(seen) == 2, "the stream wasn't read on both workers"
+    assert output(finished, journal) == ("called" if change == "set" else ["read", "called"])
+
+
 @pytest.mark.parametrize("streamed", [True, False])
 async def test_what_a_model_callback_changes_comes_back(base, journal, monkeypatch, streamed):
     ship = dies_once()

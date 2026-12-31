@@ -824,9 +824,8 @@ class LMClient(LanguageModel):
             if changes is not None:
                 changes.asking()
             decision = await activation_client.begin(activation_request)
-            if changes is not None and decision.kind in (
-                ActivationDecisionKind.REPLAY,
-                ActivationDecisionKind.UNKNOWN_OUTCOME,
+            if (
+                changes is not None and decision.kind is ActivationDecisionKind.UNKNOWN_OUTCOME
             ):
                 changes.replay(decision.replay_evidence)
         except BaseException:
@@ -880,6 +879,12 @@ class LMClient(LanguageModel):
                 parent_correlation_id=parent_correlation_id,
                 replayed=True,
             )
+            if changes is not None:
+                # Only now, as the after-model callback made them once the
+                # content was read. The code that reads the stream has just run
+                # again, and what it changed came before them.
+                changes.asking()
+                changes.replay(decision.replay_evidence)
             yield completed_event
             return
         if decision.kind is not ActivationDecisionKind.EXECUTE:
