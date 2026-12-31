@@ -1131,3 +1131,41 @@ async def test_a_step_the_runtime_had_recorded_keeps_that_records_changes(base, 
 
     fresh = {**base, "activation_writes_v1": "true", "activations_recorded": "none"}
     assert output(await dispatch(Decided(), fresh, handler), journal) == ["first", "first"]
+
+
+async def test_a_kept_value_is_the_same_on_a_third_worker(base, journal):
+    """Step B finished on a worker whose clock was ahead of the next one's."""
+    ship = dies_once()
+
+    class Slow(Runtime):
+        """Takes a moment to say what B recorded."""
+
+        async def begin(self, request):
+            decision = await super().begin(request)
+            if request.stable_key.endswith("b") and decision.replay_output is not None:
+                await asyncio.sleep(0.05)
+            return decision
+
+    async def handler(ctx):
+        async def a():
+            await asyncio.sleep(0.02)
+            ctx.state.set("k", "from a")
+            # Still running when the runtime says what B recorded.
+            await asyncio.sleep(0.1)
+
+        await asyncio.gather(
+            ctx.step("a", a, key="a"), ctx.step("b", lambda: ctx.state.set("k", "from b"), key="b")
+        )
+        second = ctx.state.get("k")
+        await ctx.step("ship", ship)
+        return [second, ctx.state.get("k")]
+
+    runtime = Slow()
+    ahead = b'{"cleared_at":null,"changes":[{"key":"k","at":%d,"value":"from b"}]}' % 2**52
+    runtime.completed["step:b:b"] = (
+        serialize(None),
+        (ActivationEvidence.inline("workflow_state_changes_v1", ahead),),
+    )
+    runtime.attempts["step:b:b"] = 1
+    await lose_worker(runtime, base, handler)
+    assert output(await dispatch(runtime, base, handler), journal) == ["from a", "from a"]

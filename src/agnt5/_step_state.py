@@ -594,10 +594,25 @@ class StepChanges:
                     return True
                 step = step._outer
             if by._open and known.seq > self._asked_at:
+                if known.at <= change.at:
+                    by._made_after_all(known)
                 return False
             if by in self._enclosing():
                 return True
         return change.at >= known.at
+
+    def _made_after_all(self, change: _Change) -> None:
+        """Give this step's ``change``, and those that followed it, a later ``at``.
+
+        Another worker's clock was ahead, so a recorded change that lost to
+        this one has the later ``at``. The next worker only has the two
+        records to go by, and would choose the other one.
+        """
+        latest = self._latest
+        own = [*latest.by_key.values(), *([latest.every] if latest.every else [])]
+        for each in sorted(own, key=lambda each: each.seq):
+            if each.step is self and each.seq >= change.seq:
+                each.at = self._log._next_at()
 
     def _enclosing(self) -> list[StepChanges]:
         steps = []

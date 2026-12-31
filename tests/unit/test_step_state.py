@@ -1,7 +1,7 @@
 """How recorded step changes become state again, without a run around them."""
 
 import json
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -62,10 +62,11 @@ def start():
         stop_using_log(token)
 
 
-def reach(record):
+def reach(record, asked=lambda: None):
     payload = record if isinstance(record, bytes) else json.dumps(record).encode()
     changes = changes_of_step("run-1")
     changes.asking()
+    asked()
     changes.replay([ActivationEvidence.inline(STEP_CHANGES, payload)])
 
 
@@ -76,27 +77,7 @@ def recorded(changes, room_used=0):
     return [json.loads(item.payload) for item in sent if item.evidence_type == STEP_CHANGES]
 
 
-@pytest.mark.parametrize("case", FIXTURES, ids=[case["name"] for case in FIXTURES])
-def test_shared_case(start, case):
-    entity = start(case.get("saved"))
-    beside, around = changes_of_step("run-1"), changes_of_step("run-1")
-
-    @contextmanager
-    def still_running(step):
-        """Both run until the end; what is reached inside ``around`` is in it."""
-        with step.running():
-            for change in case.get("running", ()):
-                if change["step"] == ("beside" if step is beside else "around"):
-                    entity.state.set(change["key"], change["value"])
-            yield
-
-    with still_running(beside):
-        outside = _running_step.set(None)
-        inside = {change["step"] for change in case.get("running", ())} == {"around"}
-        with still_running(around) if inside else nullcontext():
-            for record in case["records"]:
-                reach(record)
-        _running_step.reset(outside)
+def check(entity, case):
     unset = object()
     for key, value in case["values"].items():
         assert entity.state.get(key, unset) == value, key
@@ -105,8 +86,47 @@ def test_shared_case(start, case):
     for key in case["unreadable"]:
         with pytest.raises(StateLoadError, match="lost"):
             entity.state.get(key)
+
+
+@pytest.mark.parametrize("case", FIXTURES, ids=[case["name"] for case in FIXTURES])
+def test_shared_case(start, case):
+    entity = start(case.get("saved"))
+    running = case.get("running", ())
+    beside, around = changes_of_step("run-1"), changes_of_step("run-1")
+    inside = any(change["step"] == "around" for change in running)
+
+    def make(step, when=None):
+        """Make the running steps' changes, as if in that step."""
+        outer = _running_step.set(step)
+        for change in running:
+            if (change["step"] == "around", change.get("when")) == (step is around, when):
+                if change.get("clear"):
+                    entity.state.clear()
+                else:
+                    entity.state.set(change["key"], change["value"])
+        _running_step.reset(outer)
+
+    with beside.running():
+        make(beside)
+        # Both run at once: what is reached next isn't inside ``beside``.
+        outer = _running_step.set(None)
+        with around.running() if inside else nullcontext():
+            make(around)
+            for number, record in enumerate(case["records"]):
+                reach(record, asked=lambda: make(beside, "asking") if number == 0 else None)
+        _running_step.reset(outer)
+    check(entity, case)
     if "through" in case:
         assert entity._step_state.through() == case["through"]
+    if case.get("next_worker"):
+        for records in (
+            [*case["records"], *recorded(beside)],
+            [*recorded(beside), *case["records"]],
+        ):
+            entity = start(case.get("saved"))
+            for record in records:
+                reach(record)
+            check(entity, case)
 
 
 def test_a_steps_last_change_to_each_key_is_recorded(start):
