@@ -22,6 +22,7 @@ from .._telemetry import (
 )
 from ..exceptions import AutoDiscoveryError, _failure_code
 from ..function import FunctionRegistry
+from ..progress import Execution
 from ..progress import begin_execution as begin_progress_execution
 from ..progress import discard_execution as discard_progress_execution
 from ..progress import end_execution_scope as end_progress_execution_scope
@@ -35,7 +36,7 @@ from ..scorer import (
 )
 from ..state import forget_instance_state, keep_pending_reads
 from ._discovery import discover_source_paths, discovery_candidates, import_candidates
-from ._executors import ExecutorMixin
+from ._executors import _RUN_CANCELLED, ExecutorMixin, _pull_terminal_response
 from ._prompt_executor import (
     PROMPT_EXECUTOR_COMPONENT_NAME,
     PROMPT_EXECUTOR_INPUT_SCHEMA,
@@ -53,6 +54,30 @@ _BUILTIN_COMPONENT_SOURCE = "agnt5_builtin"
 def _run_id_of(invocation_id: str) -> str:
     """Run id for an invocation id, dropping any ``:suffix``."""
     return invocation_id.split(":", 1)[0]
+
+
+class _Attempt:
+    """A dispatch of a run that is executing on this worker."""
+
+    def __init__(self, task: asyncio.Task | None, lease_id: str, execution: Execution) -> None:
+        self.task = task
+        self.lease_id = lease_id
+        self.execution = execution
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        """Stop its handler. Once only: a repeated cancel would interrupt the
+        cleanup that the first one started."""
+        if self.task is None or self.task.done() or self._cancelled:
+            return
+        self._cancelled = True
+        self.task.cancel()
+
+
+def _replaced_response(request: Any) -> Any:
+    """What an attempt answers once another holds its run: sdk-core sends the
+    runtime nothing for ``run.cancelled``."""
+    return _pull_terminal_response(request, success=False, event_type=_RUN_CANCELLED)
 
 
 def _set_positive_int_env(name: str, value: int | None) -> None:
@@ -359,14 +384,12 @@ class Worker(ExecutorMixin):
         # Populated when ChatBot instances are passed in the agents list
         self._chatbots: dict[str, Any] = {}
 
-        # In-flight invocation tasks keyed by run_id, for cooperative
-        # cancellation. Populated/cleared by the tracked-invocation wrapper on
-        # the event loop thread; read on the same thread via _on_cancel's
-        # call_soon_threadsafe callback.
-        self._inflight: dict[str, asyncio.Task] = {}
-        # Runs whose in-flight task was already cancelled. A repeated cancel
-        # must not cancel the task again while its cleanup is still running.
-        self._cancel_requested: set[str] = set()
+        # In-flight attempts keyed by run_id, for cooperative cancellation. A
+        # run can have several: its parts under one lease, or an attempt that
+        # lost its lease and the one that replaced it. Populated/cleared by the
+        # tracked-invocation wrapper on the event loop thread; read on the same
+        # thread via _on_cancel's call_soon_threadsafe callback.
+        self._inflight: dict[str, list[_Attempt]] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
 
         # Create entity state adapter with canonical project identity. The Rust
@@ -991,47 +1014,62 @@ class Worker(ExecutorMixin):
             """
             with run_scope(_run_id_of(request.invocation_id)):
                 coro = resolve_coro(request)
-            return self._track_invocation(request.invocation_id, coro)
+            return self._track_invocation(request.invocation_id, coro, request)
 
         return handle_message
 
-    def _track_invocation(self, invocation_id: str, coro: Any) -> Any:
+    def _track_invocation(self, invocation_id: str, coro: Any, request: Any = None) -> Any:
         """Wrap a handler coroutine so its task self-registers by run_id."""
         run_id = _run_id_of(invocation_id)
+        lease_id = (getattr(request, "metadata", None) or {}).get("lease_id") or ""
 
         async def _tracked():
-            task = asyncio.current_task()
-            if task is not None:
-                self._inflight[run_id] = task
-                self._cancel_requested.discard(run_id)
             # ctx.progress reports of this dispatch share one reporter, which
             # closes when it ends; a retry of the run gets a new one.
             execution, execution_token = begin_progress_execution()
+            attempts = self._inflight.setdefault(run_id, [])
+            for earlier in attempts:
+                # The runtime hands a run out under a new lease only once the
+                # old one is lost, so an attempt still here under another lease
+                # is over. Dispatches under one lease are parts of one attempt.
+                if lease_id and earlier.lease_id and earlier.lease_id != lease_id:
+                    earlier.execution.replaced = True
+                    discard_progress_execution(earlier.execution)
+                    earlier.cancel()
+            attempt = _Attempt(asyncio.current_task(), lease_id, execution)
+            attempts.append(attempt)
             try:
                 # Binds run_id for every log record emitted while the handler
                 # runs, so SDK-internal lines are attributable to the run and
                 # not only the ones that happen to print the id (AGNT5-1070).
                 with run_scope(run_id):
                     result = await coro
+                    if execution.replaced:
+                        return _replaced_response(request)
                     # A pull run's terminal rides in the response: write the
                     # run's last ctx.progress report, and keep its reads of
                     # durable state, before handing it back.
                     await finish_progress_execution(execution)
                     await keep_pending_reads(invocation_id)
                     return result
-            except BaseException:
+            except BaseException as error:
                 discard_progress_execution(execution)
+                if execution.replaced and isinstance(error, (Exception, asyncio.CancelledError)):
+                    # However it ended, that is no failure of the run.
+                    return _replaced_response(request)
                 raise
             finally:
-                end_progress_execution_scope(execution_token)
                 forget_instance_state(invocation_id)
-                self._inflight.pop(run_id, None)
-                self._cancel_requested.discard(run_id)
+                end_progress_execution_scope(execution_token)
+                # Only its own entry: a newer attempt may still be running.
+                attempts.remove(attempt)
+                if not attempts:
+                    self._inflight.pop(run_id, None)
 
         return _tracked()
 
     def _on_cancel(self, run_id: str) -> None:
-        """Cancel the in-flight invocation for run_id (called from Rust).
+        """Cancel the in-flight attempts of run_id (called from Rust).
 
         Invoked on a non-loop thread holding the GIL, so schedule the actual
         cancel onto the event loop thread where the task lives.
@@ -1041,11 +1079,8 @@ class Worker(ExecutorMixin):
             return
 
         def _do_cancel() -> None:
-            task = self._inflight.get(run_id)
-            if task is None or task.done() or run_id in self._cancel_requested:
-                return
-            self._cancel_requested.add(run_id)
-            task.cancel()
+            for attempt in self._inflight.get(run_id, ()):
+                attempt.cancel()
 
         try:
             loop.call_soon_threadsafe(_do_cancel)
