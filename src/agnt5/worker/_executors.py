@@ -295,10 +295,10 @@ def _pausable_tool_context(executor: Any, tool: Any, input_dict: dict, request: 
 
     A tool that needs a person's approval pauses the run and is dispatched
     again once they answer, as a workflow is. The resumed dispatch carries the
-    answer and the steps recorded before the pause in its metadata; loading
-    them here lets the second run read the answer instead of asking again.
+    answer, the state and the steps recorded before the pause in its metadata;
+    loading them here lets the second run read the answer instead of asking again.
     """
-    from ..workflow import WorkflowContext, WorkflowEntity
+    from ..workflow import WorkflowContext, WorkflowEntity, WorkflowState
 
     metadata = _workflow_dispatch_metadata(request)
     session_id, user_id = _resolve_session_user_ids(request, input_dict)
@@ -318,6 +318,8 @@ def _pausable_tool_context(executor: Any, tool: Any, input_dict: dict, request: 
         entity._completed_steps = completed_steps
     if step_events:
         entity._step_events = step_events
+    if metadata.get("workflow_state"):
+        entity._state = WorkflowState(_parse_workflow_state(metadata["workflow_state"]), entity)
 
     if "user_response" in metadata:
         try:
@@ -2084,7 +2086,7 @@ class ExecutorMixin:
             # Parse replay data from request metadata for crash recovery
             completed_steps = {}
             step_events = []
-            initial_state = {}
+            initial_state = None
             user_response = None
             resumed_workflow_correlation_id = None
             resumed_step_correlation_id = None
@@ -2171,7 +2173,8 @@ class ExecutorMixin:
                 if resumed_step_name:
                     workflow_entity._resumed_step_name = resumed_step_name
 
-            if initial_state:
+            # An empty state counts: the next pause has to save it again.
+            if initial_state is not None:
                 state_adapter = _get_state_adapter()
                 if hasattr(state_adapter, "_standalone_states"):
                     state_adapter._standalone_states[workflow_entity._state_key] = initial_state
