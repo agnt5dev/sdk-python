@@ -1068,9 +1068,18 @@ async def test_a_conversation_kept_in_a_step_comes_back(base, journal, monkeypat
 
 
 @pytest.mark.parametrize("read", [None, in_a_task_group, raised_from])
-async def test_a_tools_read_of_a_lost_value_isnt_given_to_the_model(base, journal, read):
+@pytest.mark.parametrize("lost_again", [None, "outside a step", "in a step"])
+async def test_a_tools_read_of_a_lost_value_isnt_given_to_the_model(
+    base, journal, read, lost_again
+):
+    """``lost_again``: the worker is lost too between the tool's failure and the
+    run's, with the agent running outside a step or in one."""
+    fail = dies_once()
     call = {"id": "call-1", "name": "read_doc", "arguments": "{}"}
-    model = Scripted(GenerateResponse(text="", tool_calls=[call]), GenerateResponse(text="fine"))
+    asks = GenerateResponse(text="", tool_calls=[call])
+    # This model's calls aren't recorded, so an agent that runs again asks again.
+    asked = [asks, asks] if lost_again == "outside a step" else [asks]
+    model = Scripted(*asked, GenerateResponse(text="fine"))
 
     async def where(ctx):
         @tool
@@ -1086,11 +1095,22 @@ async def test_a_tools_read_of_a_lost_value_isnt_given_to_the_model(base, journa
             # With a callback a model without streamed tool calls is asked whole.
             after_model_callback=lambda _ctx, _request, _response: None,
         )
-        return (await agent.run("Read it", context=ctx)).output
+
+        async def ask():
+            return (await agent.run("Read it", context=ctx)).output
+
+        try:
+            return await (ctx.step("ask", ask) if lost_again == "in a step" else ask())
+        except Exception:
+            if lost_again:
+                fail()
+            raise
 
     handler = reads_lost(where)
     runtime = Runtime()
     await lose_worker(runtime, base, handler)
+    if lost_again:
+        await lose_worker(runtime, base, handler)
     _, tried_again = failure(await dispatch(runtime, base, handler), journal)
     assert not tried_again
     assert len(model.replies) == 1, "the model was asked again, without the value"

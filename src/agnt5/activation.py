@@ -40,7 +40,6 @@ from .exceptions import (
     _fails_the_run,
     _failure_code,
     _is_checkpoint_failure,
-    _LostStateValueError,
     _mark_checkpoint_failure,
     _ModelInputError,
     _reads_lost_state,
@@ -2572,7 +2571,7 @@ def failure_error_data(error: BaseException) -> dict[str, Any]:
     if isinstance(error, _RunFailedEarlierError):
         # A replay of a call this error failed in turn: keep the first error
         # and its record, not this replay of it.
-        return {
+        earlier: dict[str, Any] = {
             "message": error.cause,
             "type": error.error_type,
             "first_recorded_in": {
@@ -2581,12 +2580,15 @@ def failure_error_data(error: BaseException) -> dict[str, Any]:
                 "attempt": error.attempt,
             },
         }
+        if _reads_lost_state(error):
+            earlier["reads_lost_state"] = True
+        return earlier
     data: dict[str, Any] = {"message": str(error), "type": _failure_code(error)}
     if isinstance(error, _ModelInputError):
         data.update(error.error_data())
     if account := _account_failure(error):
         data["account"] = account
-    if not isinstance(error, _LostStateValueError) and _reads_lost_state(error):
+    if _reads_lost_state(error):
         data["reads_lost_state"] = True
     return data
 
@@ -2700,7 +2702,7 @@ def _recorded_run_failure(
         attempt = decision.attempt
     # The tool's name alone doesn't say which of its calls failed, so name the
     # record the error was first recorded in, for on-call to open.
-    return _RunFailedEarlierError(
+    failed_earlier = _RunFailedEarlierError(
         f"'{name}' failed the run on an earlier attempt: {cause} "
         f"(first recorded in call {stable_key}, activation {activation_id}, "
         f"attempt {attempt})",
@@ -2710,6 +2712,8 @@ def _recorded_run_failure(
         activation_id=activation_id,
         attempt=attempt,
     )
+    failed_earlier.reads_lost_state = data.get("reads_lost_state") is True
+    return failed_earlier
 
 
 def _cost_cap_refusal(decision: ActivationDecision) -> RunCostCapError | UnpricedModelError | None:

@@ -1351,6 +1351,8 @@ class _RunFailedEarlierError(ActivationError):
         self.stable_key = stable_key
         self.activation_id = activation_id
         self.attempt = attempt
+        # Whether the first error came from a read of lost state.
+        self.reads_lost_state = False
 
 
 def _failure_code(error: BaseException) -> str:
@@ -1393,7 +1395,10 @@ def _reads_lost_state(error: BaseException) -> bool:
         seen.add(id(current))
         if isinstance(current, _LostStateValueError):
             return True
-        if isinstance(current, _RecordedError) and current.reads_lost_state:
+        if (
+            isinstance(current, (_RecordedError, _RunFailedEarlierError))
+            and current.reads_lost_state
+        ):
             return True
         pending.append(current.__cause__)
         if isinstance(current, BaseExceptionGroup):
