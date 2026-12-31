@@ -4,11 +4,13 @@ import asyncio
 import base64
 import time
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 
-from agnt5 import StepContext, step, tool
+from agnt5 import StepContext, function, step, tool, workflow
 from agnt5._run_clock import RunClock, instant
+from agnt5._serialization import serialize
 from agnt5.activation import (
     ActivationClient,
     ActivationCompletionReceipt,
@@ -26,6 +28,7 @@ from agnt5.function import FunctionContext
 from agnt5.progress import begin_execution, end_execution_scope
 from agnt5.scorer import ScorerContext
 from agnt5.serverless import WorkerlessContext, _WorkerlessAgentContext, _WorkerlessFunctionContext
+from agnt5.worker._executors import ExecutorMixin
 from agnt5.workflow import WorkflowContext, WorkflowEntity
 
 SECOND = 1_000_000_000
@@ -513,3 +516,85 @@ async def test_the_real_clock_is_close():
 def test_an_instant_keeps_its_millisecond():
     assert instant(RUN_TIME_NS) == RUN_TIME
     assert RunClock({"run_time_ns": str(RUN_TIME_NS)}).read() % 1_000_000 == 0
+
+
+@pytest.mark.asyncio
+async def test_a_workflow_called_directly_in_a_run_reads_that_runs_time(clocks, monkeypatch):
+    transport = JournalTransport()
+    metadata = {**run_context(transport)._trace_metadata, "run_time_ns": str(RUN_TIME_NS)}
+    read = []
+
+    @function
+    async def clock_in_child(ctx: FunctionContext) -> None:
+        read.append(await ctx.now())
+
+    @workflow
+    async def clock_child(ctx: WorkflowContext) -> None:
+        read.append(await ctx.now())
+        await ctx.step(clock_in_child)
+
+    @function
+    async def clock_parent(ctx: FunctionContext) -> None:
+        await clock_child()
+        read.append(await ctx.now())
+
+    class Executor(ExecutorMixin):
+        _rust_worker = Worker()
+
+        def _activation_client_for_metadata(self, metadata):
+            return ActivationClient(transport)
+
+    async def drop(self, events):
+        pass
+
+    monkeypatch.setattr(Context, "emit_async", drop)
+    monkeypatch.setattr(Context, "emit_batch_async", drop)
+
+    async def run():
+        read.clear()
+        request = SimpleNamespace(
+            invocation_id="run-1",
+            input_data=serialize({}),
+            runtime_context=None,
+            metadata=metadata,
+            attempt=0,
+            component_name="clock_parent",
+        )
+        _execution, token = begin_execution()
+        try:
+            await Executor()._execute_function(
+                clock_parent._agnt5_config, request.input_data, request
+            )
+        finally:
+            end_execution_scope(token)
+        return list(read)
+
+    first = await run()
+    assert first == [RUN_TIME, RUN_TIME, RUN_TIME]
+    assert keys(transport) == ["now:clock:0", "now:clock:1", "now:clock:2"]
+    clocks.advance(HOUR)
+    assert await run() == first
+
+
+@pytest.mark.asyncio
+async def test_a_workflow_called_directly_in_a_serverless_run_reads_that_runs_time(clocks):
+    @function
+    async def serverless_clock_in_child(ctx: FunctionContext) -> str:
+        return (await ctx.now()).isoformat()
+
+    @workflow
+    async def serverless_clock_child(ctx: WorkflowContext) -> list:
+        return [(await ctx.now()).isoformat(), await ctx.step(serverless_clock_in_child)]
+
+    async def run(ctx):
+        token = set_current_context(ctx)
+        try:
+            return await serverless_clock_child()
+        finally:
+            _current_context.reset(token)
+
+    ctx = workerless(metadata={"run_time_ns": str(RUN_TIME_NS)})
+    first = await run(ctx)
+    assert first == [RUN_TIME.isoformat()] * 2
+    clocks.advance(HOUR)
+    assert await run(workerless(ctx.checkpoint_snapshot(), ctx.metadata)) == first

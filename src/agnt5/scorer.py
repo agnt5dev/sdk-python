@@ -19,13 +19,13 @@ Example:
 
 from __future__ import annotations
 
-import asyncio
 import functools
 import inspect
 import json
 from dataclasses import asdict, dataclass, is_dataclass
 from typing import Any, Callable, Dict, List, Optional, TypeVar
 
+from ._connected_accounts import run_plain_handler
 from ._context_param import takes_context
 from .context import Context
 from .eval.types import ScorerRequest, ScorerResult, extract_tool_calls
@@ -985,8 +985,7 @@ def scorer(
 
             @functools.wraps(func)
             async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-                loop = asyncio.get_running_loop()
-                return await loop.run_in_executor(None, lambda: func(*args, **kwargs))
+                return await run_plain_handler(func, *args, **kwargs)
 
             handler_func = async_wrapper
 

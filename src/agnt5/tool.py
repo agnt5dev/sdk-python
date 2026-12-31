@@ -10,6 +10,7 @@ import functools
 import inspect
 import json
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -27,10 +28,12 @@ from typing import (
 
 from docstring_parser import parse as parse_docstring
 
-from ._connected_accounts import _strings, running_tool
+from . import _questions
+from ._capture import span_payload_policy
+from ._connected_accounts import _strings, run_plain_handler, running_tool
 from ._context_param import context_parameter_name
-from ._serialization import deserialize, serialize, serialize_to_str
-from ._telemetry import setup_module_logger, truncate_span_attribute_value
+from ._serialization import deserialize, serialize
+from ._telemetry import setup_module_logger
 from .activation import (
     ActivationKind,
     ActivationOrigin,
@@ -70,28 +73,6 @@ def _coerce_recovery_policy(
         return mapping[normalized]
     except KeyError as error:
         raise ConfigurationError(f"Unsupported tool recovery policy: {value!r}") from error
-
-
-def _serialize_for_span(value: Any) -> str:
-    """Serialize a value to JSON string for span attributes.
-
-    Handles Pydantic models, dataclasses, and other complex types.
-
-    Args:
-        value: The value to serialize
-
-    Returns:
-        JSON string representation of the value
-    """
-    if value is None:
-        return "null"
-
-    # Use centralized serialization that handles Pydantic models, dataclasses, etc.
-    try:
-        serialized = serialize_to_str(value)
-    except (TypeError, ValueError):
-        serialized = repr(value)
-    return truncate_span_attribute_value(serialized)
 
 
 def _consume_eval_tool_fault(ctx: Context, tool_name: str) -> Optional[str]:
@@ -642,7 +623,7 @@ class Tool:
             {
                 "tool": self.name,
                 "arguments": arguments,
-                "pause": workflow_ctx._workflow_entity._pause_index,
+                "pause": workflow_ctx._questions.position,
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -756,6 +737,16 @@ class Tool:
         if injected_fault:
             raise RuntimeError(injected_fault)
 
+        # A finished call may not run again when the run resumes, so a question
+        # its body asks is counted inside it. A tool that waits for a person
+        # always runs, and its question is the caller's own.
+        workflow_ctx = _find_workflow_context(ctx) if allow_memo else None
+        work = (
+            workflow_ctx._questions.called(f"tool:{self.name}")
+            if workflow_ctx is not None and not self.waits_for_user
+            else None
+        )
+
         # Check for memoization before tool execution
         step_key = None
         content_hash = None
@@ -769,6 +760,8 @@ class Tool:
             found, cached_result = await memo.get_cached_tool_result(step_key, content_hash)
             if found:
                 logger.debug(f"Tool call {step_key} served from memoization cache")
+                if workflow_ctx is not None:
+                    workflow_ctx._questions.skipped()
                 return cached_result
 
         # Set context in task-local storage for automatic propagation to nested calls
@@ -779,6 +772,10 @@ class Tool:
             try:
                 # Create span for tool execution (uses contextvar for async-safe parent-child linking)
                 from .tracing import create_span
+
+                # Arguments and results can hold personal data and credentials,
+                # so a span carries them only if the user opted in.
+                payload_policy = span_payload_policy(ctx)
 
                 logger.debug(f"Invoking tool '{self.name}' with args: {list(kwargs.keys())}")
 
@@ -791,17 +788,18 @@ class Tool:
                     {
                         "tool.name": self.name,
                         "tool.args": ",".join(kwargs.keys()),
-                        "input.data": _serialize_for_span(kwargs),
+                        **payload_policy.attributes("input", kwargs),
                     },
                 ) as span:
                     # Handler is already async (validated in tool() decorator)
-                    if callbacks is not None and callbacks.around is not None:
-                        result = await callbacks.around(lambda: self.handler(ctx, **kwargs))
-                    else:
-                        result = await self.handler(ctx, **kwargs)
+                    with nullcontext() if work is None else _questions.inside(work):
+                        if callbacks is not None and callbacks.around is not None:
+                            result = await callbacks.around(lambda: self.handler(ctx, **kwargs))
+                        else:
+                            result = await self.handler(ctx, **kwargs)
 
-                    # Add output data to span for trace visibility
-                    span.set_attribute("output.data", _serialize_for_span(result))
+                    for key, value in payload_policy.attributes("output", result).items():
+                        span.set_attribute(key, value)
 
                     logger.debug(f"Tool '{self.name}' completed successfully")
 
@@ -888,6 +886,7 @@ class Tool:
             ActivationRecoveryPolicy.IDEMPOTENT_RETRY,
             ActivationRecoveryPolicy.DURABLE_STEPS,
         }
+        workflow_ctx = _find_workflow_context(ctx)
         try:
             result, _receipt = await activation_client.run(
                 request,
@@ -900,6 +899,12 @@ class Tool:
                 failure_retryable=retryable,
                 failure_external_outcome_certainty="UNKNOWN",
                 failure_is_result=failure_is_result,
+                failure_is_raised_again=True,
+                on_skipped=(
+                    None
+                    if workflow_ctx is None
+                    else lambda attempt: workflow_ctx._questions.skipped(attempt=attempt)
+                ),
             )
             return result
         finally:
@@ -1010,6 +1015,8 @@ def tool(
         recovery_policy: Interrupted-work policy. Ordinary tools default to
             ``unknown_outcome``; explicitly idempotent or nested durable tools
             may opt into ``idempotent_retry`` or ``durable_steps``.
+            A tool with either runs again when a run is replayed past a call
+            that failed, so that call can succeed the second time.
         durable: Whether this callable is itself a tool activation. Delegation
             adapters use a child activation instead.
         accounts: (Preview) Labels of the connected accounts the tool calls
@@ -1073,8 +1080,7 @@ def tool(
             @functools.wraps(original_func)
             async def async_wrapper(*args, **kwargs):
                 # Run sync function in thread pool to prevent blocking event loop
-                loop = asyncio.get_running_loop()
-                return await loop.run_in_executor(None, lambda: original_func(*args, **kwargs))
+                return await run_plain_handler(original_func, *args, **kwargs)
 
             handler_func = async_wrapper
         else:

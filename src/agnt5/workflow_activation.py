@@ -7,12 +7,17 @@ import hashlib
 import inspect
 import math
 import time
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, TypeVar
 
 from ._ids import generate_cid
 from ._serialization import deserialize, serialize
+from ._step_numbers import _LOOKUPS, STEP_NUMBERING, StepPlace, again_key, failed_before
 from .activation import (
     _SUSPEND_QUIET_SECONDS,
+    ACTIVATION_WRITES_V1,
+    ACTIVATIONS_RECORDED,
+    ACTIVATIONS_RECORDED_NONE,
     ActivationDecision,
     ActivationDecisionKind,
     ActivationDefinition,
@@ -20,6 +25,8 @@ from .activation import (
     ActivationRecoveryPolicy,
     ActivationUsage,
     BeginActivationRequest,
+    Earlier,
+    InnerFailure,
     StepWrites,
     _reset_current_activation,
     _set_current_activation,
@@ -27,6 +34,8 @@ from .activation import (
     canonical_activation_value,
     decode_sha256,
     encode_activation_input,
+    recorded_step_error,
+    stable_step_key,
     uses_activation_writes,
 )
 from .events import Completed, ComponentType, Failed, Started
@@ -106,15 +115,71 @@ def _record_timer(
     )
 
 
+# What a named pause finished by its worker records, where the versions before
+# recorded null. They ignore it.
+_NAMED_PAUSE_OUTPUT = {"call": 0}
+
+
+async def run_named_sleep(context: WorkflowContext, timer_key: str, delay_ms: int) -> None:
+    """Run one call of a named pause: the first one, the second, and so on.
+
+    The versions before knew a pause by its name alone and skipped the later
+    ones. The first call keeps their key, so a run that moves between versions
+    doesn't start its pause again. When a version before saved it, the run may
+    have skipped the second one already, so the name keeps the old rule.
+    """
+    saved_steps = context._saved_steps
+    call = saved_steps.next(timer_key)
+    if call.number == 0:
+        known = asyncio.get_running_loop().create_future()
+        context._old_pauses[timer_key] = known
+
+        def decide(old: bool) -> None:
+            if known.done():
+                return
+            known.set_result(old)
+            if not old and not saved_steps.has_note(timer_key):
+                saved_steps.note_first(call)
+
+        try:
+            await run_durable_sleep(
+                context, timer_key=timer_key, delay_ms=delay_ms, decide_old=decide
+            )
+        finally:
+            if not known.done():
+                known.set_result(False)
+        return
+
+    # Shielded, so cancelling this pause doesn't cancel what the others wait for.
+    if await asyncio.shield(context._old_pauses[timer_key]):
+        saved_steps.note_old_answer(timer_key)
+        await run_durable_sleep(context, timer_key=timer_key, delay_ms=delay_ms)
+        return
+    name = timer_key.removeprefix("sleep:")
+    await run_durable_sleep(context, timer_key=f"sleep#{call.number}:{name}", delay_ms=delay_ms)
+
+
 async def run_durable_sleep(
     context: WorkflowContext,
     *,
     timer_key: str,
     delay_ms: int,
+    decide_old: Callable[[bool], None] | None = None,
 ) -> None:
-    """Admit a timer activation, then suspend, or wait here while steps are in flight."""
+    """Admit a timer activation, then suspend, or wait here while steps are in flight.
 
+    ``decide_old`` is told whether a version before saved this pause, as soon
+    as that is known.
+    """
+
+    def decide(old: bool) -> None:
+        if decide_old is not None:
+            decide_old(old)
+
+    context._step_numbers.raise_if_stopped()
+    noted = context._saved_steps.has_note(timer_key)
     if context._workflow_entity.has_completed_step(timer_key):
+        decide(not noted)
         return
 
     metadata, project_id, definition = _activation_definition(context)
@@ -160,6 +225,8 @@ async def run_durable_sleep(
                 "timer resume authority does not match the deterministic sleep activation",
                 activation_id=resumed_activation_id,
             )
+        decide(not noted)
+        context._step_numbers.past_pause = True
         # A fired timer's activation stays suspended in the runtime, so a later
         # begin for it would wait, not replay. Its pause keeps it instead.
         _record_timer(context, timer_key, input_value, recorded_by_runtime=False)
@@ -169,6 +236,8 @@ async def run_durable_sleep(
     with client.track(context.run_id):
         decision = await client.begin(request)
         if decision.kind is ActivationDecisionKind.REPLAY:
+            output = decision.replay_output
+            decide(not noted and (not output or deserialize(output) != _NAMED_PAUSE_OUTPUT))
             _record_timer(context, timer_key, input_value, recorded_by_runtime=True)
             return
         if decision.kind is not ActivationDecisionKind.EXECUTE:
@@ -176,12 +245,15 @@ async def run_durable_sleep(
 
             raise _decision_error(decision)
 
+        decide(False)
         remaining_ms = await _wait_while_steps_in_flight(context, delay_ms)
         if remaining_ms <= 0:
             await client.complete(
                 request,
                 decision,
-                output=encode_activation_input(None),
+                output=encode_activation_input(
+                    None if decide_old is None else _NAMED_PAUSE_OUTPUT
+                ),
                 usage=ActivationUsage(latency_ms=delay_ms),
             )
             _record_timer(context, timer_key, input_value, recorded_by_runtime=True)
@@ -205,6 +277,9 @@ async def run_durable_sleep(
     state = context._workflow_entity._state
     if state is not None:
         continuation["workflow_state"] = state.get_state_snapshot()
+    marker = context._step_numbers.marker(f"timer:{timer_key}")
+    if marker is not None:
+        continuation[STEP_NUMBERING] = marker
 
     raise DurableSleepSuspension(
         activation_id=decision.activation_id,
@@ -364,6 +439,82 @@ def _step_writes(context: WorkflowContext) -> StepWrites | None:
     return writes
 
 
+def _outer_start_may_be_missing(metadata: dict[str, str]) -> bool:
+    """Whether a crashed attempt may have run a step the runtime never saw start.
+
+    A step recorded with one write leaves nothing when its worker stops halfway,
+    while the steps inside it are recorded. The runtime says when a run has
+    nothing recorded at all.
+    """
+    from .workflow import is_resume_dispatch
+
+    return (
+        metadata.get(ACTIVATION_WRITES_V1) == "true"
+        and metadata.get(ACTIVATIONS_RECORDED) != ACTIVATIONS_RECORDED_NONE
+        and not is_resume_dispatch(metadata)
+    )
+
+
+async def _old_inner_step(
+    context: WorkflowContext, request: BeginActivationRequest, place: StepPlace
+) -> Earlier | None:
+    """The result an inner step got under the number an earlier version gave it.
+
+    That version numbered each try of the outer step anew. When the step failed
+    in one try and finished in a later one, this raises the failure, as that
+    version would: the outer step's next try then gets to the result.
+    """
+
+    client = context._activation_client
+    numbers = context._step_numbers
+    outer, old = place.outer, place.old_ordinal
+    if outer is None or old is None:
+        return None
+    moved = numbers.moved_before_the_pause
+    if not (outer.interrupted or moved):
+        return None
+    project_id, run_id = request.project_id, request.run_id
+    old_keys = [stable_step_key(place.name, number) for number in range(old, old + _LOOKUPS)]
+    # A result recorded here comes first: a step of the workflow's own can have
+    # the old number.
+    finished = await numbers.finished(client, project_id, run_id, [request.stable_key, *old_keys])
+    if not finished or finished[0] == 0:
+        return None
+    if outer.interrupted:
+        # The lookup ignores the parent. A begin names it, and returns the
+        # result without an attempt of its own. When the number has neither a
+        # result nor a failure, this starts a step that never finishes, which
+        # doesn't hold up the run.
+        metadata = context._trace_metadata or {}
+        decision = await client.begin(
+            replace(
+                request,
+                parent_activation_id=metadata.get("parent_activation_id", ""),
+                stable_key=old_keys[0],
+            )
+        )
+        if decision.kind is ActivationDecisionKind.REPLAY and decision.replay_output is not None:
+            return Earlier(deserialize(decision.replay_output))
+        failure = recorded_step_error(decision)
+        if failure is not None:
+            raise _OldFailureError from failure
+        if decision.kind is not ActivationDecisionKind.EXECUTE:
+            from .activation import _decision_error
+
+            raise _decision_error(decision)
+    if moved:
+        numbers.stop(place.name)
+    return None
+
+
+class _OldFailureError(Exception):
+    """Holds the failure an earlier version recorded, as its cause."""
+
+
+def _with_key(request: BeginActivationRequest, key: str) -> BeginActivationRequest:
+    return request if key == request.stable_key else replace(request, stable_key=key)
+
+
 async def run_durable_step(
     context: WorkflowContext,
     *,
@@ -373,9 +524,17 @@ async def run_durable_step(
     input_value: Any,
     execute: Callable[[str], Awaitable[T]],
     step_config: StepConfig | None = None,
+    place: StepPlace | None = None,
 ) -> T:
-    """Run one step through the journal-authoritative activation protocol."""
+    """Run one step through the journal-authoritative activation protocol.
 
+    ``place`` says which step this one is inside. A read such as the run's
+    time has none.
+    """
+
+    numbers = context._step_numbers
+    numbers.raise_if_stopped()
+    outer = place.outer if place is not None else None
     metadata = context._trace_metadata or {}
     project_id = metadata.get("project_id", "") or metadata.get("tenant_id", "")
     worker_session_id = metadata.get("worker_session_id", "") or metadata.get("worker_id", "")
@@ -409,14 +568,18 @@ async def run_durable_step(
     )
     from .step import in_declared_step
 
+    if place is not None:
+        parent_activation_id = place.parent_activation_id
+    else:
+        parent_activation_id = (
+            context.activation.activation_id
+            if context.activation is not None and in_declared_step()
+            else ""
+        )
     request = BeginActivationRequest(
         project_id=project_id,
         run_id=context.run_id,
-        parent_activation_id=(
-            context.activation.activation_id
-            if context.activation is not None and (step_config is not None or in_declared_step())
-            else metadata.get("parent_activation_id", "")
-        ),
+        parent_activation_id=parent_activation_id or metadata.get("parent_activation_id", ""),
         kind=ActivationKind.STEP,
         stable_key=step_key,
         input_digest=hashlib.sha256(canonical_activation_value(input_value)).digest(),
@@ -456,17 +619,37 @@ async def run_durable_step(
     # events, stream deltas, and logs.
     activation_token = None
     activation_cid = ""
+    interrupted: bool | None = None
+    # A step that runs again under a new key keeps its first identity for the
+    # steps inside it, so the finished ones keep their results.
+    identity = activation_id(
+        project_id, context.run_id, request.parent_activation_id, request.kind, step_key
+    )
 
     def on_admitted(decision: ActivationDecision) -> None:
-        nonlocal activation_token, activation_cid
+        nonlocal activation_token, activation_cid, interrupted
         if decision.kind is not ActivationDecisionKind.EXECUTE:
             return
+        if interrupted is None:
+            # Decided once: a try after a failure in this attempt says nothing
+            # about an earlier one.
+            interrupted = (
+                decision.attempt > 1
+                or (outer is not None and outer.interrupted)
+                or _outer_start_may_be_missing(metadata)
+            )
         # A written step that falls back can run again as the attempt the
         # runtime admits: that admission replaces the one it ran under, or
         # the step would stay the current activation after it ends.
         release()
         activation_cid = decision.activation_id
-        activation_token = _set_current_activation(decision)
+        activation_token = _set_current_activation(
+            decision,
+            identity=identity,
+            interrupted=interrupted,
+            again=failed_once,
+            retried=max_attempts > 1,
+        )
         context._step_event_stack.append(decision.activation_id)
 
     def release() -> None:
@@ -484,8 +667,48 @@ async def run_durable_step(
             activation_token = None
         activation_cid = ""
 
-    try:
-        result, _receipt = await context._activation_client.run(
+    earlier: Earlier | None = None
+
+    async def before_execute(decision: ActivationDecision) -> Earlier | None:
+        if place is not None and place.may_have_moved and numbers.old_run:
+            await numbers.check_moved(
+                client, project_id, context.run_id, place.name, place.ordinal + 1
+            )
+        if earlier is None or decision.attempt > 1:
+            return None
+        numbers.reused.add(stable_step_key(place.name, place.old_ordinal))
+        return earlier
+
+    client = context._activation_client
+    failed_here = failed_before.get()
+    failed = replayed = failed_once = False
+
+    def on_failed(*_: Any) -> None:
+        nonlocal failed, failed_once
+        failed = failed_once = True
+        context._questions.failed()
+        release()
+
+    def on_failure_replayed() -> None:
+        nonlocal failed, replayed
+        failed = replayed = True
+
+    def on_skipped(_attempt: int | None) -> None:
+        # Its attempt says nothing: a step that is recorded with one write
+        # leaves none when it pauses.
+        context._questions.skipped(step_key)
+
+    async def run_once(request: BeginActivationRequest) -> T:
+        nonlocal earlier, failed
+        if place is not None and place.old_ordinal is not None:
+            # Before the begin: once the step has started here, a later attempt
+            # takes it for one with the new numbers and doesn't look again.
+            try:
+                earlier = await _old_inner_step(context, request, place)
+            except _OldFailureError as old:
+                failed = True
+                raise old.__cause__ from None
+        result, _receipt = await client.run(
             request,
             lambda: execute(activation_cid),
             encode_output=serialize,
@@ -493,14 +716,55 @@ async def run_durable_step(
             latency_ms=lambda: int((time.monotonic() - started_at) * 1000),
             on_admitted=on_admitted,
             on_completed=lambda _decision, _receipt: release(),
-            on_failed=lambda _decision, _receipt, _error: release(),
+            on_failed=on_failed,
             failure_retryable=max_attempts > 1,
             max_attempts=max_attempts,
             retry_delay=retry_delay if retry_policy is not None else None,
+            failure_is_raised_again=True,
             step_writes=_step_writes(context),
+            before_execute=before_execute,
+            on_failure_replayed=on_failure_replayed,
+            on_skipped=on_skipped,
         )
+        return result
+
+    # Only a step with a number of its own inside another one runs again.
+    inner = place is not None and outer is not None and place.old_ordinal is not None
+    try:
+        while True:
+            key = again_key(step_key, numbers.again[step_key]) if inner else step_key
+            failed = replayed = False
+            try:
+                result = await run_once(_with_key(request, key))
+                break
+            except Exception as error:
+                if not (inner and failed):
+                    raise
+                if replayed:
+                    if numbers.again[step_key]:
+                        # This try is to run it, and that key was used up
+                        # before a crash.
+                        numbers.again[step_key] += 1
+                        continue
+                    later = await numbers.later_try(client, project_id, context.run_id, step_key)
+                    if later is not None:
+                        numbers.again[step_key] = later
+                        continue
+                times = numbers.again[step_key]
+
+                def run_again() -> None:
+                    numbers.again[step_key] = times + 1
+
+                outer.failures[step_key] = InnerFailure(error, run_again)
+                failed_before.set((*failed_here, step_key))
+                raise
     finally:
         release()
+        context._questions.ended(identity)
+    if outer is not None:
+        for earlier_failure in failed_here:
+            if earlier_failure in outer.failures:
+                outer.failures[earlier_failure].acted_on = True
     context._workflow_entity.record_step_completion(
         step_key, handler_name, input_value, result, recorded_by_runtime=True
     )

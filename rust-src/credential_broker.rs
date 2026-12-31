@@ -15,6 +15,13 @@ pub fn credential_broker_base_url() -> Option<String> {
     credential_broker::base_url()
 }
 
+/// The signed proof that this worker holds the run, or `None` for a run that
+/// acts for nobody. For the transport alone, like the token.
+#[pyfunction]
+pub fn credential_broker_run_lease(run_id: &str) -> Option<String> {
+    credential_broker::run_lease(run_id)
+}
+
 /// The broker's base URL and the worker's current token, or `None` as above.
 /// Raises `ConnectionError` while the token isn't available yet.
 #[pyfunction]

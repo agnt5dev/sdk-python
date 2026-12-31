@@ -32,12 +32,15 @@ import os
 import time
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, ClassVar, Optional, Union
+from typing import TYPE_CHECKING, Any, ClassVar, Optional, Union
 
 from edwh_uuid7 import uuid7
 
 from agnt5._serialization import serialize
 from agnt5.exceptions import _mark_checkpoint_failure
+
+if TYPE_CHECKING:
+    from .progress import Execution
 
 logger = logging.getLogger(__name__)
 
@@ -720,7 +723,9 @@ class EventEmitter:
         run_id: Optional[str] = None,
         base_metadata: Optional[dict[str, str]] = None,
         defer_lifecycle: bool = False,
+        execution: Optional[Execution] = None,
     ) -> None:
+        self._execution = execution
         self._run_id = run_id or ""
         self._base_metadata = base_metadata or {}
         self._sequence = 0
@@ -742,6 +747,15 @@ class EventEmitter:
     def set_worker(self, worker: Any) -> None:
         """Set the worker for queueing events."""
         self._worker = worker
+
+    @property
+    def _replaced(self) -> bool:
+        """Whether a newer attempt has the run, so nothing more may be sent.
+
+        sdk-core queues events per run: one sent under the lost lease can go
+        out together with the new attempt's, and the runtime refuses them all.
+        """
+        return self._execution is not None and self._execution.replaced
 
     def _event_metadata(
         self, event_metadata: Optional[dict[str, str]]
@@ -818,6 +832,8 @@ class EventEmitter:
             content_index=getattr(event, "index", 0),
             metadata=dict(event.metadata) if event.metadata else None,
         )
+        if self._replaced:
+            return envelope
         if self._worker is None:
             logger.debug(
                 "[EventEmitter.emit_observed] No worker set, dropping event: type=%s, run_id=%s",
@@ -861,6 +877,8 @@ class EventEmitter:
         Hot path optimized: no intermediate EventEnvelope, single-pass metadata
         merge, single serialization call.
         """
+        if self._replaced:
+            return self._event_envelope(event)
         if self._worker is None:
             logger.warning(
                 "[EventEmitter.emit_async] No worker set, dropping event: "
@@ -969,7 +987,7 @@ class EventEmitter:
         late. Unlike a lifecycle checkpoint, this append neither waits for
         nor flushes anything queued before it.
         """
-        if self._worker is None:
+        if self._worker is None or self._replaced:
             return
         event_data = event.to_dict()
         metadata = self._event_metadata(event.metadata)
@@ -998,7 +1016,7 @@ class EventEmitter:
         non-terminal, route them through queue_event so the batch is queued
         and drained by the flush task instead of blocking on an RPC.
         """
-        if not events or self._worker is None:
+        if not events or self._worker is None or self._replaced:
             return
 
         # Fire-and-forget path — queue each event, no await.
@@ -1088,6 +1106,8 @@ class EventEmitter:
                 "[EventEmitter._queue_event_async] ENTRY: type=%s, run_id=%s, has_worker=%s",
                 envelope.event_type, self._run_id, self._worker is not None,
             )
+        if self._replaced:
+            return
         if self._worker is None:
             logger.warning(
                 "[EventEmitter._queue_event_async] No worker set, dropping event: "
@@ -1156,6 +1176,8 @@ class EventEmitter:
                 "[EventEmitter._queue_event] ENTRY: type=%s, run_id=%s, has_worker=%s",
                 envelope.event_type, self._run_id, self._worker is not None,
             )
+        if self._replaced:
+            return
         if self._worker is None:
             logger.warning(
                 "[EventEmitter._queue_event] No worker set, dropping event: "
