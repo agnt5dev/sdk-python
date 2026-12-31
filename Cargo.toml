@@ -66,3 +66,8 @@ opentelemetry_sdk = { version = "0.30", features = ["testing"] }
 # cut instead, or say why the index is safe with `#[expect(..., reason)]`.
 [lints.clippy]
 string_slice = "deny"
+
+# Until the sdk-core release that hands recorded evidence back. Replace it with
+# that version before this is merged.
+[patch.crates-io]
+agnt5-sdk-core = { git = "https://github.com/agnt5dev/sdk-core", rev = "898f05169ff21bbf8dfb39ea6f0446c8d314c1f2" }

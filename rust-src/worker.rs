@@ -335,6 +335,10 @@ impl From<PyWorkerConfig> for WorkerConfig {
         // resume_state_by_reference_v1. The runtime offers it only behind its
         // own flag, and without the offer a pause carries every result.
         wc.resume_state_by_reference_v1 = true;
+        // The workflow layer records what each step changed in ctx.state and
+        // makes the changes again when the step is skipped. The runtime offers
+        // to hand them back only behind its own flag.
+        wc.activation_replay_evidence_v1 = true;
         wc
     }
 }

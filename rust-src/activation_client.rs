@@ -139,6 +139,11 @@ pub struct PyActivationDecision {
     /// The receipt's inline error data, on `UNKNOWN_OUTCOME`.
     #[pyo3(get)]
     pub error_data: Option<Vec<u8>>,
+    /// The evidence recorded with the outcome, on `REPLAY` and
+    /// `UNKNOWN_OUTCOME`, as `(type, payload, sha256)`. Empty from a runtime
+    /// that doesn't hand it back.
+    #[pyo3(get)]
+    pub replay_evidence: Vec<(String, Vec<u8>, Vec<u8>)>,
 }
 
 impl PyActivationDecision {
@@ -159,6 +164,7 @@ impl PyActivationDecision {
             spend_reservation_micros: None,
             error_code: String::new(),
             error_data: None,
+            replay_evidence: Vec::new(),
         }
     }
 }
@@ -352,6 +358,22 @@ fn usage_from_python(usage: Option<PyActivationUsage>) -> Option<ActivationUsage
     )
 }
 
+/// The evidence a runtime handed back. The runtime takes only inline
+/// evidence; anything else reaches Python as an empty payload, which it
+/// refuses to read, so a step's state changes aren't dropped unnoticed.
+fn evidence_to_python(evidence: Vec<ActivationEvidence>) -> Vec<(String, Vec<u8>, Vec<u8>)> {
+    evidence
+        .into_iter()
+        .map(|item| {
+            let payload = match item.payload.and_then(|payload| payload.value) {
+                Some(activation_payload::Value::InlineData(value)) => value,
+                _ => Vec::new(),
+            };
+            (item.evidence_type, payload, item.sha256)
+        })
+        .collect()
+}
+
 fn decision_to_python(decision: ActivationDecision) -> PyResult<PyActivationDecision> {
     match decision {
         ActivationDecision::Execute(receipt) => Ok(PyActivationDecision {
@@ -386,6 +408,7 @@ fn decision_to_python(decision: ActivationDecision) -> PyResult<PyActivationDeci
                 attempt: receipt.attempt,
                 accepted_journal_offset: receipt.accepted_journal_offset,
                 replay_output: Some(replay_output),
+                replay_evidence: evidence_to_python(receipt.evidence),
                 ..PyActivationDecision::empty("REPLAY", receipt.activation_id)
             })
         }
@@ -418,6 +441,7 @@ fn decision_to_python(decision: ActivationDecision) -> PyResult<PyActivationDeci
         ActivationDecision::UnknownOutcome {
             activation_id,
             receipt,
+            evidence,
         } => {
             // A refusal such as `run_cost_cap` carries its numbers here, so
             // Python can raise an error that names them. A failure the work
@@ -434,6 +458,7 @@ fn decision_to_python(decision: ActivationDecision) -> PyResult<PyActivationDeci
                 message: receipt.error_code.clone(),
                 error_code: receipt.error_code,
                 error_data,
+                replay_evidence: evidence_to_python(evidence),
                 ..PyActivationDecision::empty("UNKNOWN_OUTCOME", activation_id)
             })
         }
@@ -1251,6 +1276,7 @@ pub fn register_activation_client(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agnt5_sdk_core::runtime_adapter::ActivationReplayReceipt;
 
     #[tokio::test]
     async fn a_panicking_activation_call_drops_the_cached_connection() {
@@ -1307,6 +1333,7 @@ mod tests {
                 }),
                 accepted_journal_offset: 9,
             },
+            evidence: vec![state_changes()],
         };
 
         let converted = decision_to_python(decision).expect("UNKNOWN_OUTCOME decision");
@@ -1314,6 +1341,42 @@ mod tests {
         assert_eq!(converted.message, "TOOL_FAILED");
         assert_eq!(converted.error_code, "TOOL_FAILED");
         assert_eq!(converted.error_data, Some(recorded));
+        assert_eq!(converted.replay_evidence, vec![state_changes_in_python()]);
+    }
+
+    fn state_changes() -> ActivationEvidence {
+        ActivationEvidence {
+            evidence_type: "workflow_state_changes_v1".to_string(),
+            payload: Some(ActivationPayload {
+                value: Some(activation_payload::Value::InlineData(b"{}".to_vec())),
+            }),
+            sha256: vec![7; 32],
+        }
+    }
+
+    fn state_changes_in_python() -> (String, Vec<u8>, Vec<u8>) {
+        (
+            "workflow_state_changes_v1".to_string(),
+            b"{}".to_vec(),
+            vec![7; 32],
+        )
+    }
+
+    #[test]
+    fn a_replay_reaches_python_with_the_evidence_recorded_with_it() {
+        let decision = ActivationDecision::Replay(ActivationReplayReceipt {
+            activation_id: "activation-1".to_string(),
+            attempt: 1,
+            accepted_journal_offset: 9,
+            result: ActivationPayload {
+                value: Some(activation_payload::Value::InlineData(b"null".to_vec())),
+            },
+            evidence: vec![state_changes()],
+        });
+
+        let converted = decision_to_python(decision).expect("REPLAY decision");
+
+        assert_eq!(converted.replay_evidence, vec![state_changes_in_python()]);
     }
 
     #[test]
@@ -1325,6 +1388,7 @@ mod tests {
                 error_data: None,
                 accepted_journal_offset: 9,
             },
+            evidence: Vec::new(),
         };
 
         let converted = decision_to_python(decision).expect("UNKNOWN_OUTCOME decision");
@@ -1431,6 +1495,7 @@ mod tests {
                 }),
                 accepted_journal_offset: 9,
             },
+            evidence: Vec::new(),
         })
         .expect("UNKNOWN_OUTCOME decision");
         assert_eq!(decision.kind, "UNKNOWN_OUTCOME");

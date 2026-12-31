@@ -31,8 +31,7 @@ dependencies = [
 [[package]]
 name = "agnt5-eval-scorers"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24e18896c688a2b60762440150bb3aa7066603765a889403650c43d3644ee0ef"
+source = "git+https://github.com/agnt5dev/sdk-core?rev=898f05169ff21bbf8dfb39ea6f0446c8d314c1f2#898f05169ff21bbf8dfb39ea6f0446c8d314c1f2"
 dependencies = [
  "serde_json",
 ]
@@ -40,8 +39,7 @@ dependencies = [
 [[package]]
 name = "agnt5-sdk-core"
 version = "0.7.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db0b5f8c5c045621f491a12f91379e3b57ca9b6fe38480fca29fd29210b6f603"
+source = "git+https://github.com/agnt5dev/sdk-core?rev=898f05169ff21bbf8dfb39ea6f0446c8d314c1f2#898f05169ff21bbf8dfb39ea6f0446c8d314c1f2"
 dependencies = [
  "agnt5-eval-scorers",
  "anyhow",
@@ -86,6 +84,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-tungstenite",
+ "tonic 0.13.1",
  "tonic 0.14.6",
  "tonic-prost",
  "tonic-prost-build",
