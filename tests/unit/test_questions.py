@@ -905,3 +905,53 @@ async def test_an_old_serverless_run_goes_on(workflow, pause_index, asked):
     result = await run.finish()
     assert result == {"A": "one", "B": "two"}
     assert run.asked == asked
+
+
+class Turns(LanguageModel):
+    """Gives these calls, a list a turn, then ends with a text."""
+
+    def __init__(self, *turns, text="ok"):
+        self.turns, self.text = turns, text
+
+    async def generate(self, request):
+        messages = request.messages
+        latest = max(n for n, message in enumerate(messages) if message.content == "go")
+        results = sum(message.tool_call_id is not None for message in messages[latest:])
+        for turn, calls in enumerate(self.turns):
+            if not results:
+                return GenerateResponse(
+                    text="",
+                    tool_calls=[
+                        {"id": f"{turn}-{n}", "name": name, "arguments": json.dumps(arguments)}
+                        for n, (name, arguments) in enumerate(calls)
+                    ],
+                )
+            results -= len(calls)
+        return GenerateResponse(text=self.text)
+
+    async def stream(self, request):
+        raise NotImplementedError
+        yield  # pragma: no cover
+
+
+async def test_a_step_can_ask_after_its_agent_ran_a_child_alone_and_then_two_together():
+    call = ("ask_helper", {"message": "go"})
+
+    @tool(name="noop")
+    async def noop(ctx) -> str:
+        """Do nothing."""
+        return ""
+
+    async def workflow(context):
+        async def body():
+            helper = Agent(name="helper", model=Turns(), instructions="Help.", tools=[noop])
+            lead = Agent(
+                name="lead", model=Turns([call], [call, call]), instructions="Ask.", tools=[helper]
+            )
+            result = await lead.run("go", context=context)
+            assert result.output == "ok" and len(result.tool_calls) == 3
+            return await context.wait_for_user("A")
+
+        return await context.step("work", body)
+
+    assert await Run(workflow).finish() == "one"

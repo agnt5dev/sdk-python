@@ -2133,8 +2133,9 @@ class Agent:
                                     # only those before it run now.
                                     call_run.error = error
                                     break
-                            if len(runs) > 1:
-                                await self._reserve_children(context, runs)
+                            # For a call on its own too: calls numbered in
+                            # different places look like a step's second try.
+                            await self._reserve_children(context, runs)
 
                             # Calls that stop the run, by index. The others
                             # finish first: their work is done or under way,
