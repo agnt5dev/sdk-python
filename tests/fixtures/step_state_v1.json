@@ -7,7 +7,8 @@
     "other_finished: true means that the other step ends after its last change and before the runtime answers, so its record is written by then. Without it the other step still runs when the answer comes.",
     "next_worker: true means that the beside step, and the other step if it still runs, then end and the worker is lost. The next worker reaches the records and the own records of those steps, in any order, and every key holds the same as before.",
     "values, absent, unreadable: what the keys hold then. Reading an unreadable key raises StateLoadError. An absent one reads as if it was never set.",
-    "through: what the next pause saves beside the state. Missing where it holds the worker's clock."
+    "through: what the next pause saves beside the state. Missing where it holds the worker's clock.",
+    "scripts: a run told act by act, on workers whose clocks agree. start, finish and try_again a step, set a key or clear the state in it, and reach a step that finished before, which skips it and applies its record. inside names the step around it. lose_worker starts a new worker without state, which has only the records. At the end the state holds values. A next worker that reaches the finished steps that aren't inside another, in any order, holds the same."
   ],
   "cases": [
     {
@@ -239,6 +240,123 @@
       "records": [{"cleared_at": null, "changes": [{"key": "k", "at": 4503599627370496, "value": "recorded"}]}],
       "next_worker": true,
       "values": {"a": "other"}, "absent": ["k"], "unreadable": []
+    }
+  ],
+  "scripts": [
+    {
+      "name": "a step tried again is followed by its finished inner step, not by the step beside it",
+      "acts": [
+        {"do": "start", "step": "research"},
+        {"do": "set", "step": "research", "key": "status", "value": "researching"},
+        {"do": "start", "step": "fetch", "inside": "research"},
+        {"do": "set", "step": "fetch", "key": "status", "value": "fetched"},
+        {"do": "finish", "step": "fetch"},
+        {"do": "start", "step": "draft"},
+        {"do": "set", "step": "draft", "key": "status", "value": "drafted"},
+        {"do": "finish", "step": "draft"},
+        {"do": "try_again", "step": "research"},
+        {"do": "set", "step": "research", "key": "status", "value": "researching"},
+        {"do": "reach", "step": "fetch", "inside": "research"},
+        {"do": "finish", "step": "research"}
+      ],
+      "values": {"status": "fetched"}
+    },
+    {
+      "name": "the same on another worker, which reaches the step beside it last",
+      "acts": [
+        {"do": "start", "step": "research"},
+        {"do": "set", "step": "research", "key": "status", "value": "researching"},
+        {"do": "start", "step": "fetch", "inside": "research"},
+        {"do": "set", "step": "fetch", "key": "status", "value": "fetched"},
+        {"do": "finish", "step": "fetch"},
+        {"do": "start", "step": "draft"},
+        {"do": "set", "step": "draft", "key": "status", "value": "drafted"},
+        {"do": "finish", "step": "draft"},
+        {"do": "lose_worker"},
+        {"do": "start", "step": "research"},
+        {"do": "set", "step": "research", "key": "status", "value": "researching"},
+        {"do": "reach", "step": "fetch", "inside": "research"},
+        {"do": "finish", "step": "research"},
+        {"do": "reach", "step": "draft"}
+      ],
+      "values": {"status": "fetched"}
+    },
+    {
+      "name": "the same on another worker, which reaches the step beside it first",
+      "acts": [
+        {"do": "start", "step": "research"},
+        {"do": "set", "step": "research", "key": "status", "value": "researching"},
+        {"do": "start", "step": "fetch", "inside": "research"},
+        {"do": "set", "step": "fetch", "key": "status", "value": "fetched"},
+        {"do": "finish", "step": "fetch"},
+        {"do": "start", "step": "draft"},
+        {"do": "set", "step": "draft", "key": "status", "value": "drafted"},
+        {"do": "finish", "step": "draft"},
+        {"do": "lose_worker"},
+        {"do": "reach", "step": "draft"},
+        {"do": "start", "step": "research"},
+        {"do": "set", "step": "research", "key": "status", "value": "researching"},
+        {"do": "reach", "step": "fetch", "inside": "research"},
+        {"do": "finish", "step": "research"}
+      ],
+      "values": {"status": "fetched"}
+    },
+    {
+      "name": "inner steps that follow each other still do when the step around them is tried again",
+      "acts": [
+        {"do": "start", "step": "research"},
+        {"do": "set", "step": "research", "key": "status", "value": "researching"},
+        {"do": "start", "step": "fetch", "inside": "research"},
+        {"do": "set", "step": "fetch", "key": "status", "value": "fetched"},
+        {"do": "finish", "step": "fetch"},
+        {"do": "start", "step": "check", "inside": "research"},
+        {"do": "set", "step": "check", "key": "status", "value": "checked"},
+        {"do": "finish", "step": "check"},
+        {"do": "try_again", "step": "research"},
+        {"do": "set", "step": "research", "key": "status", "value": "researching"},
+        {"do": "reach", "step": "fetch", "inside": "research"},
+        {"do": "reach", "step": "check", "inside": "research"},
+        {"do": "finish", "step": "research"}
+      ],
+      "values": {"status": "checked"}
+    },
+    {
+      "name": "an inner step's clear removes what the step tried again set, and keeps what a step beside it set later",
+      "acts": [
+        {"do": "start", "step": "research"},
+        {"do": "set", "step": "research", "key": "status", "value": "researching"},
+        {"do": "start", "step": "reset", "inside": "research"},
+        {"do": "clear", "step": "reset"},
+        {"do": "set", "step": "reset", "key": "count", "value": 0},
+        {"do": "finish", "step": "reset"},
+        {"do": "start", "step": "draft"},
+        {"do": "set", "step": "draft", "key": "status", "value": "drafted"},
+        {"do": "set", "step": "draft", "key": "title", "value": "Plan"},
+        {"do": "finish", "step": "draft"},
+        {"do": "try_again", "step": "research"},
+        {"do": "set", "step": "research", "key": "status", "value": "researching"},
+        {"do": "reach", "step": "reset", "inside": "research"},
+        {"do": "finish", "step": "research"}
+      ],
+      "values": {"count": 0, "title": "Plan"}
+    },
+    {
+      "name": "an inner step's change follows a clear of the step tried again",
+      "acts": [
+        {"do": "start", "step": "research"},
+        {"do": "clear", "step": "research"},
+        {"do": "start", "step": "fetch", "inside": "research"},
+        {"do": "set", "step": "fetch", "key": "status", "value": "fetched"},
+        {"do": "finish", "step": "fetch"},
+        {"do": "start", "step": "draft"},
+        {"do": "set", "step": "draft", "key": "title", "value": "Plan"},
+        {"do": "finish", "step": "draft"},
+        {"do": "try_again", "step": "research"},
+        {"do": "clear", "step": "research"},
+        {"do": "reach", "step": "fetch", "inside": "research"},
+        {"do": "finish", "step": "research"}
+      ],
+      "values": {"status": "fetched"}
     }
   ]
 }

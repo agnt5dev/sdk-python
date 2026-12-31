@@ -66,10 +66,14 @@ _IMMUTABLE = (str, int, float, bool, bytes, type(None), _Marker)
 class _Change:
     at: int
     value: Any
-    #: Orders changes made in this process, in which a recorded one has none.
+    #: Orders the changes on this worker, made here or read from a record.
     seq: int
-    #: The step that made it, or None for one read from a record.
+    #: The step that made it. None until a record's change is applied.
     step: StepChanges | None
+    #: Set when a recorded change got a later ``at``, because the step around it
+    #: ran again and changed the key first: that step, and the recorded ``at``,
+    #: which still orders it among the other steps inside that step.
+    follows: tuple[StepChanges, int] | None = None
 
 
 class _Latest:
@@ -226,6 +230,8 @@ class StepStateLog:
         self._unread: set[Any] = set(self._saved.values) if raw_state else set()
         self._lost: set[Any] = {key for key in self._saved.lost if key not in self._saved.values}
         self._all_lost = self._saved.all_lost
+        # When the state was last cleared while every key was lost.
+        self._all_lost_until = 0
         self._not_lost = set(self._saved.not_lost)
         # Changes recorded here without their value, by ``at``, and when.
         self._made_here: dict[int, int] = {}
@@ -288,7 +294,9 @@ class StepStateLog:
     def clear(self) -> None:
         """Clear the state, which ``changed`` can't be told about afterwards."""
         self._seq += 1
-        self._touched.update(dict.fromkeys(self._values, self._seq))
+        self._touched.update(dict.fromkeys([*self._values, *self._lost], self._seq))
+        if self._all_lost:
+            self._all_lost_until = self._seq
         self._values.clear()
         for step in self._have_whole:
             step._whole = {}
@@ -380,6 +388,22 @@ class StepStateLog:
         self._touch(key, value)
         if value is _UNKNOWN:
             self._lost.add(key)
+
+    def _apply(self, key: Any, change: _Change) -> None:
+        """Make ``key`` hold what a recorded change says, before it is moved."""
+        if change.value is not _UNKNOWN:
+            self._put(key, change.value)
+        elif change.at in self._made_here:
+            # Made on this worker, so the state still has it unless something
+            # changed the key since.
+            if self._touched_since(key, self._made_here[change.at]):
+                self._put(key, _UNKNOWN)
+            else:
+                change.value = self._values.get(key, _UNKNOWN)
+        elif change.at in self._saved.includes:
+            change.value = self._put_saved(key)
+        else:
+            self._put(key, _UNKNOWN)
 
     def _put_saved(self, key: Any) -> Any:
         """Make ``key`` hold what the saved state has for it."""
@@ -536,23 +560,16 @@ class StepChanges:
             made = False
             if record.every is not None:
                 made = self._replay_every(record.every, into)
-            for key, change in record.changes:
-                if self._wins(log._latest.of(key), change):
+            for key, change in sorted(record.changes, key=lambda item: item[1].at):
+                change.step = self
+                known = log._latest.of(key)
+                if self._wins(known, change):
                     made = True
-                    if change.value is not _UNKNOWN:
-                        log._put(key, change.value)
-                    elif change.at in log._made_here:
-                        # Made on this worker, so the state still has it
-                        # unless something changed the key since.
-                        if log._touched_since(key, log._made_here[change.at]):
-                            log._put(key, _UNKNOWN)
-                        else:
-                            change.value = log._values.get(key, _UNKNOWN)
-                    elif change.at in log._saved.includes:
-                        change.value = log._put_saved(key)
-                    else:
-                        log._put(key, _UNKNOWN)
+                    log._apply(key, change)
+                    self._follow(known, change)
                     log._latest.by_key[key] = change
+                log._seq += 1
+                change.seq = log._seq
                 for latest in into:
                     if self._wins(latest.of(key), change):
                         latest.by_key[key] = change
@@ -570,10 +587,34 @@ class StepChanges:
     def _replay_every(self, change: _Change, into: list[_Latest]) -> bool:
         """A clear, or a record without any values: a change to every key."""
         log = self._log
+        change.step = self
+        change.seq = log._seq
+        # What takes the place of a key's change that is newer than this one,
+        # but which this one follows. Moving this one itself would also undo
+        # what steps beside it changed in between.
+        instead: dict[Any, _Change] = {}
+        for key, known in log._latest.by_key.items():
+            if known.at > change.at and self._wins(known, change):
+                instead[key] = _Change(change.at, change.value, change.seq, self)
+                log._apply(key, instead[key])
+                self._follow(known, instead[key])
         for latest in into:
-            self._take_every(latest, change)
-        if not self._take_every(log._latest, change):
-            return False
+            self._take_every(latest, change, instead)
+        since = log._made_here.get(change.at, 0)
+        if change.value is _UNKNOWN and since > log._all_lost_until:
+            # Written on this worker, so the state has what the step changed,
+            # and which other keys there are is known. Only the keys that
+            # something changed since are lost.
+            for key in [key for key in log._touched if log._touched_since(key, since)]:
+                known = log._latest.of(key)
+                if key not in instead and self._wins(known, change):
+                    log._put(key, _UNKNOWN)
+                    log._latest.by_key[key] = _Change(change.at, _UNKNOWN, change.seq, self)
+                    self._follow(known, log._latest.by_key[key])
+            log._latest.by_key.update(instead)
+            return True
+        if not self._take_every(log._latest, change, instead):
+            return bool(instead)
         later = set(log._latest.by_key)
         if change.value is _DELETED:
             for key in [key for key in log._values if key not in later]:
@@ -581,11 +622,6 @@ class StepChanges:
             log._lost &= later
             log._all_lost = False
             log._not_lost.clear()
-        elif change.at in log._made_here:
-            since = log._made_here[change.at]
-            for key in [key for key in log._touched if key not in later]:
-                if log._touched_since(key, since):
-                    log._put(key, _UNKNOWN)
         elif change.at in log._saved.includes:
             for key in {*log._values, *log._saved.values, *log._lost} - later:
                 log._put_saved(key)
@@ -606,13 +642,26 @@ class StepChanges:
             return set()
         return {key for key in keys if key not in log._values and key not in log._lost}
 
-    def _take_every(self, latest: _Latest, change: _Change) -> bool:
-        if not self._wins(latest.every, change):
+    def _take_every(self, latest: _Latest, change: _Change, instead: dict[Any, _Change]) -> bool:
+        known_every = latest.every
+        wins = self._wins(known_every, change)
+        for key, known in list(latest.by_key.items()):
+            if self._wins(known, change):
+                if key in instead:
+                    latest.by_key[key] = instead[key]
+                elif wins:
+                    del latest.by_key[key]
+                else:
+                    latest.by_key[key] = _Change(change.at, change.value, change.seq, self)
+        if not wins:
             return False
-        latest.by_key = {
-            key: known for key, known in latest.by_key.items() if not self._wins(known, change)
-        }
-        latest.every = change
+        if known_every is not None and known_every.at > change.at:
+            # It follows a clear, which stays the newest change to every key.
+            every = _Change(known_every.at, change.value, change.seq, self)
+            every.follows = (self._followed(known_every), change.at)
+            latest.every = every
+        else:
+            latest.every = change
         return True
 
     def _wins(self, known: _Change | None, change: _Change) -> bool:
@@ -624,22 +673,43 @@ class StepChanges:
         """
         if known is None:
             return True
+        enclosing = self._enclosing()
+        if known.follows is not None and known.follows[0] in enclosing:
+            # Both are inside the step that ran again, in their old order.
+            return change.at >= known.follows[1]
         by = known.step
-        if by is not None:
-            step: StepChanges | None = by
-            while step is not None:
-                if step is self:
-                    # This step ran here, and the runtime then said what it
-                    # had recorded before.
-                    return True
-                step = step._outer
-            if by._open and known.seq > self._asked_at:
-                if known.at <= change.at:
-                    self._log._made_after_all(known)
-                return False
-            if by in self._enclosing():
+        step = by
+        while step is not None:
+            if step is self:
+                # This step ran here, and the runtime then said what it had
+                # recorded before.
                 return True
-        return change.at >= known.at
+            step = step._outer
+        if by is not None and by._open and known.seq > self._asked_at:
+            if known.at <= change.at:
+                self._log._made_after_all(known)
+            return False
+        return by in enclosing or change.at >= known.at
+
+    def _followed(self, known: _Change) -> StepChanges:
+        """The step whose newer change a recorded one of this step follows."""
+        if known.follows is not None:
+            return known.follows[0]
+        assert known.step is not None
+        return known.step
+
+    def _follow(self, known: _Change | None, change: _Change) -> None:
+        """Give ``change``, which replaces ``known``, a later ``at`` than that has.
+
+        The step around this one was started again and changed the key first.
+        With its old ``at``, the change would lose on the next worker to that
+        of a step beside them, which ``known`` had replaced here.
+        """
+        if known is not None and known.at > change.at:
+            by = self._followed(known)
+            if by in self._enclosing():
+                change.follows = (by, change.at)
+                change.at = self._log._next_at()
 
     def _enclosing(self) -> list[StepChanges]:
         steps = []

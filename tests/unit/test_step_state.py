@@ -364,9 +364,11 @@ def test_an_outer_step_records_what_a_skipped_inner_one_changed(start):
         entity.state.set("order", "new")
         reach({"cleared_at": None, "changes": [{"key": "order", "at": 10, "value": "paid"}]})
         assert entity.state.get("order") == "paid"
-    assert recorded(outer) == [
-        {"cleared_at": None, "changes": [{"key": "order", "at": 10, "value": "paid"}]}
-    ]
+    [record] = recorded(outer)
+    [change] = record["changes"]
+    assert change["value"] == "paid"
+    # It followed the outer step's own change, so it is the later one.
+    assert change["at"] > 10
 
 
 def test_a_value_set_while_the_runtime_answers_stays(start):
