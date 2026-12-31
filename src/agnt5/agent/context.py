@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from .._capture import span_payload_policy
 from .._ids import generate_cid
 from ..context import Context
+from ..exceptions import StateLoadError
 from ..lm import Message
 
 if TYPE_CHECKING:
@@ -624,7 +625,12 @@ class AgentContext(Context):
 
         # Build agent data structure
         key = f"agent.{self._agent_name}"
-        current_data = self._workflow_entity.state.get(key, {})
+        try:
+            current_data = self._workflow_entity.state.get(key, {})
+        except StateLoadError:
+            # Only the time it began is read here, and the messages replace
+            # a conversation that is lost.
+            current_data = {}
         now = time.time()
 
         agent_data = {

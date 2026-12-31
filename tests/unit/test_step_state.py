@@ -1,0 +1,339 @@
+"""How recorded step changes become state again, without a run around them."""
+
+import json
+from contextlib import contextmanager, nullcontext
+from pathlib import Path
+
+import pytest
+
+from agnt5 import StateLoadError
+from agnt5._step_state import (
+    STEP_CHANGES,
+    THROUGH,
+    _running_step,
+    changes_of_step,
+    log_for_dispatch,
+    stop_using_log,
+    use_log,
+)
+from agnt5.activation import ActivationEvidence
+from agnt5.workflow import WorkflowEntity, WorkflowState
+
+FIXTURES = json.loads(
+    (Path(__file__).parent.parent / "fixtures" / "step_state_v1.json").read_text()
+)["cases"]
+ON = {"activation_replay_evidence_v1": "true"}
+
+
+@pytest.fixture
+def start():
+    """Start a dispatch from a saved state, as the executor does."""
+    tokens = []
+
+    def begin(saved=None):
+        metadata = dict(ON)
+        entity = WorkflowEntity(run_id="run-1")
+        if saved is not None:
+            metadata["workflow_state"] = json.dumps(saved["state"])
+            if "through" in saved:
+                metadata[THROUGH] = json.dumps(saved["through"])
+            entity._state = WorkflowState(dict(saved["state"]), entity)
+        entity._step_state = log_for_dispatch(entity, metadata)
+        tokens.append(use_log(entity._step_state))
+        return entity
+
+    yield begin
+    for token in reversed(tokens):
+        stop_using_log(token)
+
+
+def reach(record):
+    payload = record if isinstance(record, bytes) else json.dumps(record).encode()
+    changes = changes_of_step("run-1")
+    changes.asking()
+    changes.replay([ActivationEvidence.inline(STEP_CHANGES, payload)])
+
+
+def recorded(changes, room_used=0):
+    """What a step that ended would send."""
+    others = (ActivationEvidence.inline("other", b"x" * room_used),) if room_used else ()
+    sent = changes.recorded_with(others)
+    return [json.loads(item.payload) for item in sent if item.evidence_type == STEP_CHANGES]
+
+
+@pytest.mark.parametrize("case", FIXTURES, ids=[case["name"] for case in FIXTURES])
+def test_shared_case(start, case):
+    entity = start(case.get("saved"))
+    beside, around = changes_of_step("run-1"), changes_of_step("run-1")
+
+    @contextmanager
+    def still_running(step):
+        """Both run until the end; what is reached inside ``around`` is in it."""
+        with step.running():
+            for change in case.get("running", ()):
+                if change["step"] == ("beside" if step is beside else "around"):
+                    entity.state.set(change["key"], change["value"])
+            yield
+
+    with still_running(beside):
+        outside = _running_step.set(None)
+        inside = {change["step"] for change in case.get("running", ())} == {"around"}
+        with still_running(around) if inside else nullcontext():
+            for record in case["records"]:
+                reach(record)
+        _running_step.reset(outside)
+    unset = object()
+    for key, value in case["values"].items():
+        assert entity.state.get(key, unset) == value, key
+    for key in case["absent"]:
+        assert entity.state.get(key, unset) is unset, key
+    for key in case["unreadable"]:
+        with pytest.raises(StateLoadError, match="lost"):
+            entity.state.get(key)
+    if "through" in case:
+        assert entity._step_state.through() == case["through"]
+
+
+def test_a_steps_last_change_to_each_key_is_recorded(start):
+    entity = start()
+    changes = changes_of_step("run-1")
+    with changes.running():
+        entity.state.set("a", 1)
+        entity.state.set("a", 2)
+        entity.state.set("b", 1)
+        entity.state.delete("b")
+    [record] = recorded(changes)
+    assert record["cleared_at"] is None
+    assert [{k: v for k, v in c.items() if k != "at"} for c in record["changes"]] == [
+        {"key": "a", "value": 2},
+        {"key": "b", "deleted": True},
+    ]
+    assert record["changes"][0]["at"] < record["changes"][1]["at"]
+
+
+def test_a_clear_is_recorded_with_what_followed_it(start):
+    entity = start({"state": {"old": 1}, "through": {"at": 5}})
+    changes = changes_of_step("run-1")
+    with changes.running():
+        entity.state.set("a", 1)
+        entity.state.clear()
+        entity.state.set("b", 2)
+    [record] = recorded(changes)
+    assert [change["key"] for change in record["changes"]] == ["b"]
+    assert 5 < record["cleared_at"] < record["changes"][0]["at"]
+
+
+def test_a_step_that_changes_nothing_sends_nothing(start):
+    entity = start({"state": {"rows": [1, 2], "n": 1}, "through": {}})
+    changes = changes_of_step("run-1")
+    with changes.running():
+        assert entity.state.get("rows") == [1, 2]
+        assert entity.state.to_dict() == {"rows": [1, 2], "n": 1}
+        assert entity.state.get("nothing") is None
+    others = (ActivationEvidence.inline("other", b"{}"),)
+    assert changes.recorded_with(others) is others
+
+
+def test_an_edit_in_place_is_a_change(start):
+    entity = start({"state": {"rows": [1], "same": [1]}, "through": {}})
+    changes = changes_of_step("run-1")
+    with changes.running():
+        entity.state.get("rows").append(2)
+        entity.state.get("same")
+    [record] = recorded(changes)
+    assert [(c["key"], c["value"]) for c in record["changes"]] == [("rows", [1, 2])]
+
+
+def test_an_edit_after_setting_the_value_is_recorded(start):
+    entity = start()
+    changes = changes_of_step("run-1")
+    with changes.running():
+        rows = [1]
+        entity.state.set("rows", rows)
+        rows.append(2)
+    assert recorded(changes)[0]["changes"][0]["value"] == [1, 2]
+
+
+def test_edits_of_the_dict_that_to_dict_gives_are_changes(start):
+    entity = start({"state": {"a": 1, "b": [1], "gone": 1, "same": 1}, "through": {}})
+    changes = changes_of_step("run-1")
+    with changes.running():
+        state = entity.state.to_dict()
+        state["a"] = 2
+        state["b"].append(2)
+        state["new"] = 3
+        del state["gone"]
+    found = {c["key"]: c.get("value", "deleted") for c in recorded(changes)[0]["changes"]}
+    assert found == {"a": 2, "b": [1, 2], "new": 3, "gone": "deleted"}
+
+
+def test_an_edit_side_by_side_isnt_undone_by_the_step_that_set_the_value(start):
+    """B edits A's list and ends; A edits it again. A's record is the later one."""
+    entity = start()
+    a, b = changes_of_step("run-1"), changes_of_step("run-1")
+    with a.running():
+        rows = []
+        entity.state.set("rows", rows)
+        # B was started beside A, so it isn't inside it.
+        with b.running():
+            entity.state.get("rows").append("b")
+        rows.append("a")
+    [from_a], [from_b] = recorded(a)[0]["changes"], recorded(b)[0]["changes"]
+    assert from_b["value"] == ["b"] and from_a["value"] == ["b", "a"]
+    assert from_a["at"] > from_b["at"]
+
+
+def test_a_failed_try_stays_in_the_record(start):
+    entity = start()
+    changes = changes_of_step("run-1")
+    with pytest.raises(ValueError), changes.running():
+        entity.state.set("tried", 1)
+        raise ValueError
+    assert [c["key"] for c in recorded(changes)[0]["changes"]] == ["tried"]
+    with changes.running():
+        entity.state.set("done", 1)
+    assert [c["key"] for c in recorded(changes)[0]["changes"]] == ["tried", "done"]
+
+
+def test_an_outer_step_records_what_a_skipped_inner_one_changed(start):
+    entity = start()
+    outer = changes_of_step("run-1")
+    with outer.running():
+        entity.state.set("order", "new")
+        reach({"cleared_at": None, "changes": [{"key": "order", "at": 10, "value": "paid"}]})
+        assert entity.state.get("order") == "paid"
+    assert recorded(outer) == [
+        {"cleared_at": None, "changes": [{"key": "order", "at": 10, "value": "paid"}]}
+    ]
+
+
+def test_a_value_set_while_the_runtime_answers_stays(start):
+    """The finished step ran on a worker whose clock was ahead."""
+    entity = start()
+    running, finished = changes_of_step("run-1"), changes_of_step("run-1")
+    finished.asking()
+    with running.running():
+        entity.state.set("k", "running")
+        record = {"cleared_at": None, "changes": [{"key": "k", "at": 2**52, "value": "recorded"}]}
+        finished.replay([ActivationEvidence.inline(STEP_CHANGES, json.dumps(record).encode())])
+        assert entity.state.get("k") == "running"
+
+
+def test_the_clock_is_later_than_every_at_it_saw(start):
+    entity = start({"state": {}, "through": {"at": 2**52}})
+    changes = changes_of_step("run-1")
+    with changes.running():
+        entity.state.set("k", 1)
+    assert recorded(changes)[0]["changes"][0]["at"] == 2**52 + 1
+    reach({"cleared_at": None, "changes": [{"key": "x", "at": 2**52 + 50, "value": 1}]})
+    with changes.running():
+        entity.state.set("k", 2)
+    assert recorded(changes)[0]["changes"][0]["at"] == 2**52 + 51
+
+
+def test_the_largest_values_are_left_out_first(start):
+    entity = start()
+    changes = changes_of_step("run-1")
+    with changes.running():
+        entity.state.set("small", "s")
+        entity.state.set("big", "b" * 40_000)
+        entity.state.set("bigger", "b" * 50_000)
+    [record] = recorded(changes)
+    assert {c["key"]: "value" in c for c in record["changes"]} == {
+        "small": True,
+        "big": True,
+        "bigger": False,
+    }
+    at = record["changes"][2]["at"]
+    assert entity._step_state.through()["too_large"] == [at]
+
+
+def test_other_evidence_counts_toward_the_limit(start):
+    entity = start()
+    changes = changes_of_step("run-1")
+    with changes.running():
+        entity.state.set("k", "x" * 40_000)
+    assert "value" in recorded(changes)[0]["changes"][0]
+    assert recorded(changes, room_used=30_000)[0]["changes"][0]["too_large"] is True
+
+
+@pytest.mark.parametrize("size", [65_536, 65_535, 65_000, 100])
+def test_a_record_always_fits(start, size):
+    entity = start()
+    changes = changes_of_step("run-1")
+    with changes.running():
+        for number in range(size // 100):
+            entity.state.set(f"key-{number}", "é" * 60)
+    sent = changes.recorded_with(())
+    assert sum(len(item.payload) for item in sent) <= 65_536
+    json.loads(sent[0].payload)
+
+
+def test_a_value_that_isnt_json_is_marked_as_too_large(start):
+    entity = start()
+    changes = changes_of_step("run-1")
+    with changes.running():
+        entity.state.set("object", object())
+        entity.state.set("nan", float("nan"))
+        entity.state.set("lone", "\ud800")
+        entity.state.set("fine", 1)
+    marked = {c["key"] for c in recorded(changes)[0]["changes"] if c.get("too_large")}
+    assert marked == {"object", "nan", "lone"}
+
+
+def test_too_many_keys_leave_only_when_it_was(start):
+    entity = start({"state": {f"key-{n}": n for n in range(2000)}, "through": {}})
+    changes = changes_of_step("run-1")
+    with changes.running():
+        for number in range(2000):
+            entity.state.delete(f"key-{number}")
+    [record] = recorded(changes)
+    assert list(record) == ["all_too_large_at"]
+    assert entity._step_state.through() == {
+        "at": record["all_too_large_at"],
+        "too_large": [record["all_too_large_at"]],
+    }
+
+
+def test_the_step_that_ran_here_keeps_a_value_too_large_to_record(start):
+    """The runtime answers with the record of the step that just ran."""
+    entity = start()
+    changes = changes_of_step("run-1")
+    with changes.running():
+        entity.state.set("doc", "x" * 70_000)
+    [item] = changes.recorded_with(())
+    changes.replay([item])
+    assert entity.state.get("doc") == "x" * 70_000
+
+
+def test_a_lost_key_can_be_checked_and_set_again(start):
+    entity = start({"state": {}, "through": {"at": 1, "lost": ["agent.a", "doc"]}})
+    assert entity.list_agents() == ["a"]
+    with pytest.raises(StateLoadError, match="'agent.a', 'doc'"):
+        entity.state.to_dict()
+    entity.state.set("doc", 1)
+    entity.state.delete("agent.a")
+    assert entity.state.to_dict() == {"doc": 1}
+    assert entity._step_state.through() == {"at": 1}
+
+
+@pytest.mark.parametrize(
+    "payload", [b"not json", b"[]", b'{"changes": [{"key": 1, "at": 1}]}', b'{"changes": [{}]}']
+)
+def test_a_record_that_cant_be_read_isnt_skipped(start, payload):
+    start()
+    with pytest.raises(StateLoadError, match="can't be read"):
+        reach(payload)
+
+
+@pytest.mark.parametrize("through", ["x", "[]", '{"at": "1"}', '{"lost": [1]}', '{"at": true}'])
+def test_a_through_that_cant_be_read_fails_the_dispatch(through):
+    entity = WorkflowEntity(run_id="run-1")
+    with pytest.raises(StateLoadError, match="workflow_state_through"):
+        log_for_dispatch(entity, {**ON, "workflow_state": "{}", THROUGH: through})
+
+
+def test_nothing_is_kept_without_the_capability():
+    entity = WorkflowEntity(run_id="run-1")
+    assert log_for_dispatch(entity, {"workflow_state": "{}", THROUGH: '{"lost":["a"]}'}) is None
+    assert log_for_dispatch(entity, {"activation_replay_evidence_v1": "false"}) is None

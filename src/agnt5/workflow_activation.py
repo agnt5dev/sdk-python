@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, TypeVar
 from ._ids import generate_cid
 from ._serialization import deserialize, serialize
 from ._step_numbers import _LOOKUPS, STEP_NUMBERING, StepPlace, again_key, failed_before
+from ._step_state import THROUGH
 from .activation import (
     _SUSPEND_QUIET_SECONDS,
     ACTIVATION_WRITES_V1,
@@ -277,6 +278,8 @@ async def run_durable_sleep(
     state = context._workflow_entity._state
     if state is not None:
         continuation["workflow_state"] = state.get_state_snapshot()
+        if entity._step_state is not None:
+            continuation[THROUGH] = entity._step_state.through()
     marker = context._step_numbers.marker(f"timer:{timer_key}")
     if marker is not None:
         continuation[STEP_NUMBERING] = marker

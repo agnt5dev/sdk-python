@@ -447,6 +447,18 @@ class StateLoadError(StateError, RuntimeError):
         self.scope_id = scope_id
 
 
+class _LostStateValueError(StateLoadError):
+    """A ``ctx.state`` value that no longer exists anywhere the run can read.
+
+    A class of its own because a new try can't bring the value back, so it
+    ends the run, where other state that can't be read is worth trying again.
+    """
+
+
+# Shown to users as what it is to them.
+_LostStateValueError.__name__ = "StateLoadError"
+
+
 class AgentStateError(StateError):
     """A change or read of ``ctx.state`` that the runtime refused.
 
@@ -1373,14 +1385,17 @@ def _fails_the_run(error: BaseException) -> bool:
       worker may no longer own the run;
     - a tool that had to pause for a person and couldn't, since a caller told
       it failed carries on as if the person had been asked;
-    - a replay of a call whose error failed the run the first time.
+    - a replay of a call whose error failed the run the first time;
+    - a read of state that is lost, since a model told about it can't bring it
+      back, and would go on without it.
 
     The agent and the activation client both decide with this, so a call's
     record and the agent's handling can't disagree.
     """
 
     return isinstance(
-        error, (ActivationError, ToolCannotPauseError, _RunFailedEarlierError)
+        error,
+        (ActivationError, ToolCannotPauseError, _RunFailedEarlierError, _LostStateValueError),
     ) or _is_checkpoint_failure(error)
 
 

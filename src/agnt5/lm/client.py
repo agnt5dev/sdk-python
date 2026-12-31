@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import time
+from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, List, Optional
@@ -15,6 +16,7 @@ import httpx
 
 from .._ids import generate_cid
 from .._serialization import deserialize, serialize
+from .._step_state import changes_of_step
 from ..activation import (
     ActivationDecision,
     ActivationDecisionKind,
@@ -30,7 +32,7 @@ from ..activation import (
 )
 from ..context import get_current_context
 from ..events import Event
-from ..exceptions import _ModelInputError
+from ..exceptions import _LostStateValueError, _ModelInputError
 from ..prompt_manifest import resolve_prompt_from_manifest
 from ._bounds import model_call_bounds
 from ._content import canonical_content, content_to_wire, display_content
@@ -817,8 +819,16 @@ class LMClient(LanguageModel):
         # The stream counts as in flight only until its outcome is recorded: its
         # last event waits on the consumer, which may pause while handling it.
         frame = activation_client.open_frame(context.run_id)
+        changes = changes_of_step(context.run_id)
         try:
+            if changes is not None:
+                changes.asking()
             decision = await activation_client.begin(activation_request)
+            if changes is not None and decision.kind in (
+                ActivationDecisionKind.REPLAY,
+                ActivationDecisionKind.UNKNOWN_OUTCOME,
+            ):
+                changes.replay(decision.replay_evidence)
         except BaseException:
             frame.close()
             raise
@@ -1000,9 +1010,12 @@ class LMClient(LanguageModel):
                 # The streamed deltas showed the provider's reply; the
                 # completion event and the record carry what the agent uses.
                 try:
-                    terminal_response = _keep_billed_usage(
-                        await hook.after(terminal_response), billed_usage
-                    )
+                    # The callback can change the workflow's state, and doesn't
+                    # run again once the call is recorded.
+                    with changes.running() if changes is not None else nullcontext():
+                        terminal_response = _keep_billed_usage(
+                            await hook.after(terminal_response), billed_usage
+                        )
                 except Exception as error:
                     # The callback failed the call, so the call's record
                     # says so, as it does when generate runs it: otherwise
@@ -1022,12 +1035,14 @@ class LMClient(LanguageModel):
                             ensure_ascii=False,
                             separators=(",", ":"),
                         ).encode("utf-8"),
-                        retryable=policy
+                        retryable=not isinstance(error, _LostStateValueError)
+                        and policy
                         in {
                             ActivationRecoveryPolicy.IDEMPOTENT_RETRY,
                             ActivationRecoveryPolicy.DURABLE_STEPS,
                         },
                         external_outcome_certainty="UNKNOWN",
+                        evidence=changes.recorded_with(()) if changes is not None else (),
                         latency_ms=failed_latency_ms,
                         usage=(
                             replace(failed_usage, latency_ms=failed_latency_ms)
@@ -1045,6 +1060,9 @@ class LMClient(LanguageModel):
                     parent_correlation_id=terminal.parent_correlation_id,
                     duration_ms=terminal.duration_ms or 0,
                 )
+            evidence = _model_terminal_evidence(terminal_response)
+            if changes is not None:
+                evidence = changes.recorded_with(evidence)
             await activation_client.complete(
                 activation_request,
                 decision,
@@ -1055,7 +1073,7 @@ class LMClient(LanguageModel):
                     provider=self._provider or "",
                     model=model,
                 ),
-                evidence=_model_terminal_evidence(terminal_response),
+                evidence=evidence,
             )
             frame.close()
             yield terminal

@@ -15,7 +15,7 @@ import struct
 import sys
 import time
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field, replace
 from enum import Enum, IntEnum
@@ -23,6 +23,7 @@ from typing import Any, Awaitable, Callable, Iterator, Protocol, TypeVar
 
 from . import _questions, exceptions
 from ._serialization import serialize
+from ._step_state import StepChanges, changes_of_step
 from .exceptions import (
     ActivationError,
     ActivationErrorCode,
@@ -39,6 +40,7 @@ from .exceptions import (
     _fails_the_run,
     _failure_code,
     _is_checkpoint_failure,
+    _LostStateValueError,
     _mark_checkpoint_failure,
     _ModelInputError,
     _RecordedError,
@@ -309,6 +311,9 @@ class ActivationDecision:
     # code and error an earlier attempt recorded when the work itself failed.
     error_code: str = ""
     error_data: bytes | None = None
+    # On REPLAY and UNKNOWN_OUTCOME, from a runtime that hands it back: the
+    # evidence recorded with the outcome.
+    replay_evidence: tuple[ActivationEvidence, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -797,6 +802,10 @@ def _decision_from_native(response: Any) -> ActivationDecision:
         ),
         error_code=getattr(response, "error_code", "") or "",
         error_data=bytes(error_data) if error_data is not None else None,
+        replay_evidence=tuple(
+            ActivationEvidence(evidence_type, bytes(payload), bytes(sha256))
+            for evidence_type, payload, sha256 in getattr(response, "replay_evidence", None) or ()
+        ),
     )
 
 
@@ -1118,6 +1127,8 @@ class _RunSpec:
     failure_usage: Callable[[Exception], ActivationUsage | None] | None
     failure_is_result: bool
     failure_is_raised_again: bool
+    #: What the work changes in the workflow's state, when that is recorded.
+    changes: StepChanges | None = None
 
 
 @dataclass(frozen=True)
@@ -1680,6 +1691,7 @@ class ActivationClient:
 
         if max_attempts is not None and max_attempts < 1:
             raise ValueError("max_attempts must be positive")
+        changes = changes_of_step(request.run_id)
         spec = _RunSpec(
             execute=execute,
             encode_output=encode_output,
@@ -1699,6 +1711,7 @@ class ActivationClient:
             failure_usage=failure_usage,
             failure_is_result=failure_is_result,
             failure_is_raised_again=failure_is_raised_again,
+            changes=changes,
         )
         with self.track(request.run_id):
             # A body that already ran under a write the runtime didn't take,
@@ -1721,8 +1734,19 @@ class ActivationClient:
                     if isinstance(written, _Fallback):
                         ran, pending, admitted = written.ran, written.decision, True
                         ran_attempt = written.ran_attempt
-                decision = pending if pending is not None else await self.begin(request)
-                pending = None
+                if pending is None:
+                    if changes is not None:
+                        changes.asking()
+                    decision = await self.begin(request)
+                else:
+                    decision, pending = pending, None
+                if changes is not None and decision.kind in (
+                    ActivationDecisionKind.REPLAY,
+                    ActivationDecisionKind.UNKNOWN_OUTCOME,
+                ):
+                    # Before the result or the error is given: the code that
+                    # gets it reads the state the step left.
+                    changes.replay(decision.replay_evidence)
                 if decision.kind is ActivationDecisionKind.REPLAY:
                     if decision.replay_output is None:
                         raise ActivationError(
@@ -1783,7 +1807,7 @@ class ActivationClient:
                     # attempt the runtime admitted, without running it again.
                     outcome, ran = ran, None
                 else:
-                    outcome = await self._execute(request, execute)
+                    outcome = await self._execute(request, execute, changes)
                 if outcome.error is not None:
                     user_error = outcome.error
                     with _recording_failure_of(user_error):
@@ -1855,7 +1879,10 @@ class ActivationClient:
         self._writes_off.setdefault(request.worker_session_id, result.message)
 
     async def _execute(
-        self, request: BeginActivationRequest, execute: Callable[[], Awaitable[Any]]
+        self,
+        request: BeginActivationRequest,
+        execute: Callable[[], Awaitable[Any]],
+        changes: StepChanges | None,
     ) -> _BodyOutcome:
         """Run the work once. Its own error is returned to be recorded; one
         that ends the activation without recording it is raised."""
@@ -1863,7 +1890,10 @@ class ActivationClient:
         from ._core_metrics import business_timing
 
         try:
-            with business_timing(request.run_id):
+            with (
+                business_timing(request.run_id),
+                changes.running() if changes is not None else nullcontext(),
+            ):
                 return _BodyOutcome(result=await execute())
         except Exception as user_error:
             if type(user_error).__name__ in {
@@ -1920,6 +1950,8 @@ class ActivationClient:
                     # A replay of work that failed the run fails the same way
                     # on every attempt.
                     _RunFailedEarlierError,
+                    # So does a read of a value that nothing holds any more.
+                    _LostStateValueError,
                 ),
             )
             and (spec.max_attempts is None or attempt < spec.max_attempts)
@@ -1948,14 +1980,16 @@ class ActivationClient:
         usage = spec.failure_usage(user_error) if spec.failure_usage is not None else None
         if usage is not None:
             usage = replace(usage, latency_ms=failed_latency_ms)
+        evidence = spec.failure_evidence(user_error) if spec.failure_evidence is not None else ()
+        if spec.changes is not None:
+            # With every failure: the runtime says which one is final.
+            evidence = spec.changes.recorded_with(evidence)
         return ActivationWriteFailure(
             error_code=RUN_FATAL_ERROR_CODE if run_fatal else spec.failure_error_code,
             error_data=error_data,
             retryable=retryable,
             latency_ms=failed_latency_ms,
-            evidence=(
-                spec.failure_evidence(user_error) if spec.failure_evidence is not None else ()
-            ),
+            evidence=evidence,
             usage=usage,
         )
 
@@ -1965,12 +1999,15 @@ class ActivationClient:
             if spec.completion_usage is not None
             else ActivationUsage()
         )
+        evidence = (
+            spec.completion_evidence(result) if spec.completion_evidence is not None else ()
+        )
+        if spec.changes is not None:
+            evidence = spec.changes.recorded_with(evidence)
         return ActivationWriteCompletion(
             output=spec.encode_output(result),
             usage=replace(usage, latency_ms=spec.latency_ms()),
-            evidence=(
-                spec.completion_evidence(result) if spec.completion_evidence is not None else ()
-            ),
+            evidence=evidence,
         )
 
     async def _submit_write(self, write: ActivationWrite) -> ActivationWriteResult:
@@ -2052,7 +2089,7 @@ class ActivationClient:
             step = _WrittenStep(self, request, expected_id, attempt, started_at_ms, step_writes)
             token = _written_step.set(step)
             try:
-                outcome = await self._execute(request, spec.execute)
+                outcome = await self._execute(request, spec.execute, spec.changes)
             except BaseException:
                 await step.stop(wait=False)
                 raise

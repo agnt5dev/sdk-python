@@ -17,8 +17,9 @@ from .._context_param import takes_context
 from .._ids import generate_cid
 from .._serialization import deserialize, serialize
 from .._step_numbers import STEP_NUMBERING
+from .._step_state import THROUGH, log_for_dispatch, stop_using_log, use_log
 from .._telemetry import setup_module_logger
-from ..exceptions import _ApprovalPending, _failure_code
+from ..exceptions import _ApprovalPending, _failure_code, _LostStateValueError
 from ..progress import discard_execution as discard_progress_execution
 from ..state import forget_instance_state
 from ._memory import record_worker_memory
@@ -192,6 +193,13 @@ def _workflow_dispatch_metadata(request: Any) -> dict[str, str]:
         if sleep_is_newer:
             # Older runtimes repeat the last answer when a timer fires.
             metadata.pop("user_response", None)
+        if "workflow_state" in continuation and (
+            sleep_is_newer or "workflow_state" not in metadata
+        ):
+            # What a state includes only holds for that state.
+            metadata.pop(THROUGH, None)
+            if THROUGH in continuation:
+                metadata[THROUGH] = json.dumps(continuation[THROUGH], separators=(",", ":"))
         for key in ("completed_steps", "step_events", "workflow_state"):
             if key in continuation and (sleep_is_newer or key not in metadata):
                 metadata[key] = json.dumps(
@@ -320,6 +328,7 @@ def _pausable_tool_context(executor: Any, tool: Any, input_dict: dict, request: 
         entity._step_events = step_events
     if metadata.get("workflow_state"):
         entity._state = WorkflowState(_parse_workflow_state(metadata["workflow_state"]), entity)
+    entity._step_state = log_for_dispatch(entity, metadata)
 
     if "user_response" in metadata:
         try:
@@ -426,6 +435,29 @@ async def _end_attempt_on_approval_wait(
     )
 
 
+def _run_failure_metadata(error: BaseException) -> dict[str, str]:
+    """What a run's failure tells the runtime besides the error.
+
+    A run that read state which is lost isn't tried again: a new try starts
+    without that state too. The runtime reads this key on every failure,
+    whatever kind of worker sent it.
+    """
+    pending: list[BaseException | None] = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, _LostStateValueError):
+            return {"workerless_retryable": "false"}
+        # A step, a task group or the handler can wrap it. An error the
+        # handler raised after it caught this one is its own.
+        pending.append(current.__cause__)
+        pending.extend(getattr(current, "exceptions", None) or ())
+    return {}
+
+
 def _pull_terminal_response(
     request: Any,
     *,
@@ -434,6 +466,7 @@ def _pull_terminal_response(
     error_message: str | None = None,
     error_code: str | None = None,
     event_type: str | None = None,
+    failure_metadata: dict[str, str] | None = None,
 ) -> "PyExecuteComponentResponse | None":
     """Return a fenced pull completion response, or None for push execution.
 
@@ -453,6 +486,7 @@ def _pull_terminal_response(
     }
     if error_code:
         response_metadata["error_code"] = error_code
+    response_metadata.update(failure_metadata or {})
     return PyExecuteComponentResponse(
         invocation_id=request.invocation_id,
         success=success,
@@ -1088,12 +1122,18 @@ class ExecutorMixin:
                 await ctx.emit_batch_async([run_started_event, tool_started_event])
 
             # Execute tool with error handling for proper event emission
+            step_state_token = use_log(
+                ctx._workflow_entity._step_state if pausable else None
+            )
             try:
-                result = (
-                    await tool.invoke(ctx, **input_dict)
-                    if isinstance(input_dict, dict) and input_dict
-                    else await tool.invoke(ctx)
-                )
+                try:
+                    result = (
+                        await tool.invoke(ctx, **input_dict)
+                        if isinstance(input_dict, dict) and input_dict
+                        else await tool.invoke(ctx)
+                    )
+                finally:
+                    stop_using_log(step_state_token)
 
             except WaitingForUserInputException as pause:
                 # The tool is waiting for a person's approval. The pause is
@@ -1172,6 +1212,7 @@ class ExecutorMixin:
                     component_type=ComponentType.RUN,
                     error_code=_failure_code(e),
                     error_message=error_msg,
+                    metadata=_run_failure_metadata(e),
                 )
                 logger.debug(
                     f"[_execute_tool] Emitting run.failed event: "
@@ -1189,6 +1230,7 @@ class ExecutorMixin:
                     success=False,
                     error_message=error_msg,
                     error_code=_failure_code(e),
+                    failure_metadata=_run_failure_metadata(e),
                 )
                 if pull_response is None:
                     await ctx.emit_async(run_failed_event)
@@ -2073,6 +2115,7 @@ class ExecutorMixin:
         ctx = None
         token = None
         span_token = None
+        step_state_token = None
         session_id = None
         start_time_ns = time.time_ns()
         dispatch_metadata: dict[str, str] = {}
@@ -2180,6 +2223,8 @@ class ExecutorMixin:
                     state_adapter._standalone_states[workflow_entity._state_key] = initial_state
                 workflow_entity._state = WorkflowState(initial_state.copy(), workflow_entity)
                 logger.debug(f"Initialized workflow entity state with {len(initial_state)} keys")
+            workflow_entity._step_state = log_for_dispatch(workflow_entity, dispatch_metadata)
+            step_state_token = use_log(workflow_entity._step_state)
 
             wf_trace_id = _trace_id_from_request(request)
 
@@ -2357,6 +2402,7 @@ class ExecutorMixin:
                     component_type=ComponentType.RUN,
                     error_code=type(workflow_error).__name__,
                     error_message=error_msg,
+                    metadata=_run_failure_metadata(workflow_error),
                 )
                 logger.debug(
                     f"[_execute_workflow] Emitting run.failed event: "
@@ -2368,6 +2414,7 @@ class ExecutorMixin:
                     success=False,
                     error_message=error_msg,
                     error_code=type(workflow_error).__name__,
+                    failure_metadata=_run_failure_metadata(workflow_error),
                 )
                 if pull_response is None:
                     await ctx.emit_async(run_failed_event)
@@ -2589,6 +2636,8 @@ class ExecutorMixin:
             if state_adapter_token is not None:
                 _entity_state_adapter_ctx.reset(state_adapter_token)
             _state_request_route_ctx.reset(state_route_token)
+            if step_state_token is not None:
+                stop_using_log(step_state_token)
             if token is not None:
                 from ..context import _current_context
 

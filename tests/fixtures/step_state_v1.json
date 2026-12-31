@@ -1,0 +1,188 @@
+{
+  "about": [
+    "Shared by the Python and TypeScript SDKs: what a run's state is after it skips finished steps.",
+    "saved: the pause the run goes on from. state is its workflow_state and through its workflow_state_through. A missing saved means no pause, and a missing through means that an SDK without it saved the state.",
+    "records: the workflow_state_changes_v1 item of each finished step, in the order the run reaches them. The steps ran side by side, none inside another.",
+    "running: changes that a step made on this worker, now, before the run reaches the records. step says which one: beside is a step that still runs beside the finished ones, and around is the step that the finished ones are inside. Its at is the worker's clock in microseconds, so it is later than 10 and earlier than 4503599627370496.",
+    "values, absent, unreadable: what the keys hold then. Reading an unreadable key raises StateLoadError. An absent one reads as if it was never set.",
+    "through: what the next pause saves beside the state. Missing where it holds the worker's clock."
+  ],
+  "cases": [
+    {
+      "name": "a step's changes come back",
+      "records": [{"cleared_at": null, "changes": [{"key": "order", "at": 10, "value": "paid"}, {"key": "hold", "at": 11, "deleted": true}]}],
+      "values": {"order": "paid"}, "absent": ["hold"], "unreadable": [],
+      "through": {"at": 11}
+    },
+    {
+      "name": "nothing changed yet",
+      "records": [],
+      "values": {}, "absent": ["order"], "unreadable": [],
+      "through": {}
+    },
+    {
+      "name": "the later change wins when it is reached last",
+      "records": [{"cleared_at": null, "changes": [{"key": "k", "at": 10, "value": "early"}]}, {"cleared_at": null, "changes": [{"key": "k", "at": 20, "value": "late"}]}],
+      "values": {"k": "late"}, "absent": [], "unreadable": [],
+      "through": {"at": 20}
+    },
+    {
+      "name": "the later change wins when it is reached first",
+      "records": [{"cleared_at": null, "changes": [{"key": "k", "at": 20, "value": "late"}]}, {"cleared_at": null, "changes": [{"key": "k", "at": 10, "value": "early"}]}],
+      "values": {"k": "late"}, "absent": [], "unreadable": [],
+      "through": {"at": 20}
+    },
+    {
+      "name": "a later delete wins when it is reached first",
+      "records": [{"cleared_at": null, "changes": [{"key": "k", "at": 20, "deleted": true}]}, {"cleared_at": null, "changes": [{"key": "k", "at": 10, "value": "early"}]}],
+      "values": {}, "absent": ["k"], "unreadable": [],
+      "through": {"at": 20}
+    },
+    {
+      "name": "a clear removes what was set before it and keeps what was set after",
+      "records": [{"cleared_at": null, "changes": [{"key": "before", "at": 10, "value": 1}, {"key": "after", "at": 30, "value": 2}]}, {"cleared_at": 20, "changes": [{"key": "own", "at": 21, "value": 3}]}],
+      "values": {"after": 2, "own": 3}, "absent": ["before"], "unreadable": [],
+      "through": {"at": 30}
+    },
+    {
+      "name": "a clear that is reached first still removes an earlier change",
+      "records": [{"cleared_at": 20, "changes": []}, {"cleared_at": null, "changes": [{"key": "before", "at": 10, "value": 1}, {"key": "after", "at": 30, "value": 2}]}],
+      "values": {"after": 2}, "absent": ["before"], "unreadable": [],
+      "through": {"at": 30}
+    },
+    {
+      "name": "a clear removes saved values",
+      "saved": {"state": {"a": 1, "b": 2}, "through": {"at": 5}},
+      "records": [{"cleared_at": 20, "changes": [{"key": "b", "at": 21, "value": 3}]}],
+      "values": {"b": 3}, "absent": ["a"], "unreadable": [],
+      "through": {"at": 21}
+    },
+    {
+      "name": "a too large value without a pause can't be read",
+      "records": [{"cleared_at": null, "changes": [{"key": "doc", "at": 10, "too_large": true}, {"key": "n", "at": 11, "value": 1}]}],
+      "values": {"n": 1}, "absent": ["other"], "unreadable": ["doc"],
+      "through": {"at": 11, "lost": ["doc"]}
+    },
+    {
+      "name": "a too large value that the saved state includes is read from it",
+      "saved": {"state": {"doc": "the text"}, "through": {"at": 10, "too_large": [10]}},
+      "records": [{"cleared_at": null, "changes": [{"key": "doc", "at": 10, "too_large": true}]}],
+      "values": {"doc": "the text"}, "absent": [], "unreadable": [],
+      "through": {"at": 10, "too_large": [10]}
+    },
+    {
+      "name": "a too large value that the saved state doesn't include can't be read, though the state has a later at",
+      "saved": {"state": {"a": true}, "through": {"at": 20}},
+      "records": [{"cleared_at": null, "changes": [{"key": "a", "at": 20, "value": true}]}, {"cleared_at": null, "changes": [{"key": "doc", "at": 10, "too_large": true}]}],
+      "values": {"a": true}, "absent": [], "unreadable": ["doc"],
+      "through": {"at": 20, "lost": ["doc"]}
+    },
+    {
+      "name": "the same, for a key whose saved value is older",
+      "saved": {"state": {"doc": "old", "a": true}, "through": {"at": 20}},
+      "records": [{"cleared_at": null, "changes": [{"key": "doc", "at": 10, "too_large": true}]}, {"cleared_at": null, "changes": [{"key": "a", "at": 20, "value": true}]}],
+      "values": {"a": true}, "absent": [], "unreadable": ["doc"],
+      "through": {"at": 20, "lost": ["doc"]}
+    },
+    {
+      "name": "a later saved change stays when a too large one is reached after it",
+      "saved": {"state": {"doc": "late"}, "through": {"at": 20}},
+      "records": [{"cleared_at": null, "changes": [{"key": "doc", "at": 20, "value": "late"}]}, {"cleared_at": null, "changes": [{"key": "doc", "at": 10, "too_large": true}]}],
+      "values": {"doc": "late"}, "absent": [], "unreadable": [],
+      "through": {"at": 20}
+    },
+    {
+      "name": "a later saved change stays when a too large one is reached before it",
+      "saved": {"state": {"doc": "late"}, "through": {"at": 20}},
+      "records": [{"cleared_at": null, "changes": [{"key": "doc", "at": 10, "too_large": true}]}, {"cleared_at": null, "changes": [{"key": "doc", "at": 20, "value": "late"}]}],
+      "values": {"doc": "late"}, "absent": [], "unreadable": [],
+      "through": {"at": 20}
+    },
+    {
+      "name": "a too large value that was deleted before the pause is absent",
+      "saved": {"state": {}, "through": {"at": 20, "too_large": [10]}},
+      "records": [{"cleared_at": null, "changes": [{"key": "doc", "at": 10, "too_large": true}]}],
+      "values": {}, "absent": ["doc"], "unreadable": [],
+      "through": {"at": 20, "too_large": [10]}
+    },
+    {
+      "name": "a too large value in a state that an older SDK saved can't be read",
+      "saved": {"state": {"doc": "which one?"}},
+      "records": [{"cleared_at": null, "changes": [{"key": "doc", "at": 10, "too_large": true}]}],
+      "values": {}, "absent": [], "unreadable": ["doc"],
+      "through": {"at": 10, "lost": ["doc"]}
+    },
+    {
+      "name": "a lost value stays lost after a pause",
+      "saved": {"state": {"n": 1}, "through": {"at": 11, "lost": ["doc"]}},
+      "records": [],
+      "values": {"n": 1}, "absent": ["other"], "unreadable": ["doc"],
+      "through": {"at": 11, "lost": ["doc"]}
+    },
+    {
+      "name": "a lost key that a step sets or deletes can be read again",
+      "saved": {"state": {}, "through": {"at": 11, "lost": ["doc", "notes"]}},
+      "records": [{"cleared_at": null, "changes": [{"key": "doc", "at": 20, "value": "new"}, {"key": "notes", "at": 21, "deleted": true}]}],
+      "values": {"doc": "new"}, "absent": ["notes"], "unreadable": [],
+      "through": {"at": 21}
+    },
+    {
+      "name": "a record without any keys makes every key unreadable but the later ones",
+      "saved": {"state": {"a": 1, "b": 2}, "through": {"at": 5}},
+      "records": [{"cleared_at": null, "changes": [{"key": "b", "at": 30, "value": 3}, {"key": "gone", "at": 31, "deleted": true}]}, {"all_too_large_at": 20}],
+      "values": {"b": 3}, "absent": ["gone"], "unreadable": ["a", "anything"],
+      "through": {"at": 31, "all_lost": true, "not_lost": ["gone"]}
+    },
+    {
+      "name": "a record without any keys uses the saved state that includes it",
+      "saved": {"state": {"a": 1}, "through": {"at": 20, "too_large": [20]}},
+      "records": [{"all_too_large_at": 20}],
+      "values": {"a": 1}, "absent": ["anything"], "unreadable": [],
+      "through": {"at": 20, "too_large": [20]}
+    },
+    {
+      "name": "losing every key stays after a pause, but for the keys known to be deleted",
+      "saved": {"state": {"b": 3}, "through": {"at": 31, "all_lost": true, "not_lost": ["gone"]}},
+      "records": [{"cleared_at": null, "changes": [{"key": "a", "at": 40, "deleted": true}]}],
+      "values": {"b": 3}, "absent": ["gone", "a"], "unreadable": ["anything"],
+      "through": {"at": 40, "all_lost": true, "not_lost": ["a", "gone"]}
+    },
+    {
+      "name": "a clear makes every lost key readable again",
+      "saved": {"state": {}, "through": {"at": 31, "all_lost": true, "lost": ["doc"]}},
+      "records": [{"cleared_at": 40, "changes": []}],
+      "values": {}, "absent": ["doc", "anything"], "unreadable": [],
+      "through": {"at": 40}
+    },
+    {
+      "name": "a later value of a step that still runs beside the finished one stays",
+      "running": [{"step": "beside", "key": "k", "value": "running"}],
+      "records": [{"cleared_at": null, "changes": [{"key": "k", "at": 10, "value": "recorded"}]}],
+      "values": {"k": "running"}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "a later value of a step that still runs beside the finished one stays after its clear",
+      "running": [{"step": "beside", "key": "k", "value": "running"}],
+      "records": [{"cleared_at": 10, "changes": []}],
+      "values": {"k": "running"}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "an earlier value of a step that still runs beside the finished one is replaced",
+      "running": [{"step": "beside", "key": "k", "value": "running"}],
+      "records": [{"cleared_at": null, "changes": [{"key": "k", "at": 4503599627370496, "value": "recorded"}]}],
+      "values": {"k": "recorded"}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "a finished step replaces what the step around it set before, whatever its at",
+      "running": [{"step": "around", "key": "k", "value": "outer"}, {"step": "around", "key": "own", "value": 1}],
+      "records": [{"cleared_at": null, "changes": [{"key": "k", "at": 10, "value": "recorded"}]}],
+      "values": {"k": "recorded", "own": 1}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "a finished step's clear removes what the step around it set before",
+      "running": [{"step": "around", "key": "k", "value": "outer"}],
+      "records": [{"cleared_at": 10, "changes": [{"key": "own", "at": 11, "value": 1}]}],
+      "values": {"own": 1}, "absent": ["k"], "unreadable": []
+    }
+  ]
+}

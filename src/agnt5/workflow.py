@@ -44,6 +44,7 @@ from ._step_numbers import (
     inner_sleep_name,
     inner_step_key,
 )
+from ._step_state import THROUGH
 from ._telemetry import setup_module_logger
 from .activation import RESUME_STATE_BY_REFERENCE_V1
 from .context import Context, get_current_context, set_current_context
@@ -51,6 +52,7 @@ from .function import FunctionContext
 from .types import HandlerFunc, TriggerSpec, WorkflowConfig
 
 if TYPE_CHECKING:
+    from ._step_state import StepStateLog
     from .activation import Enclosing, StepWrites
 
 logger = setup_module_logger(__name__)
@@ -1848,6 +1850,10 @@ class WorkflowContext(Context):
             checkpoint_metadata["workflow_state"] = _json.dumps(
                 self._workflow_entity._state.get_state_snapshot()
             )
+            if self._workflow_entity._step_state is not None:
+                checkpoint_metadata[THROUGH] = _json.dumps(
+                    self._workflow_entity._step_state.through(), separators=(",", ":")
+                )
 
         workflow_paused = Paused(
             name=self._workflow_name or "workflow",
@@ -2076,6 +2082,10 @@ class WorkflowEntity:
         # step name and correlation ID saved from that pause.
         self._resumed_pause_index: Optional[int] = None
 
+        # Brings back what finished steps changed. Set for a dispatch whose
+        # runtime hands their recorded changes back.
+        self._step_state: Optional["StepStateLog"] = None
+
         # State change tracking for debugging/audit (AI workflows)
         self._state_changes: list[Dict[str, Any]] = []
         self._persisted_state_change_count: int = 0
@@ -2284,7 +2294,9 @@ class WorkflowEntity:
             ```
         """
         agents = []
-        for key in self.state._state.keys():
+        lost = self._step_state.lost_keys if self._step_state is not None else set()
+        # An agent whose conversation is lost still had one.
+        for key in [*self.state._state.keys(), *lost]:
             if key.startswith("agent."):
                 agents.append(key.replace("agent.", "", 1))
         return agents
@@ -2415,15 +2427,61 @@ class WorkflowState(StateInterface):
                 await asyncio.to_thread(self._emitter, state_event)
             # Publish local state only after the durable acknowledgement.
             if operation == "delete":
-                super().delete(key)
+                self._delete(key)
             else:
-                super().set(key, value)
+                self._set(key, value)
             import time
 
             self._workflow_entity._state_changes.append({
                 "key": key, "value": value, "timestamp": time.time(),
                 "deleted": operation == "delete",
             })
+
+    def get(self, key: str, default: Any = None) -> Any:
+        """Get a value from state.
+
+        Raises:
+            StateLoadError: If a finished step set the key and its value is
+                lost: it was too large to record with the step, or isn't JSON,
+                and the worker was lost before the run next paused.
+        """
+        steps = self._workflow_entity._step_state
+        if steps is None:
+            return super().get(key, default)
+        with steps.lock:
+            steps.read(key)
+            return super().get(key, default)
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Return the underlying state dictionary.
+
+        Raises:
+            StateLoadError: If the value of a key is lost, as in ``get``.
+        """
+        steps = self._workflow_entity._step_state
+        if steps is not None:
+            steps.read_all()
+        return super().to_dict()
+
+    def _set(self, key: str, value: Any) -> None:
+        """Change the value and note which step did."""
+        steps = self._workflow_entity._step_state
+        if steps is None:
+            super().set(key, value)
+            return
+        with steps.lock:
+            super().set(key, value)
+            steps.changed(key, value)
+
+    def _delete(self, key: str) -> None:
+        """``_set`` for a deletion."""
+        steps = self._workflow_entity._step_state
+        if steps is None:
+            super().delete(key)
+            return
+        with steps.lock:
+            super().delete(key)
+            steps.changed(key)
 
     async def set_async(self, key: str, value: Any) -> None:
         """Persist a change without blocking the event loop; await its acknowledgement.
@@ -2439,7 +2497,7 @@ class WorkflowState(StateInterface):
 
     def set(self, key: str, value: Any) -> None:
         """Set value and track change."""
-        super().set(key, value)
+        self._set(key, value)
         # Track change for debugging/audit
         import time
 
@@ -2463,7 +2521,7 @@ class WorkflowState(StateInterface):
 
     def delete(self, key: str) -> None:
         """Delete key and track change."""
-        super().delete(key)
+        self._delete(key)
         # Track deletion
         import time
 
@@ -2486,7 +2544,12 @@ class WorkflowState(StateInterface):
 
     def clear(self) -> None:
         """Clear all state and track change."""
-        super().clear()
+        steps = self._workflow_entity._step_state
+        if steps is None:
+            super().clear()
+        else:
+            with steps.lock:
+                steps.clear()
         # Track clear operation
         import time
 
