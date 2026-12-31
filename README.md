@@ -287,6 +287,12 @@ streamed call's span has no answer.
 truncation marker (default 8192). Zero, negative, or invalid limits omit capture.
 In a model call span each message is cut at 10,000 bytes instead, and the answer
 isn't cut.
+
+Two limits hold for all of these spans. A list keeps its first 128 items, so a
+model call with more messages than that records the oldest ones. And a text that
+starts with `[`, `{` or `"` but isn't JSON, such as `[INST] hello`, is recorded as
+`[unparseable payload omitted]`, because its credentials can't be told apart.
+
 Invalid content modes also omit capture. The legacy
 `AGNT5_LLM_CAPTURE_CONTENT=true/on/1/yes` still opts in when no explicit mode is
 set; `false/off/0/no` disables it. Python third-party integrations now also
