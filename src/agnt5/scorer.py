@@ -19,13 +19,13 @@ Example:
 
 from __future__ import annotations
 
-import asyncio
 import functools
 import inspect
 import json
 from dataclasses import asdict, dataclass, is_dataclass
 from typing import Any, Callable, Dict, List, Optional, TypeVar
 
+from ._connected_accounts import run_plain_handler
 from ._context_param import takes_context
 from .context import Context
 from .eval.types import ScorerRequest, ScorerResult, extract_tool_calls
@@ -270,6 +270,17 @@ AGENT_JUDGE_SYSTEM_PROMPT = (
     "evidence. If evidence is missing or inconclusive, lower the score and explain the "
     "gap. Return only the requested JSON verdict."
 )
+
+# Added when the judge scores directly. A judge with choice_scores is asked for a
+# label instead. Keep it identical in the Python, TypeScript and Go SDKs.
+AGENT_JUDGE_SCORE_PROMPT = """
+
+Respond with a JSON object containing:
+- "score": a number between 0.0 and 1.0, where 1.0 is fully acceptable and 0.0 is a failure
+- "passed": boolean (true if score >= 0.7)
+- "explanation": brief explanation of your verdict, citing the evidence that decided it
+
+Respond ONLY with the JSON object, no other text."""
 
 
 _MODEL_PROVIDER_ALIASES = {"gemini": "google", "hf": "huggingface"}
@@ -898,6 +909,10 @@ def register_builtin_scorer_handlers() -> None:
             criteria = config.get("criteria")
             if not isinstance(criteria, str) or not criteria.strip():
                 criteria = AGENT_JUDGE_DEFAULT_CRITERIA
+            choice_scores = _judge_choice_scores(config)
+            system_prompt = AGENT_JUDGE_SYSTEM_PROMPT
+            if not choice_scores:
+                system_prompt += AGENT_JUDGE_SCORE_PROMPT
 
             result = await llm_judge(
                 output=request.output,
@@ -905,10 +920,10 @@ def register_builtin_scorer_handlers() -> None:
                     criteria=criteria,
                     model=_judge_model(config),
                     prompt_template=config.get("prompt_template"),
-                    system_prompt=config.get("system_prompt") or AGENT_JUDGE_SYSTEM_PROMPT,
+                    system_prompt=config.get("system_prompt") or system_prompt,
                     temperature=_judge_temperature(config),
                     include_input=_judge_include_input(config, True),
-                    choice_scores=_judge_choice_scores(config),
+                    choice_scores=choice_scores,
                     use_cot=bool(config.get("use_cot", False)),
                     output_schema=config.get("output_schema")
                     if isinstance(config.get("output_schema"), dict)
@@ -922,6 +937,10 @@ def register_builtin_scorer_handlers() -> None:
                 input_data=request.input,
                 context_data={"agent_judge_evidence": evidence},
             )
+            # With choice_scores the label decides, so this is never set.
+            out_of_range_score = getattr(result, "_out_of_range_score", None)
+            if out_of_range_score is not None:
+                raise ValueError(f"Judge score must be between 0 and 1, got {out_of_range_score:g}")
             return _judge_result_to_scorer_result(
                 result,
                 {
@@ -985,8 +1004,7 @@ def scorer(
 
             @functools.wraps(func)
             async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-                loop = asyncio.get_running_loop()
-                return await loop.run_in_executor(None, lambda: func(*args, **kwargs))
+                return await run_plain_handler(func, *args, **kwargs)
 
             handler_func = async_wrapper
 

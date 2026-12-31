@@ -110,10 +110,14 @@ async def pause(context, question="Continue?"):
     return caught.value.checkpoint_metadata
 
 
+def saved_steps(metadata):
+    """What the pause saved, without the entries that name its questions."""
+    events = json.loads(metadata["step_events"])
+    return [event for event in events if event["handler_name"] != "question"]
+
+
 def saved_step_names(metadata):
-    if "step_events" not in metadata:
-        return []
-    return [event["step_name"] for event in json.loads(metadata["step_events"])]
+    return [event["step_name"] for event in saved_steps(metadata)]
 
 
 @pytest.fixture
@@ -148,26 +152,25 @@ async def test_pause_still_saves_earlier_answers(research):
     transport = Transport()
     context, entity = workflow_context(transport, capability=True)
     entity.inject_user_response("yes")
-    entity._pause_index = 1
+    assert await context.wait_for_user("Start?") == "yes"
     await context.step(research, "topic")
 
     metadata = await pause(context)
 
-    events = json.loads(metadata["step_events"])
-    assert events == [
+    assert saved_steps(metadata) == [
         {"step_name": "user_response:run-1:0", "handler_name": "user_response", "result": "yes"},
     ]
 
 
 @pytest.mark.asyncio
-async def test_pause_with_only_recorded_steps_saves_no_step_events(research):
+async def test_pause_with_only_recorded_steps_saves_no_steps(research):
     transport = Transport()
     context, _entity = workflow_context(transport, capability=True)
     await context.step(research, "topic")
 
     metadata = await pause(context)
 
-    assert "step_events" not in metadata
+    assert saved_step_names(metadata) == []
 
 
 @pytest.mark.asyncio
@@ -220,7 +223,7 @@ async def test_a_step_still_running_at_the_pause_is_left_out_once_it_finishes():
     metadata = await asyncio.wait_for(pausing, timeout=2)
 
     assert entity.has_completed_step("step:slow:0")
-    assert "step_events" not in metadata
+    assert saved_step_names(metadata) == []
 
 
 @pytest.mark.asyncio
@@ -256,8 +259,12 @@ async def test_sleep_continuation_leaves_out_steps_the_runtime_recorded(research
         await context.sleep(1, name="second")
 
     continuation = json.loads(caught.value.continuation)
-    assert continuation["completed_steps"] == {"legacy": "kept"}
-    assert [event["step_name"] for event in continuation["step_events"]] == ["legacy"]
+    # The open pause's note says which call of its name it is.
+    assert continuation["completed_steps"] == {"legacy": "kept", "__agnt5__/step@sleep:second": 0}
+    assert [event["step_name"] for event in continuation["step_events"]] == [
+        "legacy",
+        "__agnt5__/step@sleep:second",
+    ]
 
 
 @pytest.mark.asyncio
@@ -278,8 +285,11 @@ async def test_a_timer_resumed_by_its_fire_stays_in_the_pause():
     metadata = await pause(context)
 
     continuation = json.loads(caught.value.continuation)
-    assert continuation["completed_steps"] == {"sleep:first": None}
-    assert saved_step_names(metadata) == ["sleep:first"]
+    assert continuation["completed_steps"] == {
+        "sleep:first": None,
+        "__agnt5__/step@sleep:second": 0,
+    }
+    assert saved_step_names(metadata) == ["sleep:first", "__agnt5__/step@sleep:second"]
     assert transport.begin_requests[0].stable_key == "sleep:second"
 
 
@@ -294,7 +304,11 @@ async def test_sleep_continuation_without_the_capability_keeps_every_step(resear
         await context.sleep(1, name="second")
 
     continuation = json.loads(caught.value.continuation)
-    assert set(continuation["completed_steps"]) == {"step:research:0", "sleep:first"}
+    assert set(continuation["completed_steps"]) == {
+        "step:research:0",
+        "sleep:first",
+        "__agnt5__/step@sleep:second",
+    }
 
 
 # A resumed dispatch no longer carries recorded steps, so the worker can't tell
@@ -427,6 +441,7 @@ PAUSE_KEYS = (
     "step_name",
     "step_correlation_id",
     "workflow_correlation_id",
+    "step_numbering",
 )
 
 

@@ -12,6 +12,25 @@ from .types import MemoryRecord, MemorySearchResult
 
 logger = logging.getLogger(__name__)
 
+# The core's reason when nobody turned memory on.
+_OFF_BY_CONFIGURATION = "memory disabled by configuration"
+
+# Every run makes a service of its own, so one warning is kept to the process.
+_warned_unavailable = False
+
+
+def _note_unavailable(reason: str) -> None:
+    """Say once that memory is on but can't be used, since best-effort calls
+    then save nothing and find nothing without an error."""
+    global _warned_unavailable
+    if reason == _OFF_BY_CONFIGURATION or _warned_unavailable:
+        logger.debug("AGNT5 memory unavailable: %s", reason)
+        return
+    _warned_unavailable = True
+    logger.warning(
+        "AGNT5 memory is unavailable, so nothing is saved to it or found in it: %s", reason
+    )
+
 
 class MemoryService(Protocol):
     """Protocol implemented by AGNT5-native memory service clients."""
@@ -148,13 +167,13 @@ class NativeMemoryService:
             self._runtime = runtime
             if not getattr(runtime, "is_available", False):
                 reason = getattr(runtime, "unavailable_reason", None) or "memory disabled"
-                logger.debug("AGNT5 memory runtime unavailable: %s", reason)
+                _note_unavailable(reason)
             return runtime
 
     def _disable_or_raise(self, reason: str) -> None:
         if _require_memory_or_fail():
             raise RuntimeError(reason)
-        logger.debug("Disabling best-effort AGNT5 memory: %s", reason)
+        _note_unavailable(reason)
         self._disabled = DisabledMemoryService(reason)
         return None
 

@@ -40,6 +40,7 @@ from .exceptions import (
     StateConflictError,
     StateRefusedError,
 )
+from .progress import Execution, current_execution
 
 logger = logging.getLogger(__name__)
 
@@ -584,9 +585,23 @@ class _InstanceSession:
             await asyncio.wait(list(self._in_flight))
 
 
-# The live session of each run's attempt on this worker, so the activation
-# and run-end paths can keep its reads without holding a context.
-_sessions: "weakref.WeakValueDictionary[str, _InstanceSession]" = weakref.WeakValueDictionary()
+# The live session of each attempt on this worker, so the activation and
+# run-end paths can keep its reads without holding a context. Two attempts of
+# a run can be here at once, each with its own lease, so the run ID alone
+# doesn't say whose reads these are.
+_sessions: "weakref.WeakValueDictionary[tuple[str, Optional[Execution]], _InstanceSession]" = (
+    weakref.WeakValueDictionary()
+)
+
+
+def _session_of(run_id: str) -> "Optional[_InstanceSession]":
+    execution = current_execution()
+    if execution is not None:
+        return _sessions.get((run_id, execution))
+    # Called from a thread the handler started itself, which has no context to
+    # say which attempt it belongs to: take the newest.
+    sessions = [session for key, session in list(_sessions.items()) if key[0] == run_id]
+    return sessions[-1] if sessions else None
 
 
 async def keep_pending_reads(run_id: str) -> None:
@@ -595,14 +610,14 @@ async def keep_pending_reads(run_id: str) -> None:
     Called just before the run's next activation begins and before its end,
     so nothing durable follows a read that a later attempt couldn't get back.
     """
-    session = _sessions.get(run_id)
+    session = _session_of(run_id)
     if session is not None:
         await session.flush()
 
 
 def forget_instance_state(run_id: str) -> None:
-    """Drop the attempt's session once its dispatch is over."""
-    _sessions.pop(run_id, None)
+    """Drop the calling attempt's session once its dispatch is over."""
+    _sessions.pop((run_id, current_execution()), None)
 
 
 def _expect(expect_version: Any, *, allow_new: bool) -> Dict[str, Any]:
@@ -644,7 +659,7 @@ class _InstanceState:
         trace = getattr(ctx, "_trace_metadata", None) or {}
         metadata = {key: str(trace[key]) for key in _AUTHORITY_KEYS if key in trace}
         self._session = _InstanceSession(getattr(ctx, "_worker", None), ctx.run_id, metadata)
-        _sessions[ctx.run_id] = self._session
+        _sessions[(ctx.run_id, getattr(ctx, "_progress_execution", None))] = self._session
 
     # -- naming and calling ---------------------------------------------------
 
