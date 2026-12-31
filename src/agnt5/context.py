@@ -388,6 +388,9 @@ class Context:
             return await self._run_clock.caller.now()
         client = getattr(self, "_activation_client", None)
         if client is None:
+            from .activation import refuse_unrecorded_steps
+
+            refuse_unrecorded_steps(self._trace_metadata)
             if (self._trace_metadata or {}).get("durable_activation_v1") == "true":
                 from .exceptions import ActivationError, ActivationErrorCode
 
@@ -463,6 +466,7 @@ class Context:
     def allocate_activation_key(self, kind: str, name: str) -> str:
         """Allocate a deterministic sequential key for compatibility call paths."""
 
+        from ._questions import note_call
         from .activation import next_activation_ordinal
         from .step import in_declared_step
 
@@ -481,6 +485,8 @@ class Context:
         counter_key = (parent_id, namespace)
         ordinal = self._activation_sequences.get(counter_key, 0)
         self._activation_sequences[counter_key] = ordinal + 1
+        if active is not None and kind in ("model", "tool", "child"):
+            note_call(f"{parent_id}/{namespace}", ordinal)
         return f"{namespace}:{ordinal}"
 
     @property
@@ -607,6 +613,7 @@ class Context:
                 run_id=self._run_id,
                 base_metadata=trace_base or None,
                 defer_lifecycle=defer_lifecycle,
+                execution=self._progress_execution,
             )
             if self._worker is not None:
                 self._emitter.set_worker(self._worker)

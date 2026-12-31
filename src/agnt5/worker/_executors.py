@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Callable, Coroutine, Dict
 from .._context_param import takes_context
 from .._ids import generate_cid
 from .._serialization import deserialize, serialize
+from .._step_numbers import STEP_NUMBERING
 from .._telemetry import setup_module_logger
 from ..exceptions import _ApprovalPending, _failure_code
 from ..progress import discard_execution as discard_progress_execution
@@ -169,7 +170,13 @@ def _resolve_activation_client(executor: Any, metadata: dict[str, str] | None) -
 
 
 def _workflow_dispatch_metadata(request: Any) -> dict[str, str]:
-    """Merge bounded runtime-authored continuation state into dispatch metadata."""
+    """Merge bounded runtime-authored continuation state into dispatch metadata.
+
+    A dispatch can hold two saved states: the one from the run's last question,
+    and the last sleep's continuation. The newer one wins. A sleep is the newer
+    one if it saved the answer to that question. The timer's own keys can't
+    say, because they stay on the run when it asks its next question.
+    """
 
     metadata = dict(getattr(request, "metadata", None) or {})
     encoded = metadata.get("continuation_b64", "")
@@ -180,8 +187,13 @@ def _workflow_dispatch_metadata(request: Any) -> dict[str, str]:
         continuation = json.loads(base64.urlsafe_b64decode(encoded + padding))
         if not isinstance(continuation, dict):
             raise ValueError("continuation must be an object")
+        answer = f"user_response:{request.invocation_id}:{metadata.get('pause_index', '0')}"
+        sleep_is_newer = answer in (continuation.get("completed_steps") or {})
+        if sleep_is_newer:
+            # Older runtimes repeat the last answer when a timer fires.
+            metadata.pop("user_response", None)
         for key in ("completed_steps", "step_events", "workflow_state"):
-            if key not in metadata and key in continuation:
+            if key in continuation and (sleep_is_newer or key not in metadata):
                 metadata[key] = json.dumps(
                     continuation[key], ensure_ascii=False, separators=(",", ":")
                 )
@@ -189,6 +201,11 @@ def _workflow_dispatch_metadata(request: Any) -> dict[str, str]:
             continuation.get("workflow_correlation_id"), str
         ):
             metadata["workflow_correlation_id"] = continuation["workflow_correlation_id"]
+        # From this pause alone: a run's metadata can still hold an earlier one's.
+        if "user_response" not in metadata:
+            metadata.pop(STEP_NUMBERING, None)
+            if isinstance(continuation.get(STEP_NUMBERING), str):
+                metadata[STEP_NUMBERING] = continuation[STEP_NUMBERING]
     except (ValueError, TypeError, json.JSONDecodeError) as e:
         # The continuation carries the run's completed steps and state. A run
         # resumed without them would start from empty state and save it over
@@ -278,10 +295,10 @@ def _pausable_tool_context(executor: Any, tool: Any, input_dict: dict, request: 
 
     A tool that needs a person's approval pauses the run and is dispatched
     again once they answer, as a workflow is. The resumed dispatch carries the
-    answer and the steps recorded before the pause in its metadata; loading
-    them here lets the second run read the answer instead of asking again.
+    answer, the state and the steps recorded before the pause in its metadata;
+    loading them here lets the second run read the answer instead of asking again.
     """
-    from ..workflow import WorkflowContext, WorkflowEntity
+    from ..workflow import WorkflowContext, WorkflowEntity, WorkflowState
 
     metadata = _workflow_dispatch_metadata(request)
     session_id, user_id = _resolve_session_user_ids(request, input_dict)
@@ -301,6 +318,8 @@ def _pausable_tool_context(executor: Any, tool: Any, input_dict: dict, request: 
         entity._completed_steps = completed_steps
     if step_events:
         entity._step_events = step_events
+    if metadata.get("workflow_state"):
+        entity._state = WorkflowState(_parse_workflow_state(metadata["workflow_state"]), entity)
 
     if "user_response" in metadata:
         try:
@@ -514,6 +533,9 @@ def _end_lost_attempt(
     execution = current_execution()
     if execution is not None:
         discard_progress_execution(execution)
+        if execution.replaced:
+            # Stopped for the run's new attempt, not because it was cancelled.
+            event, reason = _RUN_SUPERSEDED, "new_lease"
     # Nor keep its reads of durable state: the dispatch would flush them, once
     # this returns, against the authority the attempt lost, and that error
     # would replace the answer below.
@@ -2067,7 +2089,7 @@ class ExecutorMixin:
             # Parse replay data from request metadata for crash recovery
             completed_steps = {}
             step_events = []
-            initial_state = {}
+            initial_state = None
             user_response = None
             resumed_workflow_correlation_id = None
             resumed_step_correlation_id = None
@@ -2154,7 +2176,8 @@ class ExecutorMixin:
                 if resumed_step_name:
                     workflow_entity._resumed_step_name = resumed_step_name
 
-            if initial_state:
+            # An empty state counts: the next pause has to save it again.
+            if initial_state is not None:
                 state_adapter = _get_state_adapter()
                 if hasattr(state_adapter, "_standalone_states"):
                     state_adapter._standalone_states[workflow_entity._state_key] = initial_state
@@ -2266,6 +2289,7 @@ class ExecutorMixin:
                         result = await config.handler(ctx, **input_dict)
                     else:
                         result = await config.handler(ctx)
+                ctx._step_numbers.raise_if_stopped()
 
             except WaitingForUserInputException:
                 # Re-raise to be handled in the outer exception handler

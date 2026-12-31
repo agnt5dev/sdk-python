@@ -483,10 +483,16 @@ pub fn register_chat(m: &Bound<'_, PyModule>) -> PyResult<()> {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn truncate(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else {
-        format!("{}...", &s[..max_len])
+/// At most `max_bytes` of `text`, ending on a whole character. Slicing at the
+/// limit itself panics when it falls inside a character of several bytes.
+fn truncate(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
     }
+    let kept: String = text
+        .char_indices()
+        .take_while(|(start, character)| start + character.len_utf8() <= max_bytes)
+        .map(|(_, character)| character)
+        .collect();
+    format!("{kept}...")
 }

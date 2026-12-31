@@ -60,3 +60,9 @@ pyo3-build-config = "0.27"
 
 [dev-dependencies]
 opentelemetry_sdk = { version = "0.30", features = ["testing"] }
+
+# Slicing text at a byte index panics when the index falls inside a character
+# of several bytes, which long non-English or emoji text reaches. Find a safe
+# cut instead, or say why the index is safe with `#[expect(..., reason)]`.
+[lints.clippy]
+string_slice = "deny"

@@ -497,6 +497,8 @@ class LLMJudgeResult:
     metadata: Dict[str, Any] = field(default_factory=dict)
     _has_score: bool = field(default=True, repr=False)
     _has_passed: bool = field(default=True, repr=False)
+    # The score the model gave, when it was outside 0 to 1.
+    _out_of_range_score: Optional[float] = field(default=None, repr=False)
 
 
 DEFAULT_SYSTEM_PROMPT = """You are an expert evaluator. Your task is to evaluate the given output based on the provided criteria.
@@ -810,6 +812,7 @@ def _parse_llm_response(content: str) -> LLMJudgeResult:
         score = float(data["score"]) if data.get("score") is not None else 0.0
         if not math.isfinite(score):
             raise ValueError("Judge score must be finite")
+        out_of_range_score = None if 0.0 <= score <= 1.0 else score
         score = max(0.0, min(1.0, score))  # Clamp to [0, 1]
 
         passed = data.get("passed")
@@ -844,6 +847,7 @@ def _parse_llm_response(content: str) -> LLMJudgeResult:
             metadata=extra,
             _has_score=data.get("score") is not None,
             _has_passed=isinstance(data.get("passed"), bool),
+            _out_of_range_score=out_of_range_score,
         )
 
     except (json.JSONDecodeError, ValueError, TypeError) as e:

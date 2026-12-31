@@ -7,6 +7,7 @@ from collections import Counter
 import pytest
 
 from agnt5 import StepContext, step
+from agnt5._step_numbers import inner_step_key
 from agnt5.activation import (
     ActivationClient,
     ActivationCompletionReceipt,
@@ -896,7 +897,7 @@ async def test_cancellation_during_sync_timeout_drain_prevents_retry():
 
 
 @pytest.mark.asyncio
-async def test_legacy_only_nested_steps_preserve_their_existing_wire_identity():
+async def test_a_step_inside_a_function_step_is_numbered_within_it():
     transport = JournalTransport()
     context, _, _ = workflow_context(transport)
 
@@ -906,8 +907,10 @@ async def test_legacy_only_nested_steps_preserve_their_existing_wire_identity():
 
     assert await context.step(parent) == 'child'
     begins = [r for phase, r in transport.calls if phase == 'begin']
+    outer = activation_id(
+        begins[0].project_id, begins[0].run_id, '', ActivationKind.STEP, begins[0].stable_key)
     assert [(r.parent_activation_id, r.stable_key) for r in begins] == [
-        ('', 'step:legacy_ordinal_parent_compat:0'), ('', 'step:legacy_child:1')]
+        ('', 'step:legacy_ordinal_parent_compat:0'), (outer, inner_step_key('legacy_child', outer, 0))]
 
 
 @pytest.mark.asyncio
@@ -978,7 +981,7 @@ async def test_sync_factory_returned_awaitable_can_unwind_after_thread_exit(reas
 
 
 @pytest.mark.asyncio
-async def test_legacy_parents_keep_unnamed_sleep_keys_workflow_wide():
+async def test_unnamed_pauses_inside_two_steps_are_two_pauses():
     transport = JournalTransport()
     context, entity, probe = workflow_context(transport)
     probe.queue_event = lambda **event: probe.checkpoints.append(event)
@@ -990,9 +993,9 @@ async def test_legacy_parents_keep_unnamed_sleep_keys_workflow_wide():
 
     assert await context.step(parent, key='one')
     assert await context.step(parent, key='two')
-    assert entity.has_completed_step('sleep:sleep_1')
-    assert entity.has_completed_step('sleep:sleep_3')
-    assert context._step_counter == 4
+    assert len([key for key in entity._completed_steps if key.startswith('sleep:')]) == 2
+    # They don't move the numbers of the workflow's own steps.
+    assert context._step_counter == 2
 
 
 @pytest.mark.asyncio

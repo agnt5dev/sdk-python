@@ -247,6 +247,9 @@ class Execution:
         self._lock = threading.Lock()
         self._reporter: Optional[ProgressReporter] = None
         self._finished = False
+        # The run was handed out again under a new lease, so it is the new
+        # attempt's to report on: this one's contexts send nothing more.
+        self.replaced = False
         # ctx.now() counts from when the dispatch arrived, on one clock per
         # run that all the dispatch's contexts share.
         self.arrived_ns = time.monotonic_ns()
