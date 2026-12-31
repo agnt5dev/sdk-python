@@ -101,6 +101,7 @@ from ..tool import (
 )
 from ..types import TriggerSpec
 from ._tool_calls import (
+    CallHeldBack,
     ChildReservation,
     ToolCallRun,
     finished_calls,
@@ -1578,6 +1579,7 @@ class Agent:
         self,
         callback_context: ToolCallbackContext,
         display_parent_correlation_id: str = "",
+        callback_turn: Optional[Callable[[], Awaitable[None]]] = None,
     ) -> Tuple[Callable[[], Awaitable[Any]], bool]:
         """Run ``before_tool`` for one tool call the model made, and give what
         runs the call, and whether that runs the tool itself.
@@ -1594,6 +1596,8 @@ class Agent:
         asks nobody to approve a call that won't run. ``after_tool`` runs inside the record.
         A replay returns what the record kept without running the tool or
         ``after_tool`` again, so it can't show the model something else.
+        A child agent has a record of its own instead, so ``after_tool`` runs
+        outside it, on every replay, and waits for its ``callback_turn``.
         ``before_tool`` runs again on replay, as it must to give the same
         arguments, so it should change them, and decide whether to answer,
         the same way each time.
@@ -1638,6 +1642,8 @@ class Agent:
         async def around(run_tool):
             result = await run_tool()
             if after is not None:
+                if callback_turn is not None and tool.wrapped_agent is not None:
+                    await callback_turn()
                 raw_result = await self._maybe_await_callback(after(callback_context, result))
                 has_value, value = self._callback_value(raw_result)
                 if has_value:
@@ -2117,6 +2123,7 @@ class Agent:
                                     call_run.start, runs_tool = await self._prepare_tool_call(
                                         callback_context,
                                         display_parent_correlation_id=iteration_correlation_id,
+                                        callback_turn=call_run.callback_turn,
                                     )
                                     # before_tool may have replaced them.
                                     call_run.arguments = (
@@ -2147,6 +2154,8 @@ class Agent:
                                 finished_calls(runs, in_order=memory_run is not None)
                             ) as finished:
                                 async for call_run in finished:
+                                    if isinstance(call_run.error, CallHeldBack):
+                                        continue
                                     tool_name = call_run.call["name"]
                                     tool_call_id = call_run.call.get("id")
                                     try:

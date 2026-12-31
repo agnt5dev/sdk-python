@@ -667,6 +667,91 @@ async def test_two_calls_to_one_agent_replay_their_own_answers(hosted, monkeypat
     assert seen[0] is not seen[1], "each child marks its own place in the run"
 
 
+def helpers(monkeypatch, answer):
+    """Two child agents whose run is ``answer(name, message)``, and calls to both."""
+
+    async def run(self, message, context=None, history=None, prompt_context=None):
+        await answer(self.name)
+        return type("Result", (), {"output": self.name, "tool_calls": [], "citations": []})()
+
+    children = [Agent(name=name, model=MODEL, instructions="Help") for name in ("left", "right")]
+    monkeypatch.setattr(Agent, "run", run)
+    calls = [(f"call-{c.name}", f"ask_{c.name}", {"message": "go"}) for c in children]
+    return children, calls
+
+
+@pytest.mark.asyncio
+async def test_after_tool_runs_in_call_order_for_agents_run_together(hosted, monkeypatch):
+    """It runs outside the child's record, so its durable calls are numbered
+    with the caller's own. A replay has to number them the same."""
+    finished = asyncio.Event()
+    first = "right"
+
+    async def answer(name):
+        if name != first:
+            await finished.wait()
+
+    children, calls = helpers(monkeypatch, answer)
+    hosted.plan.reply = lambda n: reply_with(*calls) if n == 1 else GenerateResponse(text="done")
+    complete = hosted.transport.complete
+
+    async def completing(**request):
+        receipt = await complete(**request)
+        if hosted.transport.completions[-1]["key"] == f"child:{first}:0":
+            finished.set()
+        return receipt
+
+    hosted.transport.complete = completing
+
+    @tool(name="audit", recovery_policy="idempotent_retry")
+    async def audit(ctx, name: str) -> str:
+        """Write down what was called."""
+        return f"audited {name}"
+
+    seen = []
+
+    async def after(callback, result):
+        seen.append(await audit.invoke(callback.context, name=callback.tool_name))
+
+    agent = hosted.build(tools=children, after_tool_callback=after)
+    hosted.transport.crash_before_begin = f"model:{MODEL}:1"
+    with pytest.raises(asyncio.CancelledError):
+        await hosted.attempt(agent, 0)
+    hosted.transport.expire_lease()
+
+    recovered = await hosted.attempt(agent, 1)
+    assert recovered.success, recovered.error_message
+    assert seen == ["audited ask_left", "audited ask_right"] * 2
+
+
+@pytest.mark.asyncio
+async def test_after_tool_isnt_run_for_agents_behind_one_that_stopped_the_run(hosted, monkeypatch):
+    async def answer(name):
+        pass
+
+    children, calls = helpers(monkeypatch, answer)
+    hosted.plan.reply = lambda n: reply_with(*calls) if n == 1 else GenerateResponse(text="done")
+    stop = True
+    seen = []
+
+    async def after(callback, result):
+        seen.append(callback.tool_name)
+        if stop:
+            raise ActivationError(ActivationErrorCode.DURABILITY_UNAVAILABLE, "no answer")
+
+    agent = hosted.build(tools=children, after_tool_callback=after)
+    failed = await hosted.attempt(agent, 0)
+    assert not failed.success and "no answer" in failed.error_message
+    assert seen == ["ask_left"]
+    assert hosted.transport.status_of("child:right:0") == "COMPLETED", "its work is kept"
+
+    stop = False
+    recovered = await hosted.attempt(agent, 1)
+    assert recovered.success, recovered.error_message
+    assert seen == ["ask_left", "ask_left", "ask_right"]
+    assert tool_messages(hosted.model_inputs[-1]) == ['"left"', '"right"']
+
+
 @pytest.mark.asyncio
 async def test_before_tool_runs_in_call_order_before_the_calls_start(hosted):
     log = []

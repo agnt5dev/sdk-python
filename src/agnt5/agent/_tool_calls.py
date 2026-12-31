@@ -4,7 +4,7 @@ import asyncio
 import contextvars
 import time
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import (
     Any,
     AsyncIterator,
@@ -18,6 +18,7 @@ from typing import (
     Tuple,
 )
 
+from ..exceptions import _fails_the_run
 from ..tool import tool_policy_decides
 
 
@@ -50,6 +51,11 @@ def take_reservation(agent: Any) -> Optional[ChildReservation]:
     return reserved
 
 
+class CallHeldBack(BaseException):
+    """A call that is left for the run's next attempt, as a call before it
+    ended this one."""
+
+
 @dataclass
 class ToolCallRun:
     """One tool call of a reply, from its start to how it ended."""
@@ -68,6 +74,22 @@ class ToolCallRun:
     result: Any = None
     error: Optional[BaseException] = None
     duration_ms: int = 0
+    #: The calls to child agents before this one that run beside it.
+    children_before: List["ToolCallRun"] = field(default_factory=list)
+    ended: asyncio.Event = field(default_factory=asyncio.Event)
+
+    async def callback_turn(self) -> None:
+        """Wait to run ``after_tool`` for a child agent.
+
+        It runs outside the child's record, so its durable calls are numbered
+        with the caller's own. Run as the children finish, they would get
+        other numbers on a replay. One that didn't get to its callback, as it
+        waits for approval or failed the run, gets to it on the next attempt.
+        """
+        for before in self.children_before:
+            await before.ended.wait()
+            if before.ends_the_attempt:
+                raise CallHeldBack
 
     async def finish(self) -> None:
         """Run the call and keep how it ended."""
@@ -79,6 +101,13 @@ class ToolCallRun:
         except BaseException as error:
             self.error = error
         self.duration_ms = int((time.time() - self.started_at) * 1000)
+        self.ended.set()
+
+    @property
+    def ends_the_attempt(self) -> bool:
+        return self.error is not None and (
+            not isinstance(self.error, Exception) or _fails_the_run(self.error)
+        )
 
     @property
     def hands_off(self) -> bool:
@@ -207,6 +236,11 @@ async def finished_calls(
         await runs[0].finish()
         yield runs[0]
         return
+    children: List[ToolCallRun] = []
+    for run in runs:
+        run.children_before = list(children)
+        if run.tool is not None and run.tool.wrapped_agent is not None:
+            children.append(run)
     tasks = {asyncio.create_task(run.finish()): run for run in runs}
     # A handoff ends the run, so it comes after every other call.
     handoffs: List[ToolCallRun] = []
