@@ -40,9 +40,9 @@ from .exceptions import (
     _fails_the_run,
     _failure_code,
     _is_checkpoint_failure,
-    _LostStateValueError,
     _mark_checkpoint_failure,
     _ModelInputError,
+    _reads_lost_state,
     _RecordedError,
     _RunFailedEarlierError,
 )
@@ -1952,10 +1952,10 @@ class ActivationClient:
                     # A replay of work that failed the run fails the same way
                     # on every attempt.
                     _RunFailedEarlierError,
-                    # So does a read of a value that nothing holds any more.
-                    _LostStateValueError,
                 ),
             )
+            # So does a read of a value that nothing holds any more.
+            and not _reads_lost_state(user_error)
             and (spec.max_attempts is None or attempt < spec.max_attempts)
         )
         recorded = failure_error_data(user_error)

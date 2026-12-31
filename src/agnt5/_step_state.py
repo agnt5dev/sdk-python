@@ -105,6 +105,13 @@ class _Saved:
         self.lost: set[Any] = set(through.get("lost", ()))
         self.all_lost: bool = through.get("all_lost", False)
         self.not_lost: set[Any] = set(through.get("not_lost", ()))
+        # The ``too_large`` changes the saved state includes, by ``at``. Each uses
+        # the saved value of its key, which can be a later one. A known limit:
+        # a step inside another sets a large value, the outer step is tried
+        # again and sets the key again, and the run pauses before it gets to the
+        # inner step. The next worker then takes the outer step's value for the
+        # inner step's, and no error says so. Leaving such a change out would
+        # make runs fail in which a later value rightly replaced it.
         # Without a saved state nothing is in it. A state saved without this
         # list comes from an SDK that didn't know about lost values, so which
         # large changes it has isn't known: they count as lost.
@@ -228,6 +235,8 @@ class StepStateLog:
         self._touched: dict[Any, int] = {}
         # Keys that still hold what the saved state gave them, never handed out.
         self._unread: set[Any] = set(self._saved.values) if raw_state else set()
+        # Once the state was handed out as a dict, a key can change unseen.
+        self._handed_out = False
         self._lost: set[Any] = {key for key in self._saved.lost if key not in self._saved.values}
         self._all_lost = self._saved.all_lost
         # When the state was last cleared while every key was lost.
@@ -276,6 +285,7 @@ class StepStateLog:
                     "were too large to record with the steps that set them, or aren't JSON. "
                     "Read the other keys one at a time, or start the run again."
                 )
+            self._handed_out = True
             for key in list(self._values):
                 self.read(key)
             for step in self._open_steps():
@@ -408,7 +418,7 @@ class StepStateLog:
     def _put_saved(self, key: Any) -> Any:
         """Make ``key`` hold what the saved state has for it."""
         if key in self._saved.values:
-            if key in self._unread:
+            if key in self._unread and not self._handed_out:
                 return self._values[key]
             # A copy for each use: the run may edit it.
             value = json.loads(json.dumps(self._saved.values[key]))

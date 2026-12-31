@@ -726,6 +726,20 @@ async def in_a_step_with_retries(ctx):
     await ctx.step(use)
 
 
+async def in_a_task_group_in_a_step_with_retries(ctx):
+    @step(name="use", retries=3)
+    async def use():
+        handler_reads.append(1)
+
+        async def read():
+            ctx.state.get("doc")
+
+        async with asyncio.TaskGroup() as group:
+            group.create_task(read())
+
+    await ctx.step(use)
+
+
 async def in_a_task_group(ctx):
     async def read():
         ctx.state.get("doc")
@@ -744,7 +758,16 @@ async def raised_from(ctx):
 handler_reads = []
 
 
-@pytest.mark.parametrize("where", [in_a_step, in_a_step_with_retries, in_a_task_group, raised_from])
+@pytest.mark.parametrize(
+    "where",
+    [
+        in_a_step,
+        in_a_step_with_retries,
+        in_a_task_group_in_a_step_with_retries,
+        in_a_task_group,
+        raised_from,
+    ],
+)
 async def test_a_run_that_reads_a_lost_value_isnt_tried_again(base, journal, where):
     handler_reads.clear()
     handler = reads_lost(where)
@@ -1001,7 +1024,8 @@ async def test_a_conversation_kept_in_a_step_comes_back(base, journal, monkeypat
     assert output(finished, journal) == ["I am Ann", "hello Ann"]
 
 
-async def test_a_tools_read_of_a_lost_value_isnt_given_to_the_model(base, journal):
+@pytest.mark.parametrize("in_group", [False, True])
+async def test_a_tools_read_of_a_lost_value_isnt_given_to_the_model(base, journal, in_group):
     call = {"id": "call-1", "name": "read_doc", "arguments": "{}"}
     model = Scripted(GenerateResponse(text="", tool_calls=[call]), GenerateResponse(text="fine"))
 
@@ -1009,7 +1033,15 @@ async def test_a_tools_read_of_a_lost_value_isnt_given_to_the_model(base, journa
         @tool
         async def read_doc(tool_ctx):
             """Read the document."""
-            return ctx.state.get("doc")
+            if not in_group:
+                return ctx.state.get("doc")
+
+            async def read():
+                return ctx.state.get("doc")
+
+            async with asyncio.TaskGroup() as group:
+                reading = group.create_task(read())
+            return reading.result()
 
         agent = Agent(
             name="reader",

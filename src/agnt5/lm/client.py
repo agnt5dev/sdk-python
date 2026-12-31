@@ -32,7 +32,7 @@ from ..activation import (
 )
 from ..context import get_current_context
 from ..events import Event
-from ..exceptions import _LostStateValueError, _ModelInputError
+from ..exceptions import _ModelInputError, _reads_lost_state
 from ..prompt_manifest import resolve_prompt_from_manifest
 from ._bounds import model_call_bounds
 from ._content import canonical_content, content_to_wire, display_content
@@ -1035,7 +1035,7 @@ class LMClient(LanguageModel):
                             ensure_ascii=False,
                             separators=(",", ":"),
                         ).encode("utf-8"),
-                        retryable=not isinstance(error, _LostStateValueError)
+                        retryable=not _reads_lost_state(error)
                         and policy
                         in {
                             ActivationRecoveryPolicy.IDEMPOTENT_RETRY,

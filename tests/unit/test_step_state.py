@@ -251,6 +251,28 @@ def test_edits_of_the_whole_dict_come_back(start, edit, left):
     assert entity.state.to_dict() == left
 
 
+@pytest.mark.parametrize("edit", ["replaced", "removed", "edited"])
+def test_the_whole_dict_can_be_edited_before_a_step_brings_its_saved_value_back(start, edit):
+    entity = start(
+        {"state": {"doc": "text", "rows": [1]}, "through": {"at": 11, "too_large": [10, 11]}}
+    )
+    changes = [
+        {"key": "doc", "at": 10, "too_large": True},
+        {"key": "rows", "at": 11, "too_large": True},
+    ]
+    record = {"cleared_at": None, "changes": changes}
+    whole = entity.state.to_dict()
+    for _ in range(2):
+        if edit == "replaced":
+            whole.update(doc="other", rows=[2])
+        elif edit == "removed":
+            whole.clear()
+        else:
+            whole["rows"].append(2)
+        reach(record)
+        assert entity.state.to_dict() == {"doc": "text", "rows": [1]}
+
+
 def test_reading_the_whole_dict_twice_records_nothing(start):
     entity = start({"state": {"old": [1]}, "through": {}})
     changes = changes_of_step("run-1")

@@ -1375,6 +1375,14 @@ def _is_checkpoint_failure(error: BaseException) -> bool:
     return bool(getattr(error, _CHECKPOINT_FAILURE, False))
 
 
+def _reads_lost_state(error: BaseException) -> bool:
+    """Whether ``error`` is a read of state that is lost, or a task group's
+    error that holds one."""
+    if isinstance(error, BaseExceptionGroup):
+        return any(_reads_lost_state(each) for each in error.exceptions)
+    return isinstance(error, _LostStateValueError)
+
+
 def _fails_the_run(error: BaseException) -> bool:
     """Whether an error ends the run, not just the call that raised it.
 
@@ -1393,10 +1401,11 @@ def _fails_the_run(error: BaseException) -> bool:
     record and the agent's handling can't disagree.
     """
 
-    return isinstance(
-        error,
-        (ActivationError, ToolCannotPauseError, _RunFailedEarlierError, _LostStateValueError),
-    ) or _is_checkpoint_failure(error)
+    return (
+        isinstance(error, (ActivationError, ToolCannotPauseError, _RunFailedEarlierError))
+        or _reads_lost_state(error)
+        or _is_checkpoint_failure(error)
+    )
 
 
 class NotImplementedError(AGNT5Error):
