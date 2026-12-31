@@ -15,6 +15,7 @@ import pytest
 
 from agnt5._serialization import serialize
 from agnt5.exceptions import ActivationError, ActivationErrorCode
+from agnt5.progress import Execution, current_execution
 from agnt5.worker import _core as worker_core
 from agnt5.worker._executors import ExecutorMixin
 
@@ -238,7 +239,8 @@ async def test_a_repeated_cancel_cancels_the_run_once():
             cancels.append(msg)
             return True
 
-    worker = SimpleNamespace(_loop=loop, _inflight={"run-lost": Task()}, _cancel_requested=set())
+    attempt = worker_core._Attempt(Task(), "lease-1", Execution())
+    worker = SimpleNamespace(_loop=loop, _inflight={"run-lost": [attempt]})
     worker_core.Worker._on_cancel(worker, "run-lost")
     worker_core.Worker._on_cancel(worker, "run-lost")
     await asyncio.sleep(0)
@@ -261,14 +263,14 @@ async def test_a_cancelled_attempt_keeps_none_of_its_pending_reads(run_lines, em
             raise _stale_authority()
 
     session = Session()
-    state._sessions["run-lost"] = session
     entered = asyncio.Event()
 
     async def handler(ctx):
+        state._sessions[("run-lost", current_execution())] = session
         entered.set()
         await asyncio.Event().wait()
 
-    worker = SimpleNamespace(_inflight={}, _cancel_requested=set())
+    worker = SimpleNamespace(_inflight={})
     task = asyncio.create_task(
         worker_core.Worker._track_invocation(worker, "run-lost", _run_workflow(handler, "pull"))
     )

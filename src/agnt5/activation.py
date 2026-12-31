@@ -14,13 +14,14 @@ import math
 import struct
 import sys
 import time
+from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum, IntEnum
 from typing import Any, Awaitable, Callable, Iterator, Protocol, TypeVar
 
-from . import exceptions
+from . import _questions, exceptions
 from ._serialization import serialize
 from .exceptions import (
     ActivationError,
@@ -559,6 +560,70 @@ def next_activation_ordinal(namespace: str) -> int | None:
     return ordinal
 
 
+@dataclass
+class InnerFailure:
+    """A step inside an activation that failed in its current try."""
+
+    error: BaseException
+    run_again: Callable[[], None]
+    # The body went on from it: a step called after it finished.
+    acted_on: bool = False
+
+
+@dataclass
+class Enclosing:
+    """The activation that work begun now is inside, during one try of it."""
+
+    activation_id: str
+    # Its own id, or the first one of a step that runs again under a new key,
+    # so the steps inside it keep theirs.
+    identity: str
+    # An earlier attempt ran it too, perhaps on an earlier SDK version.
+    interrupted: bool
+    failures: dict[str, InnerFailure] = field(default_factory=dict)
+
+    def failed(self, error: BaseException) -> None:
+        """Let the next try run the steps again that made this one fail.
+
+        A failure the body went on from stays, or the next try could take
+        another way through the body and repeat what the first one did. The
+        one that ended the try runs again in any case.
+        """
+        ended_by = set(_first_failures(error, {id(f.error) for f in self.failures.values()}))
+        for failure in self.failures.values():
+            if not failure.acted_on or id(failure.error) in ended_by:
+                failure.run_again()
+
+
+def _first_failures(
+    error: BaseException | None, known: set[int], seen: set[int] | None = None
+) -> Iterator[int]:
+    """The known errors that ``error`` is, holds or was raised from. It looks
+    no further than each: one raised while handling another is the later."""
+
+    seen = set() if seen is None else seen
+    if error is None or id(error) in seen:
+        return
+    seen.add(id(error))
+    if id(error) in known:
+        yield id(error)
+        return
+    # Exception groups, by shape: Python 3.10 has no such class.
+    held = getattr(error, "exceptions", None)
+    if isinstance(held, (tuple, list)):
+        for one in held:
+            if isinstance(one, BaseException):
+                yield from _first_failures(one, known, seen)
+    yield from _first_failures(error.__cause__ or error.__context__, known, seen)
+
+
+_enclosing: ContextVar[Enclosing | None] = ContextVar("agnt5_enclosing", default=None)
+
+
+def current_enclosing() -> Enclosing | None:
+    return _enclosing.get()
+
+
 def current_activation() -> ActivationExecution | None:
     """Return the active durable unit for downstream idempotency propagation."""
 
@@ -593,7 +658,14 @@ def display_parent_scope(correlation_id: str) -> Iterator[None]:
         _display_parent_correlation_id.reset(token)
 
 
-def _set_current_activation(decision: ActivationDecision) -> tuple[Token, Token, Token]:
+def _set_current_activation(
+    decision: ActivationDecision,
+    *,
+    identity: str = "",
+    interrupted: bool | None = None,
+    again: bool = False,
+    retried: bool = False,
+) -> tuple[Token, ...]:
     activation_token = _current_activation.set(
         ActivationExecution(
             activation_id=decision.activation_id,
@@ -601,23 +673,44 @@ def _set_current_activation(decision: ActivationDecision) -> tuple[Token, Token,
             idempotency_key=f"agnt5:{decision.activation_id}",
         )
     )
+    if interrupted is None:
+        outer = _enclosing.get()
+        interrupted = decision.attempt > 1 or (outer is not None and outer.interrupted)
+    enclosing = Enclosing(decision.activation_id, identity or decision.activation_id, interrupted)
     # The admitted activation now owns the work nested inside it, so a tool's
     # own model call hangs off the tool rather than the iteration that
     # described this activation.
-    return activation_token, _display_parent_correlation_id.set(""), _activation_ordinals.set({})
+    return (
+        activation_token,
+        _display_parent_correlation_id.set(""),
+        _activation_ordinals.set({}),
+        _enclosing.set(enclosing),
+        _questions.enter(enclosing.identity, again=again, retried=retried, resumed=interrupted),
+    )
 
 
-def _reset_current_activation(token: tuple[Token, Token, Token]) -> None:
-    activation_token, display_parent_token, ordinals_token = token
+def _reset_current_activation(token: tuple[Token, ...]) -> None:
+    activation_token, display_parent_token, ordinals_token, enclosing_token, questions_token = token
+    _enclosing.reset(enclosing_token)
     _activation_ordinals.reset(ordinals_token)
+    _questions.leave(questions_token)
     _display_parent_correlation_id.reset(display_parent_token)
     _current_activation.reset(activation_token)
+
+
+@dataclass(frozen=True)
+class Earlier:
+    """The result a piece of work had before, under another identity."""
+
+    result: Any
 
 
 class ActivationTransport(Protocol):
     """Coarse native boundary used by language-local workflow code."""
 
     async def begin(self, request: BeginActivationRequest) -> ActivationDecision: ...
+
+    async def find_step(self, project_id: str, run_id: str, step_key: str) -> bool: ...
 
     async def complete(
         self,
@@ -729,8 +822,31 @@ def _native_evidence(
 class NativeActivationTransport:
     """Typed Python adapter over the feature-gated PyO3 activation client."""
 
-    def __init__(self, native_client: Any) -> None:
+    def __init__(self, native_client: Any, endpoint: str | None = None) -> None:
         self._native_client = native_client
+        self._endpoint = endpoint
+        self._lookups: Any = None
+        self._connecting = asyncio.Lock()
+
+    async def find_step(self, project_id: str, run_id: str, step_key: str) -> bool:
+        """Whether a step with this key finished in the run, whatever its parent."""
+
+        async with self._connecting:
+            if self._lookups is None:
+                from .checkpoint import CheckpointClient
+
+                lookups = CheckpointClient(self._endpoint)
+                await lookups.connect()
+                self._lookups = lookups
+            lookups = self._lookups
+        try:
+            return await lookups.get_memoized_step(project_id, run_id, step_key) is not None
+        except Exception:
+            # Its connection doesn't take up a renewed certificate, so the next
+            # try makes a new one, unless another lookup already did.
+            if self._lookups is lookups:
+                self._lookups = None
+            raise
 
     async def write(self, write: ActivationWrite) -> ActivationWriteResult:
         """Record one step through the worker's shared write queue."""
@@ -1179,6 +1295,11 @@ def _chain_context(error: BaseException, cause: BaseException) -> None:
 _written_step: ContextVar[_WrittenStep | None] = ContextVar("agnt5_written_step", default=None)
 
 
+# As sdk-core's activation calls: six tries, each wait 100 ms longer.
+_LOOKUP_ATTEMPTS = 6
+_LOOKUP_RETRY_SECONDS = 0.1
+
+
 class ActivationClient:
     """Fail-closed activation operations over an injected native transport."""
 
@@ -1296,6 +1417,26 @@ class ActivationClient:
             waiters.discard(waiter)
             if not waiters and self._settled_waiters.get(run_id) is waiters:
                 del self._settled_waiters[run_id]
+
+    async def find_step(self, project_id: str, run_id: str, step_key: str) -> bool:
+        """Whether a step with this key finished in the run, whatever its parent.
+
+        Tries as often as sdk-core tries the other activation calls. A lookup
+        that still fails raises: taking it for "not found" could run a finished
+        step again.
+        """
+
+        for attempt in range(_LOOKUP_ATTEMPTS):
+            try:
+                return await self._transport.find_step(project_id, run_id, step_key)
+            except Exception as error:
+                if attempt + 1 == _LOOKUP_ATTEMPTS:
+                    raise ActivationError(
+                        ActivationErrorCode.UNKNOWN_OUTCOME,
+                        f"couldn't look up whether step {step_key!r} finished: {error}",
+                    ) from error
+                await asyncio.sleep(_LOOKUP_RETRY_SECONDS * (attempt + 1))
+        raise AssertionError("unreachable")
 
     async def begin(self, request: BeginActivationRequest) -> ActivationDecision:
         """Admit one activation and validate the runtime-owned identity."""
@@ -1499,6 +1640,9 @@ class ActivationClient:
         failure_is_result: bool = False,
         failure_is_raised_again: bool = False,
         step_writes: StepWrites | None = None,
+        before_execute: Callable[[ActivationDecision], Awaitable[Earlier | None]] | None = None,
+        on_failure_replayed: Callable[[], None] | None = None,
+        on_skipped: Callable[[int | None], None] | None = None,
     ) -> tuple[T, ActivationDecision | ActivationCompletionReceipt]:
         """Execute or replay one activation, returning only after durable acceptance.
 
@@ -1521,6 +1665,17 @@ class ActivationClient:
         attempt than the one the body ran as, the body runs again and
         ``on_admitted`` is called again for that attempt, so a caller that
         keeps state per admission replaces the earlier one.
+
+        ``before_execute`` is called once, when the runtime admits work it has
+        no result for. It can raise, which leaves the work unstarted and
+        records no failure, or return the result the work had earlier, which
+        is then recorded without running the work.
+
+        ``on_failure_replayed`` is called before the error of a failure an
+        earlier attempt recorded is raised again.
+
+        ``on_skipped`` is called when the work isn't run because it ended
+        before, with the attempt it ended as, or None when that isn't known.
         """
 
         if max_attempts is not None and max_attempts < 1:
@@ -1576,6 +1731,8 @@ class ActivationClient:
                             activation_id=decision.activation_id,
                             attempt=decision.attempt,
                         )
+                    if on_skipped is not None and not admitted:
+                        on_skipped(decision.attempt)
                     if on_admitted is not None and not admitted:
                         on_admitted(decision)
                     result = decode_output(decision.replay_output)
@@ -1595,6 +1752,10 @@ class ActivationClient:
                 if failure_is_result or failure_is_raised_again:
                     recorded = _recorded_failure(decision, failure_error_code)
                     if recorded is not None:
+                        if on_skipped is not None and not admitted:
+                            on_skipped(decision.attempt)
+                        if on_failure_replayed is not None:
+                            on_failure_replayed()
                         raise recorded if failure_is_result else _first_error(decision, recorded)
                 if decision.kind is not ActivationDecisionKind.EXECUTE:
                     raise _decision_error(decision)
@@ -1605,6 +1766,14 @@ class ActivationClient:
                     # the admitted attempt, an ordinary retry.
                     ran = None
                     admitted = False
+                if before_execute is not None and ran is None:
+                    earlier = await before_execute(decision)
+                    before_execute = None
+                    if earlier is not None:
+                        if on_skipped is not None:
+                            on_skipped(None)
+                        ran = _BodyOutcome(result=earlier.result)
+                        ran_attempt = decision.attempt
                 if on_admitted is not None and not admitted:
                     on_admitted(decision)
                 admitted = False
@@ -1705,6 +1874,22 @@ class ActivationClient:
                 "SuspensionRequestedException",
             }:
                 raise
+            enclosing = _enclosing.get()
+            # Not every activation is current while it runs, so this one may
+            # belong to the work outside it.
+            if (
+                enclosing is not None
+                and enclosing.failures
+                and enclosing.activation_id
+                == activation_id(
+                    request.project_id,
+                    request.run_id,
+                    request.parent_activation_id,
+                    request.kind,
+                    request.stable_key,
+                )
+            ):
+                enclosing.failed(user_error)
             return _BodyOutcome(error=user_error)
 
     def _failure(
@@ -2221,6 +2406,21 @@ def activation_id(
     return f"actv1_{digest}"
 
 
+def refuse_unrecorded_steps(metadata: Mapping[str, str] | None) -> None:
+    """Raise when this worker's own settings keep it from recording steps.
+
+    The native layer names the cause in the dispatch. Without it, the runtime
+    offers no durable steps or there is no worker, and steps run unrecorded.
+    """
+    cause = (metadata or {}).get("durable_activation_unavailable")
+    if cause:
+        raise ActivationError(
+            ActivationErrorCode.DURABILITY_UNAVAILABLE,
+            "this worker can't record steps or pauses, so a restart would run them again: "
+            + cause,
+        )
+
+
 def stable_step_key(name: str, ordinal: int, explicit_key: str | None = None) -> str:
     """Return the additive explicit key or sequential compatibility fallback."""
 
@@ -2594,11 +2794,23 @@ def _recorded_class(data: dict[str, Any]) -> type[Exception] | None:
     return found if isinstance(found, type) and issubclass(found, Exception) else None
 
 
+def recorded_step_error(decision: ActivationDecision) -> Exception | None:
+    """The error a step recorded as its final failure, or None."""
+
+    recorded = _recorded_failure(decision, "STEP_FAILED")
+    return _first_error(decision, recorded) if recorded is not None else None
+
+
 def _first_error(decision: ActivationDecision, recorded: _RecordedError) -> Exception:
     """The error ``recorded`` stands for, as the class the work first raised,
     or ``recorded`` itself when that class can't be raised again."""
 
-    data = _recorded_error_data(decision) or {}
+    return _error_as_first_raised(_recorded_error_data(decision) or {}, recorded)
+
+
+def _error_as_first_raised(data: dict[str, Any], recorded: _RecordedError) -> Exception:
+    """``_first_error`` for error data wherever it was saved."""
+
     message = str(recorded)
     try:
         cls = _recorded_class(data)
@@ -2623,6 +2835,7 @@ def _first_error(decision: ActivationDecision, recorded: _RecordedError) -> Exce
             error = cls.__new__(cls)
             # A KeyError shows its key quoted.
             error.args = (ast.literal_eval(message),) if cls is KeyError else (message,)
+            error.__dict__.update(data.get("attributes") or {})
         return error if str(error) == message else recorded
     except Exception:
         return recorded

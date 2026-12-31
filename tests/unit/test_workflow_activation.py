@@ -1217,6 +1217,7 @@ async def test_pause_checkpoint_leaves_out_step_inputs_resume_never_reads():
         await context.wait_for_user("Publish?")
 
     step_events = json.loads(caught.value.checkpoint_metadata["step_events"])
+    assert step_events.pop()["step_name"] == "__agnt5__/question@0"
     assert step_events == [
         {"step_name": "step:research", "handler_name": "research", "result": research},
         {"step_name": "step:report", "handler_name": "write_report", "result": "the report"},
@@ -1274,6 +1275,7 @@ async def test_pause_after_resume_saves_each_replayed_step_once():
         await context.wait_for_user("Continue?")
 
     step_events = json.loads(caught.value.checkpoint_metadata["step_events"])
+    assert step_events.pop()["step_name"] == "__agnt5__/question@0"
     assert step_events == [
         {"step_name": "step:load:0", "handler_name": "load", "result": {"notes": "cached"}},
     ]

@@ -13,10 +13,11 @@ from pathlib import Path
 from typing import Any, AsyncGenerator, Dict, List, Optional, Sequence, Tuple, Union
 
 from .. import lm
+from .._capture import span_payload_policy
 from .._connected_accounts import ConnectedAccount, check_accounts
 from .._ids import generate_cid
 from .._serialization import deserialize, serialize, serialize_to_str
-from .._telemetry import setup_module_logger, truncate_span_attribute_value
+from .._telemetry import setup_module_logger
 from ..activation import (
     ActivationDecision,
     ActivationKind,
@@ -79,7 +80,13 @@ from ..lm.events import (
 from ..lm.model_caps import rejects_sampling_params
 from ..lm.types import add_unique_citations, citations_from_dicts
 from ..state import is_durable_run
-from ..tool import Tool, ToolRegistry, _AgentCallbacks, require_agent_can_pause
+from ..tool import (
+    Tool,
+    ToolRegistry,
+    _AgentCallbacks,
+    _find_workflow_context,
+    require_agent_can_pause,
+)
 from ..types import TriggerSpec
 from .agents_md import AgentsMdSource, load_agents_md, render_guidance
 from .context import AgentContext
@@ -142,11 +149,6 @@ def _serialize_tool_result(result: Any) -> str:
 
     # Use centralized serialization that handles Pydantic models, dataclasses, etc.
     return serialize_to_str(result)
-
-
-def _serialize_span_data(value: Any) -> str:
-    """Serialize and bound data stored as OpenTelemetry span attributes."""
-    return truncate_span_attribute_value(_serialize_tool_result(value))
 
 
 def _resolved_handoff_history(history: Sequence[Any]) -> List[Any]:
@@ -1169,6 +1171,11 @@ class Agent:
             admitted = decision
             activation_token = _set_current_activation(decision)
 
+        def on_skipped(attempt):
+            workflow_ctx = _find_workflow_context(ctx)
+            if workflow_ctx is not None:
+                workflow_ctx._questions.skipped(attempt=attempt)
+
         async def execute() -> Dict[str, Any]:
             # The CHILD activation is this agent's agent.* record: the run loop
             # skips its own lifecycle events and parents iterations to it.
@@ -1194,6 +1201,7 @@ class Agent:
                     decode_output=deserialize,
                     latency_ms=lambda: int((_time.monotonic() - started_at) * 1000),
                     on_admitted=on_admitted,
+                    on_skipped=on_skipped,
                     failure_error_code="CHILD_FAILED",
                     failure_retryable=True,
                     failure_external_outcome_certainty="UNKNOWN",
@@ -1729,6 +1737,10 @@ class Agent:
             # Create span for tracing (uses contextvar for async-safe parent-child linking)
             from ..tracing import create_span
 
+            # The message and the answer can hold personal data, so a span
+            # carries them only if the user opted in.
+            payload_policy = span_payload_policy(context)
+
             with create_span(
                 self.name,
                 "agent",
@@ -1737,7 +1749,7 @@ class Agent:
                     "agent.name": self.name,
                     "agent.model": self.model_name,
                     "agent.max_iterations": str(self.max_iterations),
-                    "input.data": _serialize_span_data({"message": user_message}),
+                    **payload_policy.attributes("input", {"message": user_message}),
                 },
             ) as span:
                 all_tool_calls: List[Dict[str, Any]] = (
@@ -2041,8 +2053,8 @@ class Agent:
                                         yield tool_completed_event
                                         sequence += 1
 
-                                        # Add output data to span for trace visibility
-                                        span.set_attribute("output.data", _serialize_span_data(result["output"]))
+                                        for key, value in payload_policy.attributes("output", result["output"]).items():
+                                            span.set_attribute(key, value)
 
                                         agent_result = AgentResult(
                                             output=result["output"],
@@ -2263,8 +2275,8 @@ class Agent:
                                 metadata={"name": self.name},
                             ))
 
-                        # Add output data to span for trace visibility
-                        span.set_attribute("output.data", _serialize_span_data(response_text))
+                        for key, value in payload_policy.attributes("output", response_text).items():
+                            span.set_attribute(key, value)
 
                         agent_result = AgentResult(
                             output=response_text,

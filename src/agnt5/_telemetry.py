@@ -14,8 +14,6 @@ _module_loggers: weakref.WeakKeyDictionary[logging.Logger, Optional[int]] = weak
 _telemetry_initialized = False
 _EXECUTION_LOGGER_NAME = "agnt5.execution"
 
-_DEFAULT_SPAN_ATTRIBUTE_VALUE_MAX_CHARS = 8192
-
 # Standard logging kwargs that should NOT be treated as custom attributes
 _STANDARD_LOGGING_KWARGS = frozenset({
     'exc_info', 'stack_info', 'stacklevel', 'extra'
@@ -327,27 +325,6 @@ def set_log_level(level: Union[int, str]) -> None:
         for handler in logger.handlers:
             if not isinstance(handler, OpenTelemetryHandler):
                 handler.setLevel(effective_level)
-
-
-def _span_attribute_value_max_chars() -> int:
-    """Resolve max chars retained for large string span attributes."""
-    import os
-
-    raw = os.environ.get("AGNT5_SPAN_ATTRIBUTE_VALUE_MAX_CHARS")
-    if raw is None:
-        return _DEFAULT_SPAN_ATTRIBUTE_VALUE_MAX_CHARS
-    try:
-        return max(0, int(raw))
-    except ValueError:
-        return _DEFAULT_SPAN_ATTRIBUTE_VALUE_MAX_CHARS
-
-
-def truncate_span_attribute_value(value: str) -> str:
-    """Bound large span attribute values while preserving size visibility."""
-    max_chars = _span_attribute_value_max_chars()
-    if len(value) <= max_chars:
-        return value
-    return f"{value[:max_chars]}...[truncated, original_chars={len(value)}]"
 
 
 def _effective_context_log_level(log_level: Optional[int] = None) -> int:

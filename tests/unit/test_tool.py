@@ -765,12 +765,18 @@ def _confirmation_probe():
     return ToolRegistry.get("delete_record"), calls
 
 
-def _workflow_ctx(answers):
+def _workflow_ctx(answers, earlier=None):
     from agnt5.workflow import WorkflowContext, WorkflowEntity
 
     entity = WorkflowEntity(run_id="confirm-run")
+    if earlier is not None:
+        entity._completed_steps = dict(earlier._completed_steps)
+        entity._step_events = list(earlier._step_events)
     for index, answer in enumerate(answers):
-        entity._completed_steps[f"user_response:confirm-run:{index}"] = answer
+        if not entity.has_completed_step(f"user_response:confirm-run:{index}"):
+            entity._pause_index = index
+            entity.inject_user_response(answer)
+    entity._pause_index = 0
     ctx = WorkflowContext(workflow_entity=entity, run_id="confirm-run")
     ctx._is_replay = bool(answers)
     return ctx
@@ -877,10 +883,7 @@ async def test_confirmation_inside_an_activation_refuses_to_run():
 
 def _resumed_ctx(first_ctx, answers):
     """A context for the resumed run: the first run's steps plus the answers."""
-    ctx = _workflow_ctx(answers)
-    for key, value in first_ctx._workflow_entity._completed_steps.items():
-        ctx._workflow_entity._completed_steps.setdefault(key, value)
-    return ctx
+    return _workflow_ctx(answers, first_ctx._workflow_entity)
 
 
 @pytest.mark.asyncio

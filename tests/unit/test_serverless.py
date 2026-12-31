@@ -5,6 +5,9 @@ import hashlib
 import hmac
 import io
 import json
+import re
+import subprocess
+import sys
 import time
 import warnings
 from typing import Any, cast
@@ -674,8 +677,31 @@ def test_webhook_secret_warning_names_the_integration_and_trigger_to_use() -> No
     assert WEBHOOK_SECRET_VALUE not in message
     assert "integration" in message
     assert "webhook(" in message
-    # Points at the user's decorator line, not at SDK internals.
-    assert warning.filename == __file__
+    # It is still accepted, so the warning can't name a release that is out.
+    assert not re.search(r"\d+\.\d+", message)
+    # Names the user's decorator line.
+    assert re.match(rf"{re.escape(__file__)}:\d+: ", message)
+
+
+def test_webhook_secret_warning_does_not_print_the_secret(tmp_path) -> None:
+    """Python prints the source line a warning points at, and worker logs keep it."""
+    app = tmp_path / "app.py"
+    app.write_text(
+        "from agnt5 import workflow\n"
+        f'@workflow(name="a", webhook=True, webhook_secret="{WEBHOOK_SECRET_VALUE}")\n'
+        "async def a(ctx): ...\n"
+        f'@workflow(name="b", webhook=True, webhook_secret="{WEBHOOK_SECRET_VALUE}")\n'
+        "async def b(ctx): ...\n"
+    )
+
+    result = subprocess.run(
+        [sys.executable, str(app)], capture_output=True, text=True, timeout=60, check=True
+    )
+
+    assert WEBHOOK_SECRET_VALUE not in result.stdout + result.stderr
+    # Each workflow is still reported.
+    assert f"{app}:2: " in result.stderr
+    assert f"{app}:4: " in result.stderr
 
 
 @pytest.mark.asyncio

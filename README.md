@@ -259,9 +259,10 @@ dispatch still require a signing secret, regardless of this SDK option.
 
 ## Span payload privacy
 
-Worker dispatch spans and workflow function spans omit `input.data` and
-`output.data` by default. Identity, status, timing, and native payload-size
-attributes remain available. To opt in, set
+The spans of worker dispatches, workflow functions, agents and tools omit
+`input.data` and `output.data` by default: arguments, results, messages and
+answers. Identity, status, timing, and native payload-size attributes remain
+available. To opt in, set
 `AGNT5_CAPTURE_CONTENT_MODE=redacted` (or `full`). Both modes always redact known
 credential fields, including nested `bot_token` and `Authorization`, before
 serialization and truncation. Embedded JSON strings are decoded for redaction.
@@ -272,7 +273,8 @@ where `redact(value)` is a synchronous function. It receives a detached,
 JSON-safe copy of each opted-in input and output, after credential redaction.
 Return the replacement value or `None` to omit that payload. The SDK applies
 credential redaction again after the hook. A hook or serialization error omits
-the payload without logging its contents. Nested workflows inherit this policy.
+the payload without logging its contents. Nested workflows, agents and tools
+inherit this policy.
 Hooks must be fast and must not log sensitive values.
 
 `AGNT5_CAPTURE=off` disables these span payloads even with an explicit mode.
@@ -286,9 +288,23 @@ on their former default must opt in explicitly.
 
 This policy does not change handler arguments, results, durable checkpoints,
 replay bytes, chat reply credentials, user-authored logs, or exception attributes.
-It does not govern the native LM client's content recording or other SDKs.
+It does not govern model call spans, which still record prompts and answers
+unless you set `AGNT5_LLM_CAPTURE_CONTENT=false`, or other SDKs.
 Removing credentials from gateway-produced run input needs a separate producer
 and secret-resolution contract; redacting spans does not remove stored run input.
+
+## Telemetry export
+
+A worker sends traces, logs and metrics only when `OTEL_EXPORTER_OTLP_ENDPOINT`
+names a collector. Workers that AGNT5 runs and `agnt5 dev` set it for you. Set
+`OTEL_SDK_DISABLED=true` to turn all of it off, even when an endpoint is set. Any
+other value leaves it on. Run events, which Studio shows, are not telemetry and
+are still sent.
+
+Reports of the SDK's own errors go to the AGNT5 team, not to your collector, and
+have their own switches. Stable releases send none unless you set
+`AGNT5_ENABLE_SDK_TELEMETRY=true`; pre-releases send them unless you set
+`AGNT5_DISABLE_SDK_TELEMETRY=true`.
 
 ## Development
 

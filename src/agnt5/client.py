@@ -94,6 +94,30 @@ def _with_calling_run(headers: Dict[str, str]) -> Dict[str, str]:
     return _with_run_lease(headers)
 
 
+def _with_batch_calling_run(
+    headers: Dict[str, str],
+    metadata: Optional[Dict[str, str]],
+    items: List[Dict[str, Any]],
+) -> Dict[str, str]:
+    """Name the calling run as the parent of every item that names none.
+
+    A header would win over the parents the caller named, so when an item names
+    its own, the others carry the calling run in their metadata.
+    """
+    if (metadata or {}).get("parent_run_id"):
+        return _with_run_lease(headers)
+    unnamed = [item for item in items if not (item.get("metadata") or {}).get("parent_run_id")]
+    if len(unnamed) == len(items):
+        return _with_calling_run(headers)
+    run_id, root_run_id = _calling_run()
+    if run_id:
+        calling = {"parent_run_id": run_id, "root_run_id": root_run_id or run_id}
+        for item in unnamed:
+            # A new dict, since this one is the caller's own.
+            item["metadata"] = {**(item.get("metadata") or {}), **calling}
+    return _with_run_lease(headers)
+
+
 def _response_wait_ms(seconds: float) -> int:
     import math
 
@@ -236,6 +260,38 @@ def _stream_chunk(payload: Dict[str, Any]) -> Any:
         if key in payload:
             return payload[key]
     return None
+
+
+def _is_unavailable(error: httpx.HTTPStatusError) -> bool:
+    """A 503: the server can't answer for now, which says nothing about the run."""
+    return error.response.status_code == 503
+
+
+def _unavailable_result(run_id: str, response: httpx.Response) -> RunResponse[Any]:
+    """The result for a 503. A proxy can answer with a body of its own, so only
+    the error is read from it: nothing in it counts as the run's status or output."""
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        data = {}
+    error = data.get("error")
+    detail = error if isinstance(error, dict) else {"message": error}
+    metadata = data.get("metadata")
+    return parse_run_response(
+        {
+            "run_id": run_id,
+            "status_code": 500,
+            "status": "unknown",
+            "error": {
+                "code": str(detail.get("code") or data.get("error_code") or "SERVICE_UNAVAILABLE"),
+                "message": str(detail.get("message") or "Service unavailable"),
+                "details": detail.get("details"),
+            },
+            "metadata": metadata if isinstance(metadata, dict) else None,
+        }
+    )
 
 
 class Client:
@@ -653,28 +709,52 @@ class Client:
     def get_result(self, run_id: str) -> RunResponse[Any]:
         """Get the result of a completed run.
 
+        Every HTTP 503, as in a brief server outage, returns the status
+        ``RunStatus.UNKNOWN``, whatever its body holds. ``is_error`` is true for
+        it too, but it doesn't mean the run failed: call again, or use
+        ``wait_for_result``, which keeps trying until its timeout.
+
         Args:
             run_id: The run ID returned from submit()
 
         Returns:
-            RunResponse containing the output (check is_error for failures)
+            RunResponse containing the output (check is_error for failures,
+            and status for ``RunStatus.UNKNOWN`` first)
 
         Raises:
-            httpx.HTTPError: If the HTTP request fails
+            httpx.HTTPError: If the HTTP request fails, or the server answers
+                with an error other than 404 or 503 that isn't JSON
 
         Example:
             ```python
             result = client.get_result(run_id)
             if result.is_success:
                 print(result.output)
+            elif result.status == RunStatus.UNKNOWN:
+                print(f"No result yet: {result.error}")
             elif result.is_error:
                 print(f"Run failed: {result.error}")
                 result.raise_for_status()  # Raises RunError
             ```
         """
-        url = urljoin(self.gateway_url + "/", f"v1/result/{run_id}")
+        return self._read_result(run_id, self._fetch_result(run_id))
 
-        response = self._client.get(url, headers=self._build_headers())
+    def _fetch_result(self, run_id: str) -> httpx.Response:
+        url = urljoin(self.gateway_url + "/", f"v1/result/{run_id}")
+        return self._client.get(url, headers=self._build_headers())
+
+    def _finished_result(self, run_id: str) -> RunResponse[Any]:
+        """``get_result`` for a wait: raises on a 503, which says nothing about
+        the run, so that the wait goes on."""
+        response = self._fetch_result(run_id)
+        if response.status_code == 503:
+            response.raise_for_status()
+        return self._read_result(run_id, response)
+
+    @staticmethod
+    def _read_result(run_id: str, response: httpx.Response) -> RunResponse[Any]:
+        if response.status_code == 503:
+            return _unavailable_result(run_id, response)
 
         # Handle 404 - run not complete or not found
         if response.status_code == 404:
@@ -731,8 +811,23 @@ class Client:
     def wait_for_output(
         self, run_id: str, timeout: float = 300.0, poll_interval: float = 1.0
     ) -> Any:
-        """Wait for completion and resolve the final output."""
-        return self.resolve_output(self.wait_for_result(run_id, timeout, poll_interval))
+        """Wait for completion and resolve the final output.
+
+        Keeps trying when the server answers 503, as it does while it restarts.
+        """
+        import time
+
+        start_time = time.time()
+        result = self.wait_for_result(run_id, timeout, poll_interval)
+        while True:
+            try:
+                return self.resolve_output(result)
+            except httpx.HTTPStatusError as error:
+                # Another try would start after the timeout.
+                late = time.time() - start_time + poll_interval >= timeout
+                if late or not _is_unavailable(error):
+                    raise
+            time.sleep(poll_interval)
 
     def wait_for_result(
         self,
@@ -743,6 +838,8 @@ class Client:
         """Wait for a run to complete and return the result.
 
         This polls the status endpoint until the run completes or times out.
+        It keeps polling when the server answers 503, as it does while it
+        restarts.
 
         Args:
             run_id: The run ID returned from submit()
@@ -771,6 +868,7 @@ class Client:
         import time
 
         start_time = time.time()
+        unavailable = False
 
         while True:
             # Check timeout
@@ -783,17 +881,20 @@ class Client:
                         "status": "timeout",
                         "error": {
                             "code": "TIMEOUT",
-                            "message": f"Timeout waiting for run to complete after {timeout}s",
+                            "message": f"Timeout waiting for run to complete after {timeout}s"
+                            + ("; the server last answered 503" if unavailable else ""),
                         },
                     }
                 )
 
-            # Get current status
-            status = self.get_status(run_id)
-
-            # Check if complete
-            if status.is_complete:
-                return self.get_result(run_id)
+            try:
+                if self.get_status(run_id).is_complete:
+                    return self._finished_result(run_id)
+                unavailable = False
+            except httpx.HTTPStatusError as error:
+                if not _is_unavailable(error):
+                    raise
+                unavailable = True
 
             # Wait before next poll
             time.sleep(poll_interval)
@@ -1508,7 +1609,7 @@ class Client:
             ),
             idempotency_key,
         )
-        _with_run_lease(headers)
+        _with_batch_calling_run(headers, metadata, batch_items)
         response = self._client.post(url, json=request_body, headers=headers, timeout=timeout)
         response.raise_for_status()
 
@@ -2617,19 +2718,41 @@ class AsyncClient:
     async def get_result(self, run_id: str) -> RunResponse[Any]:
         """Get the result of a completed run.
 
+        Every HTTP 503, as in a brief server outage, returns the status
+        ``RunStatus.UNKNOWN``, whatever its body holds. ``is_error`` is true for
+        it too, but it doesn't mean the run failed: call again, or use
+        ``wait_for_result``, which keeps trying until its timeout.
+
         Args:
             run_id: The run ID returned from submit()
 
         Returns:
-            RunResponse containing the output (check is_error for failures)
+            RunResponse containing the output (check is_error for failures,
+            and status for ``RunStatus.UNKNOWN`` first)
 
         Raises:
-            httpx.HTTPError: If the HTTP request fails
+            httpx.HTTPError: If the HTTP request fails, or the server answers
+                with an error other than 404 or 503 that isn't JSON
         """
+        return self._read_result(run_id, await self._fetch_result(run_id))
+
+    async def _fetch_result(self, run_id: str) -> httpx.Response:
         client = await self._ensure_client()
         url = urljoin(self.gateway_url + "/", f"v1/result/{run_id}")
+        return await client.get(url, headers=self._build_headers())
 
-        response = await client.get(url, headers=self._build_headers())
+    async def _finished_result(self, run_id: str) -> RunResponse[Any]:
+        """``get_result`` for a wait: raises on a 503, which says nothing about
+        the run, so that the wait goes on."""
+        response = await self._fetch_result(run_id)
+        if response.status_code == 503:
+            response.raise_for_status()
+        return self._read_result(run_id, response)
+
+    @staticmethod
+    def _read_result(run_id: str, response: httpx.Response) -> RunResponse[Any]:
+        if response.status_code == 503:
+            return _unavailable_result(run_id, response)
 
         if response.status_code == 404:
             try:
@@ -2685,16 +2808,35 @@ class AsyncClient:
     async def wait_for_output(
         self, run_id: str, timeout: float = 300.0, poll_interval: float = 1.0
     ) -> Any:
-        """Wait for completion and resolve the final output."""
-        return await self.resolve_output(await self.wait_for_result(run_id, timeout, poll_interval))
+        """Wait for completion and resolve the final output.
+
+        Keeps trying when the server answers 503, as it does while it restarts.
+        """
+        import time
+
+        started = time.monotonic()
+        result = await self.wait_for_result(run_id, timeout, poll_interval)
+        while True:
+            try:
+                return await self.resolve_output(result)
+            except httpx.HTTPStatusError as error:
+                # Another try would start after the timeout.
+                late = time.monotonic() - started + poll_interval >= timeout
+                if late or not _is_unavailable(error):
+                    raise
+            await asyncio.sleep(poll_interval)
 
     async def wait_for_result(
         self, run_id: str, timeout: float = 300.0, poll_interval: float = 1.0
     ) -> RunResponse[Any]:
-        """Poll asynchronously until a run completes or the timeout expires."""
+        """Poll asynchronously until a run completes or the timeout expires.
+
+        Keeps polling when the server answers 503, as it does while it restarts.
+        """
         import time
 
         started = time.monotonic()
+        unavailable = False
         while True:
             remaining = timeout - (time.monotonic() - started)
             if remaining <= 0:
@@ -2705,13 +2847,19 @@ class AsyncClient:
                         "status": "timeout",
                         "error": {
                             "code": "TIMEOUT",
-                            "message": f"Timeout waiting for run to complete after {timeout}s",
+                            "message": f"Timeout waiting for run to complete after {timeout}s"
+                            + ("; the server last answered 503" if unavailable else ""),
                         },
                     }
                 )
-            status = await self.get_status(run_id)
-            if status.is_complete:
-                return await self.get_result(run_id)
+            try:
+                if (await self.get_status(run_id)).is_complete:
+                    return await self._finished_result(run_id)
+                unavailable = False
+            except httpx.HTTPStatusError as error:
+                if not _is_unavailable(error):
+                    raise
+                unavailable = True
             await asyncio.sleep(min(poll_interval, remaining))
 
     def entity(self, entity_type: str, key: str) -> "AsyncEntityProxy":
@@ -3111,7 +3259,7 @@ class AsyncClient:
             ),
             idempotency_key,
         )
-        _with_run_lease(headers)
+        _with_batch_calling_run(headers, metadata, batch_items)
         response = await client.post(url, json=request_body, headers=headers, timeout=timeout)
         response.raise_for_status()
 
