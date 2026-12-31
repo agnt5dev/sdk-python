@@ -2910,9 +2910,19 @@ def _decision_error(
         ActivationDecisionKind.CANCELLED: "activation was cancelled",
         ActivationDecisionKind.UNKNOWN_OUTCOME: "activation has an unknown external outcome",
     }
-    return ActivationError(
+    error = ActivationError(
         codes.get(decision.kind, ActivationErrorCode.UNKNOWN_OUTCOME),
         decision.message or messages.get(decision.kind, "runtime returned an invalid decision"),
         activation_id=decision.activation_id,
         attempt=decision.attempt,
     )
+    data = _recorded_error_data(decision) or {}
+    if data.get("reads_lost_state") is True:
+        # A model call's failure isn't raised again as it was. But a run that
+        # failed on a lost value isn't tried again, so the error says that much.
+        recorded = _RecordedError(
+            str(data.get("message") or ""), error_type=str(data.get("type") or "")
+        )
+        recorded.reads_lost_state = True
+        error.__cause__ = recorded
+    return error

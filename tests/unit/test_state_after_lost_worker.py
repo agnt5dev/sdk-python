@@ -16,6 +16,7 @@ import pytest
 from agnt5 import StateLoadError, step, tool
 from agnt5._serialization import serialize
 from agnt5._state_adapter import StateAdapter
+from agnt5._step_state import _current_log
 from agnt5.activation import (
     ActivationClient,
     ActivationCompletionReceipt,
@@ -661,6 +662,49 @@ async def test_a_list_edited_in_place_comes_back(base, journal):
 # When it is off, or there is nothing to record.
 
 
+async def test_what_a_cancelled_step_edited_is_in_the_step_around_it(base, journal):
+    """The step around it goes on, with the edit in its state."""
+    ship = dies_once()
+
+    async def handler(ctx):
+        ctx.state.set("rows", [1])
+
+        async def slow():
+            ctx.state.get("rows").append(2)
+            await asyncio.sleep(60)
+
+        async def load():
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(ctx.step("slow", slow, key="slow"), 0.01)
+
+        await ctx.step("load", load)
+        await ctx.step("ship", ship)
+        return ctx.state.get("rows")
+
+    runtime = Runtime()
+    await lose_worker(runtime, base, handler)
+    assert output(await dispatch(runtime, base, handler), journal) == [1, 2]
+
+
+async def test_a_cancelled_step_keeps_no_copy_of_the_state(base, journal):
+    kept = []
+
+    async def handler(ctx):
+        ctx.state.set("rows", [1])
+
+        async def slow():
+            ctx.state.to_dict()
+            await asyncio.sleep(60)
+
+        for attempt in range(3):
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(ctx.step("slow", slow, key=f"slow-{attempt}"), 0.01)
+        kept.extend(_current_log.get()._have_whole)
+
+    output(await dispatch(Runtime(), base, handler), journal)
+    assert kept == []
+
+
 async def test_nothing_is_sent_or_saved_without_the_capability(base, journal):
     async def handler(ctx):
         await ctx.step("pay", lambda: ctx.state.set("order", LARGE))
@@ -818,6 +862,49 @@ async def test_a_step_that_failed_on_a_lost_value_still_ends_the_run_on_the_next
     runtime = Runtime()
     await lose_worker(runtime, base, handler)
     await lose_worker(runtime, base, handler)
+    _, tried_again = failure(await dispatch(runtime, base, handler), journal)
+    assert not tried_again
+
+
+@pytest.mark.parametrize("streamed", [True, False])
+async def test_a_model_callback_that_failed_on_a_lost_value_ends_the_run_on_the_next_worker(
+    base, journal, monkeypatch, streamed
+):
+    """The worker is lost after the model call's failure is recorded, and before the run's."""
+    fail = dies_once()
+    streaming_provider(monkeypatch, "one", "two")
+    # An agent with tools asks such a provider without a stream.
+    monkeypatch.setattr(
+        LMClient,
+        "supports_streaming_tools_for_provider",
+        staticmethod(lambda _provider: streamed),
+    )
+
+    async def where(ctx):
+        @tool
+        async def look_up(tool_ctx):
+            """Look something up."""
+
+        agent = Agent(
+            name="writer",
+            model="openai/gpt-4o-mini",
+            instructions="Write.",
+            tools=[look_up],
+            # The reply, as the test's provider can only stream.
+            before_model_callback=lambda _ctx, _request: GenerateResponse(text="one two"),
+            after_model_callback=lambda _ctx, _request, _response: ctx.state.get("doc"),
+        )
+        try:
+            await agent.run("Count", context=ctx)
+        except Exception:
+            fail()
+            raise
+
+    handler = reads_lost(where)
+    runtime = Runtime()
+    await lose_worker(runtime, base, handler)
+    await lose_worker(runtime, base, handler)
+    assert [failed["error_code"] for failed in runtime.failed.values()] == ["MODEL_FAILED"]
     _, tried_again = failure(await dispatch(runtime, base, handler), journal)
     assert not tried_again
 

@@ -524,6 +524,8 @@ class StepChanges:
             self._end()
         finally:
             self._open = False
+            # Here, as a cancelled try notes nothing but is over too.
+            self._let_go()
             _running_step.reset(token)
             self.asking()
 
@@ -734,10 +736,14 @@ class StepChanges:
         log = self._log
         with log.lock:
             self._note_edits()
+            self._written = _Written(self._latest) if self._latest else None
+
+    def _let_go(self) -> None:
+        """Keep no more of the state: each copy is kept up to date while it's here."""
+        with self._log.lock:
             self._reads.clear()
             self._whole = None
-            log._have_whole.discard(self)
-            self._written = _Written(self._latest) if self._latest else None
+            self._log._have_whole.discard(self)
 
     def _note_edits(self) -> None:
         log = self._log
@@ -748,6 +754,10 @@ class StepChanges:
             log._touch(key, value)
             log._note(steps, key, value)
 
+        # A step beside this one can have edited the same object and still run.
+        # Its edit is recorded here too, and made twice if the worker is lost
+        # before that step ends. Which of them made it isn't known, and leaving
+        # it out would lose the edits this step did make.
         for key, (value, before) in self._reads.items():
             own = self._latest.by_key.get(key)
             if own is not None and own.value is value:
