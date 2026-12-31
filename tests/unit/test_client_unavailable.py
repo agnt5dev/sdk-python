@@ -6,6 +6,7 @@ import httpx
 import pytest
 
 from agnt5.client import AsyncClient, Client, RunError
+from agnt5.responses import RunStatus
 
 pytestmark = pytest.mark.parametrize("client_class", [Client, AsyncClient])
 
@@ -46,7 +47,9 @@ async def call(client_class, gateway, method, *args, **kwargs):
     return await answer if inspect.isawaitable(answer) else answer
 
 
-@pytest.mark.parametrize("busy_result", [BUSY, httpx.Response(503, content=b"<html>")])
+@pytest.mark.parametrize(
+    "busy_result", [BUSY, httpx.Response(503, content=b"<html>"), httpx.Response(503)]
+)
 async def test_wait_for_result_waits_through_503(client_class, busy_result):
     running = {"run_id": "run-1", "status": "running"}
     completed = {"run_id": "run-1", "status": "completed"}
@@ -112,3 +115,46 @@ async def test_wait_for_output_still_raises_a_failed_run(client_class):
     failed = {"run_id": "run-1", "status": "failed", "error": "card declined"}
     with pytest.raises(RunError, match="card declined"):
         await call(client_class, Gateway(result=[failed]), "wait_for_output", "run-1")
+
+
+@pytest.mark.parametrize(
+    "body, code, message",
+    [
+        (b'{"status": "completed", "output": "not from the run"}', None, None),
+        (b'{"status": "failed", "error": "restarting"}', None, "restarting"),
+        (b'{"status_code": 200, "status": "completed", "result": {"output": 1}}', None, None),
+        (b'{"error": "restarting", "error_code": "UNAVAILABLE"}', "UNAVAILABLE", "restarting"),
+        (b'{"error": {"code": "BUSY", "message": "try later"}}', "BUSY", "try later"),
+        (b'{"message": "restarting"}', None, None),
+        (b"{}", None, None),
+        (b'["restarting"]', None, None),
+        (b"null", None, None),
+        (b"upstream unavailable", None, None),
+        (b"<html>\xff", None, None),
+        (b"", None, None),
+    ],
+)
+async def test_get_result_is_unknown_on_503(client_class, body, code, message):
+    gateway = Gateway(result=[httpx.Response(503, content=body)])
+    result = await call(client_class, gateway, "get_result", "run-1")
+    assert result.status is RunStatus.UNKNOWN and result.run_id == "run-1"
+    assert result.is_error and not result.is_success and not result.is_pending
+    assert result.output is None
+    assert result.error.code == (code or "SERVICE_UNAVAILABLE")
+    assert result.error.message == (message or "Service unavailable")
+    assert len(gateway.calls) == 1
+
+
+async def test_get_result_still_returns_a_failed_run_from_another_error(client_class):
+    failed = {"run_id": "run-1", "status": "failed", "error": "declined", "error_code": "CARD"}
+    gateway = Gateway(result=[httpx.Response(500, json=failed)])
+    result = await call(client_class, gateway, "get_result", "run-1")
+    assert result.status is RunStatus.FAILED and result.is_error
+    assert (result.error.code, result.error.message) == ("CARD", "declined")
+
+
+@pytest.mark.parametrize("status_code", [500, 502, 504])
+async def test_get_result_still_raises_another_error_that_is_not_json(client_class, status_code):
+    gateway = Gateway(result=[httpx.Response(status_code, content=b"<html>")])
+    with pytest.raises(httpx.HTTPStatusError, match=str(status_code)):
+        await call(client_class, gateway, "get_result", "run-1")

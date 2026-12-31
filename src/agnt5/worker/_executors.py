@@ -554,6 +554,9 @@ def _end_lost_attempt(
     execution = current_execution()
     if execution is not None:
         discard_progress_execution(execution)
+        if execution.replaced:
+            # Stopped for the run's new attempt, not because it was cancelled.
+            event, reason = _RUN_SUPERSEDED, "new_lease"
     # Nor keep its reads of durable state: the dispatch would flush them, once
     # this returns, against the authority the attempt lost, and that error
     # would replace the answer below.
