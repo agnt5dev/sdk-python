@@ -2855,21 +2855,24 @@ class Agent:
         try:
             # Run the streaming core loop - yields LM events, tool events, and final result
             result = None
-            async for item in self._run_core(
+            # Closing this stream closes the loop with it, which stops the
+            # tools that are still running.
+            async with aclosing(self._run_core(
                 user_message=user_message,
                 context=context,
                 history=history,
                 prompt_context=prompt_context,
                 sequence_start=sequence,
-            ):
-                if isinstance(item, AgentResult):
-                    # Final result - convert to agent.completed event
-                    result = item
-                    sequence = getattr(item, '_last_sequence', sequence)
-                elif isinstance(item, Event):
-                    # Forward LM and tool events
-                    yield item
-                    sequence = item.sequence + 1 if hasattr(item, 'sequence') else sequence
+            )) as items:
+                async for item in items:
+                    if isinstance(item, AgentResult):
+                        # Final result - convert to agent.completed event
+                        result = item
+                        sequence = getattr(item, '_last_sequence', sequence)
+                    elif isinstance(item, Event):
+                        # Forward LM and tool events
+                        yield item
+                        sequence = item.sequence + 1 if hasattr(item, 'sequence') else sequence
 
             # Yield agent.completed event with the result
             if result:

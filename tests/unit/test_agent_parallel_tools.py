@@ -197,7 +197,8 @@ async def test_agents_running_together_keep_their_own_sandbox():
 
 
 @pytest.mark.asyncio
-async def test_stopping_a_stream_stops_the_calls_still_running():
+@pytest.mark.parametrize("start", ["_run_core", "stream"])
+async def test_stopping_a_stream_stops_the_calls_still_running(start):
     started = asyncio.Event()
     cancelled = []
 
@@ -219,7 +220,7 @@ async def test_stopping_a_stream_stops_the_calls_still_running():
         reply_with(("1", "look", {"x": "quick"}), ("2", "look", {"x": "slow"}))
     )
     agent = Agent(name="stopped", model=model, instructions="go", tools=[look])
-    events = agent._run_core("go")
+    events = getattr(agent, start)("go")
     async with asyncio.timeout(2):
         async for event in events:
             if isinstance(event, ToolCallCompleted):
