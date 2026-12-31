@@ -19,7 +19,7 @@ from typing import (
 )
 
 from ..exceptions import WaitingForUserInputException, _fails_the_run
-from ..tool import tool_policy_decides
+from ..tool import _find_workflow_context, tool_policy_decides
 
 
 @dataclass
@@ -137,6 +137,17 @@ def _replays_by_position(context: Any) -> bool:
     return False
 
 
+def _paused_on_an_earlier_version(context: Any) -> bool:
+    """Whether the run goes on from a pause that an earlier version saved.
+
+    Its answers are found by the order of the questions, which is only certain
+    while the calls run one after another, as they did there.
+    """
+
+    numbers = getattr(_find_workflow_context(context), "_step_numbers", None)
+    return numbers is not None and numbers.old_run
+
+
 def _agents_under(agent: Any, seen: Optional[Set[int]] = None) -> Iterator[Any]:
     """``agent`` and every agent it can run."""
 
@@ -224,7 +235,7 @@ def group_tool_calls(
     ``limit`` of 1 every call is.
     """
 
-    if limit == 1:
+    if limit == 1 or _paused_on_an_earlier_version(context):
         return [[(index, call)] for index, call in enumerate(calls)]
     ids = Counter(call["id"] for call in calls if call.get("id"))
     groups: List[List[Tuple[int, Dict[str, Any]]]] = []

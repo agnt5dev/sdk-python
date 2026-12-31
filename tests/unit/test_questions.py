@@ -1031,3 +1031,13 @@ async def test_child_agents_of_one_reply_whose_tools_ask_dont_ask_at_once():
     assert await run.finish() == "done"
     assert run.asked == ["A", "B"]
     assert ran == ["A", "A", "B", "B"]
+
+
+async def test_an_old_run_makes_the_calls_of_one_reply_one_at_a_time():
+    """Its answers are matched by position, which calls run together can change."""
+    ran = []
+    workflow = asking_together(ran, "A", "B")
+    run = Run(workflow)
+    run.saved_by_an_earlier_version("one")
+    assert await run.finish() == "done"
+    assert run.asked == ["B"]
