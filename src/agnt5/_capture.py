@@ -156,3 +156,8 @@ class SpanPayloadPolicy:
     def attributes(self, direction: str, value: Any) -> dict[str, str]:
         captured = self.capture(value)
         return {f"{direction}.data": captured[0]} if captured is not None else {}
+
+
+def span_payload_policy(context: Any) -> SpanPayloadPolicy:
+    """The policy a run's context carries, or the default one."""
+    return getattr(context, "_span_payload_policy", None) or SpanPayloadPolicy()

@@ -9,6 +9,7 @@ import time
 import uuid
 from typing import Any, Callable, Optional, TypeVar, Union, cast
 
+from ._connected_accounts import run_plain_handler
 from ._context_param import takes_context
 from ._ids import generate_cid
 from ._retry_utils import parse_backoff_policy, parse_retry_policy
@@ -166,8 +167,7 @@ def function(
 
             @functools.wraps(func)
             async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-                loop = asyncio.get_running_loop()
-                return await loop.run_in_executor(None, lambda: func(*args, **kwargs))
+                return await run_plain_handler(func, *args, **kwargs)
 
             handler_func = cast(HandlerFunc, async_wrapper)
 

@@ -5,6 +5,7 @@ import time
 import warnings
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+from .._capture import span_payload_policy
 from .._ids import generate_cid
 from ..context import Context
 from ..lm import Message
@@ -111,6 +112,8 @@ class AgentContext(Context):
             trace_metadata=trace_metadata,
             memo_namespace=memo_namespace,
         )
+        if parent_context is not None:
+            self._span_payload_policy = span_payload_policy(parent_context)
         self._activation_client = getattr(parent_context, "_activation_client", None)
         if isinstance(parent_context, Context) and parent_context.run_id == run_id:
             # Sibling agents share the owning invocation's allocation state.

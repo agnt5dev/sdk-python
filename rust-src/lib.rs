@@ -994,6 +994,10 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         credential_broker::credential_broker_access,
         m
     )?)?;
+    m.add_function(wrap_pyfunction!(
+        credential_broker::credential_broker_run_lease,
+        m
+    )?)?;
     m.add_function(wrap_pyfunction!(shutdown_telemetry, m)?)?;
     m.add_function(wrap_pyfunction!(log_from_python, m)?)?;
     m.add_function(wrap_pyfunction!(record_worker_memory_metrics, m)?)?;

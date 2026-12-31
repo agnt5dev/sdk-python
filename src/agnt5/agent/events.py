@@ -135,6 +135,10 @@ class ToolCallFailed(Failed):
     operation: OperationType = field(default=OperationType.TOOL_CALL, init=False)
     tool_name: str = ""
     tool_call_id: str = ""
+    # Why a user's connected account couldn't be used, when that failed it.
+    reason: str | None = None
+    provider: str | None = None
+    missing_scopes: list[str] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "event_type", self._event_type)
