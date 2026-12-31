@@ -6,14 +6,19 @@ step running beside it made.
 """
 
 import asyncio
+from dataclasses import dataclass
+from datetime import datetime
+from typing import NamedTuple
 
 import pytest
+from pydantic import BaseModel
 
 from agnt5 import step
 from agnt5.agent import Agent
 
 from .test_state_after_lost_worker import (
     Runtime,
+    after_sleep,
     base,  # noqa: F401 - a fixture
     dispatch,
     journal,  # noqa: F401 - a fixture
@@ -488,3 +493,200 @@ async def test_a_list_set_again_takes_a_late_edit_in_place(base, journal):  # no
 
     wanted = {"entries": ["started", "checked"], "approved": True}
     assert await after_answer(base, journal, handler) == wanted
+
+
+class Account:
+    """A value of the workflow's own, which can't be listed like a list."""
+
+
+@pytest.mark.parametrize(
+    "make",
+    [lambda: datetime(2026, 1, 1), Account, lambda: iter([1, 2]), lambda: {1, 2}, lambda: (1, 2)],
+    ids=["datetime", "object", "iterator", "set", "tuple"],
+)
+@pytest.mark.parametrize("whole", [False, True])
+async def test_a_step_can_read_a_value_that_isnt_a_list_or_dict(base, journal, make, whole):  # noqa: F811
+    value = make()
+    seen = []
+
+    async def handler(ctx):
+        ctx.state.set("value", value)
+
+        def read():
+            state = ctx.state
+            seen.append(state.to_dict()["value"] if whole else state.get("value"))
+
+        await ctx.step("read", read, key="read")
+        await ctx.step("again", read, key="again")
+        return "done"
+
+    assert output(await dispatch(Runtime(), base, handler), journal) == "done"
+    assert seen[0] is value and seen[1] is value
+    if hasattr(value, "__next__"):
+        assert next(value) == 1
+
+
+class Column:
+    """Compares each entry, as the arrays of number libraries do."""
+
+    def __eq__(self, other):
+        raise ValueError("the truth value of more than one entry is ambiguous")
+
+    __hash__ = object.__hash__
+
+
+async def test_a_step_can_change_an_entry_that_cant_be_compared(base, journal):  # noqa: F811
+    async def handler(ctx):
+        ctx.state.set("table", {"column": Column()})
+        table = ctx.state.get("table")
+        await ctx.step("load", lambda: table.update(column=Column()), key="load")
+        await ctx.step("read", lambda: len(ctx.state.get("table")), key="read")
+        return "done"
+
+    assert output(await dispatch(Runtime(), base, handler), journal) == "done"
+
+
+class Pair(NamedTuple):
+    log: dict
+    name: str
+
+
+@pytest.mark.parametrize("reads", [True, False], ids=["read in the step", "taken from outside"])
+@pytest.mark.parametrize("nested", [False, True])
+async def test_a_dict_inside_a_tuple_stays_held(base, journal, nested, reads):  # noqa: F811
+    """A tuple can't be changed, but what is in it can."""
+
+    async def handler(ctx):
+        pair = Pair({}, "a")
+        ctx.state.set("pair", {"in": pair} if nested else pair)
+
+        def in_state():
+            value = ctx.state.get("pair")
+            return value["in"] if nested else value
+
+        def add():
+            (in_state() if reads else pair).log["added"] = True
+
+        await ctx.step("add", add, key="add")
+        await ctx.wait_for_user("Go?")
+        pair.log["approved"] = True
+        assert in_state() is pair
+        return in_state().log
+
+    assert await after_answer(base, journal, handler) == {"added": True, "approved": True}
+
+
+class Sealable(list):
+    """A list that can be closed for changes."""
+
+    sealed = False
+
+    def __setitem__(self, *args):
+        if self.sealed:
+            raise TypeError("sealed")
+        super().__setitem__(*args)
+
+
+class HalfSealable(dict):
+    """A dict that lets go of its entries, and only then refuses new ones."""
+
+    sealed = False
+
+    def update(self, *args, **more):
+        if self.sealed:
+            raise TypeError("sealed")
+        super().update(*args, **more)
+
+
+@pytest.mark.parametrize("kind", [Sealable, HalfSealable])
+async def test_a_list_or_dict_that_refuses_changes_is_left_as_it_is(  # noqa: F811
+    base,  # noqa: F811
+    journal,  # noqa: F811
+    caplog,
+    kind,
+):
+    workers = []
+
+    async def handler(ctx):
+        workers.append(1)
+        held = kind([("old", 1)])
+        plain = {"n": 0}
+        ctx.state.set("log", {"held": held, "plain": plain})
+
+        def add():
+            plain["n"] = 1
+            held.append(("new", 2)) if kind is Sealable else held.update(new=2)
+
+        held.sealed = len(workers) > 1
+        await ctx.step("add", add, key="add")
+        await ctx.wait_for_user("Go?")
+        assert ctx.state.get("log")["held"] is held
+        plain["m"] = 1
+        return [len(held), ctx.state.get("log")["plain"]]
+
+    # Nothing of the step's change, rather than half of it.
+    assert await after_answer(base, journal, handler) == [1, {"n": 0, "m": 1}]
+    assert "refused" in caplog.text
+
+
+async def test_a_list_that_refuses_changes_doesnt_keep_others_from_changing(base, journal):  # noqa: F811
+    async def handler(ctx):
+        held = Sealable([1])
+        held.sealed = True
+        log = {"held": held, "n": 0}
+        ctx.state.set("log", log)
+        await ctx.step("add", lambda: ctx.state.get("log").update(n=1), key="add")
+        await ctx.wait_for_user("Go?")
+        assert ctx.state.get("log") is log and log["held"] is held
+        return log["n"]
+
+    assert await after_answer(base, journal, handler) == 1
+
+
+@dataclass
+class Report:
+    title: str = "secret plan"
+    added: int = 0
+    approved: bool = False
+
+
+class Model(BaseModel):
+    title: str = "secret plan"
+    added: int = 0
+    approved: bool = False
+
+
+async def after_a_sleep(base, journal, handler):  # noqa: F811
+    runtime = Runtime()
+    slept = await dispatch(runtime, base, handler)
+    return output(await dispatch(runtime, after_sleep(base, slept, "sleep:wait"), handler), journal)
+
+
+@pytest.mark.parametrize("make", [Report, Model])
+async def test_an_object_set_again_after_a_sleep_stays_that_object(base, journal, caplog, make):  # noqa: F811
+    """The sleep saved it as a dict, which code that uses its fields can't read."""
+
+    async def handler(ctx):
+        report = make()
+        ctx.state.set("report", report)
+        await ctx.step("add", lambda: setattr(ctx.state.get("report"), "added", 1), key="add")
+        await ctx.sleep(1, name="wait")
+        report.approved = True
+        now = ctx.state.get("report")
+        return [now is report, now.approved]
+
+    assert await after_a_sleep(without_recovery(base), journal, handler) == [True, True]
+    journal.clear()
+    assert await after_a_sleep(base, journal, handler) == [True, True]
+    warned = [record.getMessage() for record in caplog.records if "is missing" in record.message]
+    assert warned and not any("report" in text or "secret" in text for text in warned)
+
+
+async def test_a_large_text_that_replaced_an_object_comes_back_after_a_sleep(base, journal):  # noqa: F811
+    async def handler(ctx):
+        ctx.state.set("report", Report())
+        await ctx.step("write", lambda: ctx.state.set("report", "x" * 70_000), key="write")
+        await ctx.sleep(1, name="wait")
+        return len(ctx.state.get("report"))
+
+    assert await after_a_sleep(base, journal, handler) == 70_000

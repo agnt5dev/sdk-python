@@ -29,6 +29,9 @@ such objects says which, so that it goes into the same ones: see
 - After a pause, a list inside a value that such work edited isn't the one that
   code holds any more, so later edits through that are missing. The outermost
   list or dict stays the one it holds.
+- What a step edits in an object that isn't JSON, such as a dataclass, is
+  missing when the run set the object again after a sleep. Without the step
+  reading the object from the state, the edit isn't seen at all.
 - After a value over 64 KiB couldn't be brought back, an item that the workflow
   took from it may not be part of the state any more. If a worker was also lost
   before the pause, what the workflow added after the step can be there twice.
@@ -48,7 +51,7 @@ from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from ._held_values import ONLY_THE_VALUE, Before, Kept, json_name, kind, same, updated
+from ._held_values import ONLY_THE_VALUE, Before, Kept, json_kind, json_name, same, updated
 from .exceptions import StateLoadError, _LostStateValueError
 
 if TYPE_CHECKING:
@@ -268,7 +271,7 @@ def _as_json(value: Any) -> bytes | None:
 
 
 def _json_kind(value: Any) -> type | None:
-    return str if isinstance(value, str) else kind(value)
+    return str if isinstance(value, str) else json_kind(value)
 
 
 def _digest(value: Any) -> str:
@@ -429,7 +432,7 @@ class StepStateLog:
     def changed(self, key: Any, value: Any = _DELETED, *, held: Any = None) -> None:
         """``held`` is what the key had until now. Setting that again only says
         that it was edited: other code that holds it still does."""
-        edit = held is value and kind(value) is not None
+        edit = held is value and json_kind(value) is not None
         steps = self._open_steps()
         for step in steps:
             step._note_first(key, held, seen=False)
@@ -545,11 +548,13 @@ class StepStateLog:
         """Code that runs again set or deleted ``key``."""
         self._set_again.add(key)
         self._forget_held(key)
-        if kind(value) is not None:
+        if json_kind(value) is not None:
             self._hand_out(key, value)
 
     def _hand_out(self, key: Any, value: Any) -> None:
         """Other code can hold ``value`` from here on."""
+        if json_kind(value) is None:
+            return
         missing = [held for held in self._compared() if key not in held.values]
         before = self._as_now(key, value) if missing else None
         if before is not None:
@@ -577,7 +582,7 @@ class StepStateLog:
         held = self._called[step]
         if not held.beside:
             for key in list(self._held):
-                if kind(self._values.get(key)) is not None:
+                if json_kind(self._values.get(key)) is not None:
                     held.values[key] = self._as_now(key, self._values[key])
                 else:
                     del self._held[key]
@@ -586,7 +591,7 @@ class StepStateLog:
                 {
                     key: held.values.get(key) or self._as_now(key, self._values[key])
                     for key in self._held
-                    if kind(self._values.get(key)) is not None
+                    if json_kind(self._values.get(key)) is not None
                 }
             )
         self._running.add(step)
@@ -715,7 +720,7 @@ class StepStateLog:
         value.
         """
         held = self._values.get(key)
-        if change.kept is not None and kind(held) is not None:
+        if change.kept is not None and json_kind(held) is not None:
             saved = change.at <= self._saved.newest and key not in self._set_seq
             if saved or same(held, change.value):
                 # What it holds has the change already: it is the saved value, or
@@ -750,8 +755,8 @@ class StepStateLog:
         if kept is not None and key in self._behind:
             # It isn't as the step found it, so the parts are in other places.
             kept = ONLY_THE_VALUE if change.edit else None
-        self._behind.discard(key)
-        if kept is None or kind(value) is None or kind(held) is not kind(value):
+        if kept is None or json_kind(value) is None or json_kind(held) is not json_kind(value):
+            self._behind.discard(key)
             change.value = value
             self._put(key, value)
             self._forget_held(key)
@@ -770,7 +775,21 @@ class StepStateLog:
             and before.values[key].value is held
             and before.values[key].unchanged()
         ]
-        change.value = value = updated(held, value, kept)
+        try:
+            value = updated(held, value, kept)
+        except Exception as error:
+            # A class of the workflow's own can refuse to be changed. The run
+            # goes on with what it holds, as it does without recorded changes.
+            logger.warning(
+                "What a finished step changed in a ctx.state value is missing: a list or dict in "
+                "it refused the change (%s). A later step may bring it back.",
+                type(error).__name__,
+            )
+            change.value = held
+            self._behind.add(key)
+            return False
+        self._behind.discard(key)
+        change.value = value
         if value is held:
             self._touch(key, held, edit=True)
             now = _fingerprint(held) if unedited else None
@@ -805,6 +824,23 @@ class StepStateLog:
             # Other code may hold it, and goes on to edit it.
             change.value = held
             return False
+        if (
+            change.value is _UNKNOWN
+            and change.digest is None
+            and key in self._set_again
+            and held is not _MISSING
+            and _as_json(held) is None
+        ):
+            # An object of the workflow's own, such as a dataclass. The saved
+            # state has it as a dict, which code that uses the object can't read.
+            logger.warning(
+                "What a finished step changed in a ctx.state value is missing: the value isn't "
+                "JSON, so it couldn't be recorded with the step, and the run set it again. Keep "
+                "lists, dicts, text and numbers in ctx.state to have such changes back."
+            )
+            change.value = held
+            self._behind.add(key)
+            return False
         kept = None
         if late:
             # Later than the step's own change, so where the parts were then
@@ -832,10 +868,10 @@ class StepStateLog:
                 # saved value. Where the parts of that were isn't known.
                 kept = ONLY_THE_VALUE
         # A copy for each use: the run may edit it.
-        self._hold(key, change, json.loads(json.dumps(saved)), kept)
+        replaced = self._hold(key, change, json.loads(json.dumps(saved)), kept)
         if kept is None:
             self._unread.add(key)
-        return True
+        return replaced
 
     def _made_after_all(self, kept: _Change) -> None:
         """Give ``kept``, and what followed it, a later ``at``.
@@ -976,7 +1012,7 @@ class StepChanges:
         """Keep how ``value`` was before the step changes it. Without having
         ``seen`` it in the state, the step can only have it from elsewhere, and
         may have edited it already."""
-        if key in self._first or not self._may_only_edit(key) or kind(value) is None:
+        if key in self._first or not self._may_only_edit(key) or json_kind(value) is None:
             return
         called = self._log._called.get(self)
         known = called.values.get(key) if called is not None else None
@@ -1089,7 +1125,7 @@ class StepChanges:
         replaced = False
         if change.won:
             held = log._values.get(key)
-            if change.kept is not None and kind(held) is not None:
+            if change.kept is not None and json_kind(held) is not None:
                 for step in into:
                     step._note_first(key, held)
             replaced = log._apply(key, change)
@@ -1337,7 +1373,7 @@ class StepChanges:
             for key, change in self._latest.by_key.items():
                 log._here[(self._path, json_name(key), change.at)] = (key, change.seq, change.won)
                 value = log._values.get(key)
-                if len(log._running) > 1 and kind(value) is not None:
+                if len(log._running) > 1 and json_kind(value) is not None:
                     # What changes from here on is in no record yet.
                     log._recorded.values[key] = log._as_now(key, value)
             if self._latest.every is not None:
@@ -1479,7 +1515,7 @@ class _Written:
                 continue
             entry.body = b'"value":%b}' % entry.text
             before = step._first.get(key)
-            if before is not None and kind(change.value) is not None:
+            if before is not None and json_kind(change.value) is not None:
                 self._add_kept(entry, change.value, before, step._may_only_edit(key))
 
     @staticmethod

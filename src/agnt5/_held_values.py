@@ -39,6 +39,12 @@ def kind(value: Any) -> type | None:
     return list if isinstance(value, list) else None
 
 
+def json_kind(value: Any) -> type | None:
+    """The same, also for a tuple. JSON has it as a list, and what is in it can
+    be edited in place."""
+    return list if isinstance(value, tuple) else kind(value)
+
+
 def _children(value: Any) -> Iterable[tuple[Any, Any]]:
     if isinstance(value, dict):
         return [(json_name(key), child) for key, child in value.items()]
@@ -208,7 +214,7 @@ class Before:
             if was is None:
                 if path and not in_new and self._had_container(path):
                     kept.places.append((path, None))
-            elif kind(now) is not None:
+            elif kind(now) is not None or not path:
                 # The value itself always, which says that it isn't a new one.
                 if in_new or path != was[0] or not path or differs(now):
                     kept.places.append((path, was[0]))
@@ -238,11 +244,13 @@ def _as_it_was(found: Any, inside: Any) -> bool:
 def _same_leaf(a: Any, b: Any) -> bool:
     if isinstance(a, _NESTS) or isinstance(b, _NESTS):
         return False
-    return (
-        isinstance(a, bool) == isinstance(b, bool)
-        and isinstance(a, float) == isinstance(b, float)
-        and bool(a == b)
-    )
+    if isinstance(a, bool) != isinstance(b, bool) or isinstance(a, float) != isinstance(b, float):
+        return False
+    try:
+        return bool(a == b)
+    except Exception:
+        # Not JSON then, and an array for one can't say it with a single answer.
+        return False
 
 
 def same(held: Any, recorded: Any) -> bool:
@@ -269,6 +277,9 @@ def updated(held: Any, recorded: Any, kept: Kept) -> Any:
     Returns ``held`` itself, changed in place, when that was. Where a container
     was kept but isn't in ``held``, there is a new one: an edit on the wrong
     item is worse than one that is lost.
+
+    Raises what a container raises that refuses the change. Then none of them
+    has changed.
     """
     # All looked up before any of them changes.
     targets: dict[Path, Any] = {}
@@ -291,7 +302,11 @@ def updated(held: Any, recorded: Any, kept: Kept) -> Any:
             return value
         target = targets.get(path)
         in_tuple = False
-        if path not in targets and not in_new and not kept.others_new:
+        if not path and isinstance(beside, tuple):
+            if same(beside, value):
+                return beside
+            in_tuple = kept.outermost and kind(value) is list
+        elif path not in targets and not in_new and not kept.others_new:
             if isinstance(beside, tuple):
                 if same(beside, value):
                     return beside
@@ -314,6 +329,10 @@ def updated(held: Any, recorded: Any, kept: Kept) -> Any:
                 built((*path, index), child, there.get(index), new and not in_tuple)
                 for index, child in enumerate(value)
             ]
+        if in_tuple and len(inside) == len(beside):
+            if all(a is b or _same_leaf(a, b) for a, b in zip(beside, inside)):
+                # Only what is in it changed, so the tuple can stay.
+                return beside
         if new:
             return inside
         planned[id(target)] = (target, inside)
@@ -321,10 +340,47 @@ def updated(held: Any, recorded: Any, kept: Kept) -> Any:
 
     # When the value itself was kept, it is always listed.
     result = built((), recorded, held, True)
-    for target, inside in planned.values():
-        if isinstance(target, dict):
-            target.clear()
-            target.update(inside)
-        else:
-            target[:] = inside
+    done: list[tuple[Any, Any]] = []
+    try:
+        for target, inside in planned.values():
+            # A class of its own can refuse any change, also one that does nothing.
+            if type(target) not in (dict, list) and _has(target, inside):
+                continue
+            done.append((target, dict(target) if isinstance(target, dict) else list(target)))
+            _fill(target, inside)
+    except Exception:
+        for target, inside in reversed(done):
+            if not _has(target, inside):
+                _put_back(target, inside)
+        raise
     return result
+
+
+def _has(target: Any, inside: Any) -> bool:
+    if isinstance(target, dict):
+        if list(target) != list(inside):
+            return False
+        target, inside = target.values(), inside.values()
+    elif len(target) != len(inside):
+        return False
+    return all(a is b or _same_leaf(a, b) for a, b in zip(target, inside))
+
+
+def _fill(target: Any, inside: Any) -> None:
+    if isinstance(target, dict):
+        target.clear()
+        target.update(inside)
+    else:
+        target[:] = inside
+
+
+def _put_back(target: Any, inside: Any) -> None:
+    try:
+        _fill(target, inside)
+    except Exception:
+        # It refuses that too, so past what its class adds.
+        if isinstance(target, dict):
+            dict.clear(target)
+            dict.update(target, inside)
+        else:
+            list.__setitem__(target, slice(None), inside)
