@@ -1301,8 +1301,8 @@ class _RecordedError(AGNT5Error):
         self.error_type = error_type
         # What _account_failure said of it.
         self.account = account or {}
-        # Whether it was a task group's error that held a read of lost state.
-        # Only its message is recorded, which doesn't say.
+        # Whether it came from a read of lost state, which its message and its
+        # class don't say.
         self.reads_lost_state = False
 
 
@@ -1379,13 +1379,26 @@ def _is_checkpoint_failure(error: BaseException) -> bool:
 
 
 def _reads_lost_state(error: BaseException) -> bool:
-    """Whether ``error`` is a read of state that is lost, or a task group's
-    error that holds one."""
-    if isinstance(error, BaseExceptionGroup):
-        return any(_reads_lost_state(each) for each in error.exceptions)
-    if isinstance(error, _RecordedError):
-        return error.reads_lost_state
-    return isinstance(error, _LostStateValueError)
+    """Whether ``error`` is a read of state that is lost, or comes from one.
+
+    A task group can hold it, and code can raise its own error ``from`` it. An
+    error raised without ``from`` is its own.
+    """
+    pending: list[BaseException | None] = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, _LostStateValueError):
+            return True
+        if isinstance(current, _RecordedError) and current.reads_lost_state:
+            return True
+        pending.append(current.__cause__)
+        if isinstance(current, BaseExceptionGroup):
+            pending.extend(current.exceptions)
+    return False
 
 
 def _fails_the_run(error: BaseException) -> bool:

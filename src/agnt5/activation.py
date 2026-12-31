@@ -2849,7 +2849,10 @@ def _first_error(decision: ActivationDecision, recorded: _RecordedError) -> Exce
     """The error ``recorded`` stands for, as the class the work first raised,
     or ``recorded`` itself when that class can't be raised again."""
 
-    return _error_as_first_raised(_recorded_error_data(decision) or {}, recorded)
+    error = _error_as_first_raised(_recorded_error_data(decision) or {}, recorded)
+    if recorded.reads_lost_state and error is not recorded:
+        error.__cause__ = recorded
+    return error
 
 
 def _error_as_first_raised(data: dict[str, Any], recorded: _RecordedError) -> Exception:

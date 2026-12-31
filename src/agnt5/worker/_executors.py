@@ -442,20 +442,7 @@ def _run_failure_metadata(error: BaseException) -> dict[str, str]:
     without that state too. The runtime reads this key on every failure,
     whatever kind of worker sent it.
     """
-    pending: list[BaseException | None] = [error]
-    seen: set[int] = set()
-    while pending:
-        current = pending.pop()
-        if current is None or id(current) in seen:
-            continue
-        seen.add(id(current))
-        if _reads_lost_state(current):
-            return {"workerless_retryable": "false"}
-        # A step, a task group or the handler can wrap it. An error the
-        # handler raised after it caught this one is its own.
-        pending.append(current.__cause__)
-        pending.extend(getattr(current, "exceptions", None) or ())
-    return {}
+    return {"workerless_retryable": "false"} if _reads_lost_state(error) else {}
 
 
 def _pull_terminal_response(

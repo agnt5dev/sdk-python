@@ -755,6 +755,26 @@ async def raised_from(ctx):
         raise RuntimeError("no document") from error
 
 
+class NoDocument(Exception):
+    pass
+
+
+async def raised_as_its_own_class(ctx):
+    try:
+        ctx.state.get("doc")
+    except StateLoadError as error:
+        raise NoDocument("no document") from error
+
+
+async def raised_in_a_step_with_retries(ctx):
+    @step(name="use", retries=3)
+    async def use():
+        handler_reads.append(1)
+        await raised_from(ctx)
+
+    await ctx.step(use)
+
+
 handler_reads = []
 
 
@@ -766,6 +786,7 @@ handler_reads = []
         in_a_task_group_in_a_step_with_retries,
         in_a_task_group,
         raised_from,
+        raised_in_a_step_with_retries,
     ],
 )
 async def test_a_run_that_reads_a_lost_value_isnt_tried_again(base, journal, where):
@@ -779,7 +800,7 @@ async def test_a_run_that_reads_a_lost_value_isnt_tried_again(base, journal, whe
     assert len(handler_reads) <= 1
 
 
-@pytest.mark.parametrize("read", [in_a_step, in_a_task_group])
+@pytest.mark.parametrize("read", [in_a_step, in_a_task_group, raised_from, raised_as_its_own_class])
 async def test_a_step_that_failed_on_a_lost_value_still_ends_the_run_on_the_next_worker(
     base, journal, read
 ):
@@ -1046,8 +1067,8 @@ async def test_a_conversation_kept_in_a_step_comes_back(base, journal, monkeypat
     assert output(finished, journal) == ["I am Ann", "hello Ann"]
 
 
-@pytest.mark.parametrize("in_group", [False, True])
-async def test_a_tools_read_of_a_lost_value_isnt_given_to_the_model(base, journal, in_group):
+@pytest.mark.parametrize("read", [None, in_a_task_group, raised_from])
+async def test_a_tools_read_of_a_lost_value_isnt_given_to_the_model(base, journal, read):
     call = {"id": "call-1", "name": "read_doc", "arguments": "{}"}
     model = Scripted(GenerateResponse(text="", tool_calls=[call]), GenerateResponse(text="fine"))
 
@@ -1055,15 +1076,7 @@ async def test_a_tools_read_of_a_lost_value_isnt_given_to_the_model(base, journa
         @tool
         async def read_doc(tool_ctx):
             """Read the document."""
-            if not in_group:
-                return ctx.state.get("doc")
-
-            async def read():
-                return ctx.state.get("doc")
-
-            async with asyncio.TaskGroup() as group:
-                reading = group.create_task(read())
-            return reading.result()
+            return await read(ctx) if read else ctx.state.get("doc")
 
         agent = Agent(
             name="reader",
