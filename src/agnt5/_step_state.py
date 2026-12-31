@@ -109,9 +109,10 @@ class _Saved:
     @property
     def values(self) -> dict[str, Any]:
         """Its own copy: the run may have edited the one it started from."""
-        if self._values is None:
-            self._values = json.loads(self._raw) if self._raw else {}
-        return self._values
+        values = self._values
+        if values is None:
+            values = self._values = json.loads(self._raw) if self._raw else {}
+        return values
 
     def lacks(self, key: Any) -> bool:
         return key in self.lost or (self.all_lost and key not in self.not_lost)

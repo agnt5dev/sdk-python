@@ -1122,9 +1122,8 @@ class ExecutorMixin:
                 await ctx.emit_batch_async([run_started_event, tool_started_event])
 
             # Execute tool with error handling for proper event emission
-            step_state_token = use_log(
-                ctx._workflow_entity._step_state if pausable else None
-            )
+            entity = getattr(ctx, "_workflow_entity", None) if pausable else None
+            step_state_token = use_log(entity._step_state if entity is not None else None)
             try:
                 try:
                     result = (
