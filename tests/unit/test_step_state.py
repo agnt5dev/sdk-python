@@ -3,10 +3,11 @@
 import json
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from agnt5 import StateLoadError
+from agnt5 import StateLoadError, workflow
 from agnt5._step_state import (
     STEP_CHANGES,
     THROUGH,
@@ -16,8 +17,22 @@ from agnt5._step_state import (
     stop_using_log,
     use_log,
 )
-from agnt5.activation import ActivationEvidence
+from agnt5.activation import (
+    ActivationDecision,
+    ActivationDecisionKind,
+    ActivationEvidence,
+    ActivationKind,
+    ActivationRecoveryPolicy,
+    ActivationUsage,
+    ActivationWrite,
+    ActivationWriteCompletion,
+    BeginActivationRequest,
+    NativeActivationTransport,
+)
+from agnt5.serverless import serve
 from agnt5.workflow import WorkflowEntity, WorkflowState
+
+from .test_serverless import call_asgi
 
 FIXTURES = json.loads(
     (Path(__file__).parent.parent / "fixtures" / "step_state_v1.json").read_text()
@@ -337,3 +352,120 @@ def test_nothing_is_kept_without_the_capability():
     entity = WorkflowEntity(run_id="run-1")
     assert log_for_dispatch(entity, {"workflow_state": "{}", THROUGH: '{"lost":["a"]}'}) is None
     assert log_for_dispatch(entity, {"activation_replay_evidence_v1": "false"}) is None
+
+
+@pytest.mark.parametrize("route", ["begin", "write"])
+async def test_recorded_changes_arrive_by_either_route(route):
+    native = SimpleNamespace(
+        kind="REPLAY",
+        activation_id="activation-1",
+        attempt=1,
+        accepted_journal_offset=9,
+        fence_token=b"",
+        replay_output=b"null",
+        message="",
+        replay_evidence=[("workflow_state_changes_v1", b"{}", b"h" * 32)],
+    )
+    request = BeginActivationRequest(
+        project_id="project-1",
+        run_id="run-1",
+        parent_activation_id="",
+        kind=ActivationKind.STEP,
+        stable_key="step:pay:0",
+        input_digest=b"i" * 32,
+        definition_digest=b"d" * 32,
+        recovery_policy=ActivationRecoveryPolicy.DURABLE_STEPS,
+        worker_session_id="session-1",
+        run_authority=b"run-1",
+        lease_authority=b"lease-1",
+    )
+
+    class Native:
+        async def begin_activation(self, *_args, **_kwargs):
+            return native
+
+        async def write_activation(self, *_args, **_kwargs):
+            return SimpleNamespace(
+                outcome="DECIDED",
+                activation_id="activation-1",
+                attempt=1,
+                accepted_journal_offset=9,
+                status="COMPLETED",
+                fence_token=b"",
+                decision=native,
+                error_code="",
+                message="",
+                maybe_written=False,
+            )
+
+    transport = NativeActivationTransport(Native())
+    if route == "begin":
+        decision = await transport.begin(request)
+    else:
+        decision = (await transport.write(ActivationWrite(request, 1, 0))).decision
+    assert decision.replay_evidence == (
+        ActivationEvidence("workflow_state_changes_v1", b"{}", b"h" * 32),
+    )
+
+
+def test_other_evidence_is_left_alone(start):
+    """A model call records how the provider ended it, beside its changes."""
+    entity = start()
+    changes = changes_of_step("run-1")
+    changes.asking()
+    record = b'{"cleared_at":null,"changes":[{"key":"k","at":10,"value":1}]}'
+    changes.replay(
+        [
+            ActivationEvidence.inline("model_provider_terminal_v1", b'{"changes":"not ours"}'),
+            ActivationEvidence.inline(STEP_CHANGES, record),
+        ]
+    )
+    assert entity.state.to_dict() == {"k": 1}
+
+
+def test_a_printed_decision_shows_no_state(start):
+    entity = start()
+    changes = changes_of_step("run-1")
+    with changes.running():
+        entity.state.set("secret-key", "secret-value")
+    sent = changes.recorded_with(())
+    decision = ActivationDecision(
+        kind=ActivationDecisionKind.REPLAY,
+        activation_id="activation-1",
+        attempt=1,
+        accepted_journal_offset=1,
+        replay_evidence=sent,
+    )
+    completion = ActivationWriteCompletion(b"null", ActivationUsage(), evidence=sent)
+    printed = f"{decision!r} {completion!r} {changes!r}"
+    assert "workflow_state_changes_v1" in printed and "secret" not in printed
+
+
+async def test_a_serverless_run_doesnt_trust_the_key():
+    """Nothing checks it there: a caller could have set it."""
+    seen = []
+
+    @workflow(name="serverless_state_key")
+    async def handler(ctx):
+        async def work():
+            seen.append(changes_of_step(ctx.run_id))
+
+        await ctx.step("work", work)
+        return "done"
+
+    app = serve(allow_unsigned=True, workflows=[handler], agents=[])
+    status, body, _ = await call_asgi(
+        app,
+        "POST",
+        "/agnt5/invoke",
+        {
+            "protocol_version": "workerless.v1",
+            "run_id": "run-1",
+            "component_type": "workflow",
+            "component_name": "serverless_state_key",
+            "input": {},
+            "metadata": {**ON, "workflow_state": '{"k":1}', THROUGH: '{"lost":["k"]}'},
+        },
+    )
+    assert status == 200 and seen == [None]
+    assert "replay_evidence" not in json.dumps(body) and THROUGH not in json.dumps(body)

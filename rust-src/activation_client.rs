@@ -1543,6 +1543,7 @@ mod tests {
                     replay_result: Some(ActivationPayload {
                         value: Some(activation_payload::Value::InlineData(b"42".to_vec())),
                     }),
+                    replay_evidence: vec![state_changes()],
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -1552,6 +1553,7 @@ mod tests {
         let decision = result.decision.expect("decision");
         assert_eq!(decision.kind, "REPLAY");
         assert_eq!(decision.replay_output.as_deref(), Some(b"42".as_slice()));
+        assert_eq!(decision.replay_evidence, vec![state_changes_in_python()]);
     }
 
     #[test]

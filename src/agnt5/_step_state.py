@@ -62,7 +62,7 @@ _UNKNOWN = _Marker("<unknown>")
 _IMMUTABLE = (str, int, float, bool, bytes, type(None), _Marker)
 
 
-@dataclass(slots=True, eq=False)
+@dataclass(slots=True, eq=False, repr=False)
 class _Change:
     at: int
     value: Any
@@ -140,7 +140,7 @@ def _parse_through(raw: str | None) -> dict[str, Any]:
     return through
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class _Record:
     """One step's recorded changes, as read back."""
 

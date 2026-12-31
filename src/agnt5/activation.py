@@ -534,7 +534,9 @@ class ActivationEvidence:
     """Bounded immutable evidence committed with a terminal activation."""
 
     evidence_type: str
-    payload: bytes
+    # Holds what a step changed in the workflow's state, so it stays out of
+    # logs and error texts that print this or a decision that has it.
+    payload: bytes = field(repr=False)
     sha256: bytes
 
     @classmethod
