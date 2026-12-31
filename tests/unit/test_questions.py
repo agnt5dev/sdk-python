@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agnt5 import tool
+from agnt5 import Agent, tool
 from agnt5.activation import ActivationClient
 from agnt5.context import set_current_context
 from agnt5.exceptions import (
@@ -23,7 +23,9 @@ from agnt5.exceptions import (
     WaitingForUserInputException,
 )
 from agnt5.function import function
+from agnt5.lm import GenerateResponse, LanguageModel
 from agnt5.serverless import WorkerlessContext, WorkerlessWaitingForUserInput
+from agnt5.tool import AskUserTool
 from agnt5.worker._executors import _recorded_steps, _workflow_dispatch_metadata
 from agnt5.workflow import WorkflowContext, WorkflowEntity
 
@@ -251,6 +253,127 @@ async def test_a_question_inside_a_remembered_tool_doesnt_shift_the_next_one():
 
     run = Remembers(in_a_tool, durable=False)
     assert await run.finish() == {"A": "one", "B": "two"}
+
+
+class CallsInTurn(LanguageModel):
+    """Calls these tools, one a turn, then ends the turn."""
+
+    def __init__(self, *calls):
+        self.calls = calls
+
+    async def generate(self, request):
+        # A resumed run can find its earlier attempts in the conversation, so
+        # only the results after the latest input count.
+        texts = [str(message.content) for message in request.messages]
+        latest = len(texts) - texts[::-1].index("go")
+        done = sum("answered" in text for text in texts[latest:])
+        if done == len(self.calls):
+            return GenerateResponse(text="done")
+        name, arguments = self.calls[done]
+        call = {"id": f"call-{done}", "name": name, "arguments": json.dumps(arguments)}
+        return GenerateResponse(text="", tool_calls=[call])
+
+    async def stream(self, request):
+        raise NotImplementedError
+
+
+class AsksInAgent:
+    """An agent whose tools ask, and then the workflow does.
+
+    A finished tool with ``durable=False`` doesn't run again: the agent keeps
+    its result, and a resumed run uses that.
+    """
+
+    def __init__(self, *calls):
+        self.calls = calls
+        self.read: list[tuple[str, str]] = []
+        self.finished: list[str] = []
+
+    async def __call__(self, context):
+        async def ask(question):
+            answer = await context.wait_for_user(question)
+            self.read.append((question, answer))
+            return answer
+
+        @tool(durable=False)
+        async def ask_one(ctx, question: str) -> str:
+            """Ask one question."""
+            await ask(question)
+            self.finished.append(question)
+            return f"answered {question}"
+
+        @tool(durable=False)
+        async def ask_two(ctx, first: str, second: str) -> str:
+            """Ask two questions."""
+            await ask(first)
+            await ask(second)
+            self.finished.append(first + second)
+            return f"answered {first} and {second}"
+
+        class Built(AskUserTool):
+            async def _handler(self, ctx, question: str) -> str:
+                answer = await super()._handler(ctx, question)
+                asked.read.append((question, answer))
+                return f"answered {question}"
+
+        asked = self
+        model = CallsInTurn(*self.calls)
+        await Agent(
+            name="desk", model=model, instructions="Ask.", tools=[ask_one, ask_two, Built()]
+        ).run("go", context=context)
+        await ask("C")
+        return "done"
+
+
+@pytest.fixture
+def kept_results(monkeypatch):
+    """What the runtime keeps of an agent's tool calls, from one attempt to the next."""
+    kept: dict[str, bytes] = {}
+
+    class Checkpoints:
+        async def connect(self):
+            pass
+
+        async def get_memoized_step(self, _project, _run, key):
+            return kept.get(key)
+
+        async def step_completed(self, *, step_key, output_payload, **_):
+            kept[step_key] = output_payload
+
+    monkeypatch.setattr("agnt5.checkpoint.CheckpointClient", Checkpoints)
+    monkeypatch.setattr("agnt5.memoization._BACKEND_DISABLED", False)
+    return kept
+
+
+ONE_A, ONE_B = ("ask_one", {"question": "A"}), ("ask_one", {"question": "B"})
+
+
+@pytest.mark.parametrize("durable", [True, False])
+@pytest.mark.parametrize(
+    "calls, finished",
+    [
+        ([("ask_two", {"first": "A", "second": "B"})], ["AB"]),
+        ([ONE_A, ONE_B], ["A", "B"]),
+        ([ONE_A, ("ask_user", {"question": "B"})], ["A"]),
+        ([("ask_user", {"question": "A"}), ONE_B], ["B"]),
+    ],
+    ids=["two in one call", "two calls", "then ask_user", "after ask_user"],
+)
+async def test_questions_of_an_agents_own_tools_keep_their_answers(
+    calls, finished, durable, kept_results
+):
+    workflow = AsksInAgent(*calls)
+    run = Run(workflow, durable=durable)
+
+    assert await run.finish() == "done"
+
+    assert run.asked == ["A", "B", "C"]
+    assert [pair for pair in workflow.read if pair[1] != ANSWERS[pair[0]]] == []
+    assert workflow.read[-1] == ("C", "three")
+    # Each finished once: a resumed run used its result, which is the case
+    # where its question could go uncounted.
+    assert workflow.finished == finished
+    assert any(".tool.ask_" in key for key in kept_results)
 
 
 @pytest.mark.parametrize("durable", [True, False])
@@ -555,6 +678,34 @@ async def test_an_old_tool_that_ran_more_than_once_may_have_asked(attempts, stop
         await stops(run)
     else:
         assert await run.attempt() == ["one", "two"]
+
+
+@pytest.mark.parametrize("durable", [True, False])
+@pytest.mark.parametrize(
+    "calls, question, stopped",
+    [
+        ([("ask_two", {"first": "A", "second": "B"})], "A", False),
+        ([("ask_two", {"first": "A", "second": "B"})], "B", False),
+        ([("ask_two", {"first": "A", "second": "B"})], "C", True),
+        ([ONE_A, ONE_B], "A", False),
+        ([ONE_A, ONE_B], "B", True),
+        ([ONE_A, ONE_B], "C", True),
+    ],
+)
+async def test_an_old_run_stops_after_an_agents_own_tool_that_asked(
+    calls, question, stopped, durable, kept_results
+):
+    # The earlier version kept the tool's result, and nothing says which of the
+    # answers it used.
+    workflow = AsksInAgent(*calls)
+    run = await until(Run(workflow, durable=durable), question)
+    run.answer(ANSWERS[question])
+    if stopped:
+        await stops(run)
+    else:
+        assert await run.finish() == "done"
+        assert run.asked == ["A", "B", "C"]
+    assert [pair for pair in workflow.read if pair[1] != ANSWERS[pair[0]]] == []
 
 
 def ask_then_fail(context):
