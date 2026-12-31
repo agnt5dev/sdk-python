@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agnt5 import step
+from agnt5 import StateLoadError, step, tool
 from agnt5._serialization import serialize
 from agnt5._state_adapter import StateAdapter
 from agnt5.activation import (
@@ -21,11 +21,17 @@ from agnt5.activation import (
     ActivationCompletionReceipt,
     ActivationDecision,
     ActivationDecisionKind,
+    ActivationEvidence,
     ActivationFailureReceipt,
+    ActivationKind,
+    ActivationWriteOutcome,
+    ActivationWriteResult,
     activation_id,
 )
+from agnt5.agent import Agent
 from agnt5.context import Context
-from agnt5.worker._executors import ExecutorMixin
+from agnt5.lm import GenerateResponse, LanguageModel, LMClient
+from agnt5.worker._executors import ExecutorMixin, _workflow_dispatch_metadata
 
 BASE = {
     "project_id": "project-1",
@@ -569,3 +575,559 @@ async def test_thousands_of_large_changes_still_pause(base, journal):
     assert len(through) < 3000 * 18 + 100
     finished, _ = await resume(runtime, base, paused, handler)
     assert output(finished, journal) == len(LARGE)
+
+
+# Failures, tries and steps inside steps.
+
+
+async def test_a_failed_step_the_workflow_catches_brings_its_changes(base, journal):
+    ship = dies_once()
+
+    async def handler(ctx):
+        def charge():
+            ctx.state.set("declined", True)
+            raise ValueError("card declined")
+
+        try:
+            await ctx.step("charge", charge)
+        except ValueError:
+            pass
+        await ctx.step("ship", ship)
+        return ctx.state.get("declined")
+
+    runtime = Runtime()
+    await lose_worker(runtime, base, handler)
+    assert output(await dispatch(runtime, base, handler), journal) is True
+
+
+async def test_a_failed_trys_changes_stay_as_they_do_without_a_lost_worker(base, journal):
+    ship = dies_once()
+    tries = []
+
+    async def handler(ctx):
+        @step(name="charge", retries=2)
+        async def charge():
+            tries.append(1)
+            ctx.state.set(f"try-{len(tries)}", True)
+            if len(tries) == 1:
+                raise ValueError("busy")
+
+        await ctx.step(charge)
+        before = [ctx.state.get("try-1"), ctx.state.get("try-2")]
+        await ctx.step("ship", ship)
+        return [before, ctx.state.get("try-1"), ctx.state.get("try-2")]
+
+    runtime = Runtime()
+    await lose_worker(runtime, base, handler)
+    finished = await dispatch(runtime, base, handler)
+    assert output(finished, journal) == [[True, True], True, True]
+
+
+async def test_an_outer_step_that_runs_again_gets_its_finished_inner_steps_changes(base, journal):
+    ship = dies_once()
+    die = dies_once()
+
+    async def handler(ctx):
+        async def checkout():
+            ctx.state.set("order", "new")
+            await ctx.step("pay", lambda: ctx.state.set("order", "paid"))
+            await ctx.step("pack", ship)
+
+        await ctx.step("checkout", checkout)
+        # Skipped as a whole on the third worker.
+        await ctx.step("tell", die)
+        return ctx.state.get("order")
+
+    runtime = Runtime()
+    await lose_worker(runtime, base, handler)
+    await lose_worker(runtime, base, handler)
+    assert output(await dispatch(runtime, base, handler), journal) == "paid"
+
+
+async def test_a_list_edited_in_place_comes_back(base, journal):
+    ship = dies_once()
+
+    async def handler(ctx):
+        ctx.state.set("rows", [1])
+        await ctx.step("add", lambda: ctx.state.get("rows").append(2))
+        await ctx.step("ship", ship)
+        return ctx.state.get("rows")
+
+    runtime = Runtime()
+    await lose_worker(runtime, base, handler)
+    assert output(await dispatch(runtime, base, handler), journal) == [1, 2]
+
+
+# When it is off, or there is nothing to record.
+
+
+async def test_nothing_is_sent_or_saved_without_the_capability(base, journal):
+    async def handler(ctx):
+        await ctx.step("pay", lambda: ctx.state.set("order", LARGE))
+        await ctx.wait_for_user("Go on?")
+        return len(ctx.state.get("order"))
+
+    off = {key: value for key, value in base.items() if key != "activation_replay_evidence_v1"}
+    runtime = Runtime()
+    paused = await dispatch(runtime, off, handler)
+    assert runtime.sent == [] and "workflow_state_through" not in paused.metadata
+    finished, _ = await resume(runtime, off, paused, handler)
+    assert output(finished, journal) == len(LARGE)
+
+
+async def test_a_run_that_changes_no_state_sends_nothing(base, journal):
+    async def handler(ctx):
+        # Changed outside the steps, and only read in one.
+        ctx.state.set("rows", [1, 2])
+        await ctx.step("read", lambda: sum(ctx.state.get("rows")))
+        await ctx.step("plain", lambda: 1)
+        await ctx.wait_for_user("Go on?")
+
+    runtime = Runtime()
+    paused = await dispatch(runtime, base, handler)
+    assert runtime.sent == []
+    assert paused.metadata["workflow_state_through"] == "{}"
+
+
+async def test_a_pause_of_a_run_without_state_saves_nothing_more(base, journal):
+    async def handler(ctx):
+        await ctx.step("plain", lambda: 1)
+        await ctx.wait_for_user("Go on?")
+
+    paused = await dispatch(Runtime(), base, handler)
+    assert not {"workflow_state", "workflow_state_through"} & set(paused.metadata)
+
+
+# A value that can't be brought back.
+
+
+def reads_lost(where):
+    """A run whose second worker reads a value that was too large to record."""
+    ship = dies_once()
+
+    async def handler(ctx):
+        await ctx.step("load", lambda: ctx.state.set("doc", LARGE))
+        await ctx.step("ship", ship)
+        return await where(ctx)
+
+    return handler
+
+
+async def in_a_step(ctx):
+    await ctx.step("use", lambda: ctx.state.get("doc"))
+
+
+async def in_a_step_with_retries(ctx):
+    @step(name="use", retries=3)
+    async def use():
+        handler_reads.append(1)
+        ctx.state.get("doc")
+
+    await ctx.step(use)
+
+
+async def in_a_task_group(ctx):
+    async def read():
+        ctx.state.get("doc")
+
+    async with asyncio.TaskGroup() as group:
+        group.create_task(read())
+
+
+async def raised_from(ctx):
+    try:
+        ctx.state.get("doc")
+    except StateLoadError as error:
+        raise RuntimeError("no document") from error
+
+
+handler_reads = []
+
+
+@pytest.mark.parametrize("where", [in_a_step, in_a_step_with_retries, in_a_task_group, raised_from])
+async def test_a_run_that_reads_a_lost_value_isnt_tried_again(base, journal, where):
+    handler_reads.clear()
+    handler = reads_lost(where)
+    runtime = Runtime()
+    await lose_worker(runtime, base, handler)
+    _, tried_again = failure(await dispatch(runtime, base, handler), journal)
+    assert not tried_again
+    # A step doesn't try such a read again either.
+    assert len(handler_reads) <= 1
+
+
+async def test_a_run_that_handles_a_lost_value_goes_on(base, journal):
+    async def where(ctx):
+        try:
+            return ctx.state.get("doc")
+        except StateLoadError:
+            ctx.state.set("doc", "fetched again")
+        return ctx.state.get("doc")
+
+    handler = reads_lost(where)
+    runtime = Runtime()
+    await lose_worker(runtime, base, handler)
+    assert output(await dispatch(runtime, base, handler), journal) == "fetched again"
+
+
+async def test_an_error_after_a_handled_lost_value_is_tried_again(base, journal):
+    async def where(ctx):
+        try:
+            ctx.state.get("doc")
+        except StateLoadError:
+            raise ConnectionError("the document server is down")
+
+    handler = reads_lost(where)
+    runtime = Runtime()
+    await lose_worker(runtime, base, handler)
+    code, tried_again = failure(await dispatch(runtime, base, handler), journal)
+    assert (code, tried_again) == ("ConnectionError", True)
+
+
+async def test_a_lost_value_stays_unreadable_after_a_pause(base, journal):
+    async def where(ctx):
+        await ctx.wait_for_user("Go on?")
+        return ctx.state.get("doc")
+
+    handler = reads_lost(where)
+    runtime = Runtime()
+    await lose_worker(runtime, base, handler)
+    paused = await dispatch(runtime, base, handler)
+    assert json.loads(paused.metadata["workflow_state_through"])["lost"] == ["doc"]
+    finished, _ = await resume(runtime, base, paused, handler)
+    assert failure(finished, journal) == ("StateLoadError", False)
+
+
+async def test_a_run_an_older_sdk_paused_reads_what_the_pause_saved(base, journal):
+    async def handler(ctx):
+        await ctx.step("pay", lambda: ctx.state.set("order", "paid"))
+        await ctx.wait_for_user("Ship?")
+        return ctx.state.get("order")
+
+    off = {key: value for key, value in base.items() if key != "activation_replay_evidence_v1"}
+    runtime = Runtime()
+    paused = await dispatch(runtime, off, handler)
+    finished, _ = await resume(runtime, base, paused, handler)
+    assert output(finished, journal) == "paid"
+
+
+async def test_a_run_goes_on_after_the_capability_goes_away(base, journal):
+    async def handler(ctx):
+        await ctx.step("pay", lambda: ctx.state.set("order", "paid"))
+        await ctx.wait_for_user("Ship?")
+        return ctx.state.get("order")
+
+    off = {key: value for key, value in base.items() if key != "activation_replay_evidence_v1"}
+    runtime = Runtime()
+    paused = await dispatch(runtime, base, handler)
+    finished, _ = await resume(runtime, off, paused, handler)
+    assert output(finished, journal) == "paid"
+
+
+# Sleeps.
+
+
+def after_sleep(base, slept, key, extra=None):
+    """What the runtime dispatches once the sleep is over."""
+    continuation = slept.worker_suspension.continuation
+    continuation = continuation.encode() if isinstance(continuation, str) else continuation
+    return {
+        **base,
+        **(extra or {}),
+        "timer_key": key,
+        "activation_id": activation_id("project-1", "run-1", "", ActivationKind.TIMER, key),
+        "continuation_b64": base64.urlsafe_b64encode(continuation).decode(),
+    }
+
+
+async def test_a_sleep_keeps_what_it_saved_and_what_changes_after_it(base, journal):
+    ship = dies_once()
+
+    async def handler(ctx):
+        await ctx.step("load", lambda: ctx.state.set("doc", LARGE))
+        await ctx.sleep(1, name="wait")
+        await ctx.step("pay", lambda: ctx.state.set("order", "paid"))
+        await ctx.step("ship", ship)
+        return [len(ctx.state.get("doc")), ctx.state.get("order")]
+
+    runtime = Runtime()
+    slept = await dispatch(runtime, base, handler)
+    saved = json.loads(slept.worker_suspension.continuation)
+    assert len(saved["workflow_state_through"]["too_large"]) == 1
+    resumed = after_sleep(base, slept, "sleep:wait")
+    await lose_worker(runtime, resumed, handler)
+    assert output(await dispatch(runtime, resumed, handler), journal) == [len(LARGE), "paid"]
+
+
+def saves(state, through, **more):
+    return {"workflow_state": state, "workflow_state_through": through, **more}
+
+
+@pytest.mark.parametrize("sleep_is_newer", [True, False])
+def test_what_a_state_includes_is_read_from_where_the_state_is(sleep_is_newer):
+    """The run's metadata has the last question's copy, the continuation the sleep's."""
+    answer = {"completed_steps": {"user_response:run-1:0": "yes"}} if sleep_is_newer else {}
+
+    def merged(question, sleep):
+        metadata = {
+            "pause_index": "0",
+            **{key: json.dumps(value) for key, value in question.items()},
+            "continuation_b64": base64.urlsafe_b64encode(
+                json.dumps({**sleep, **answer}).encode()
+            ).decode(),
+        }
+        merged = _workflow_dispatch_metadata(
+            SimpleNamespace(metadata=metadata, invocation_id="run-1")
+        )
+        return [
+            json.loads(merged[key]) if key in merged else None
+            for key in ("workflow_state", "workflow_state_through")
+        ]
+
+    question, sleep = saves({"q": 1}, {"at": 1}), saves({"s": 1}, {"at": 2})
+    assert merged(question, sleep) == (
+        [{"s": 1}, {"at": 2}] if sleep_is_newer else [{"q": 1}, {"at": 1}]
+    )
+    # An older SDK saved the sleep, so nothing says what its state includes.
+    old_sleep = {"workflow_state": {"s": 1}}
+    assert merged(question, old_sleep) == (
+        [{"s": 1}, None] if sleep_is_newer else [{"q": 1}, {"at": 1}]
+    )
+    # Without a state of its own a question leaves the sleep's, with its own.
+    assert merged({}, sleep) == [{"s": 1}, {"at": 2}]
+    assert merged({"workflow_state_through": {"at": 9}}, old_sleep) == [{"s": 1}, None]
+
+
+# Other work that is recorded: tools, and model calls with callbacks.
+
+
+async def test_a_tool_that_asks_and_is_run_directly_keeps_its_state(base):
+    @tool(confirmation=True)
+    async def refund(ctx):
+        """Refund the order."""
+        await ctx.step("pay", lambda: ctx.state.set("order", "paid"))
+        return ctx.state.get("order")
+
+    async def run(metadata):
+        request = SimpleNamespace(
+            invocation_id="run-1",
+            input_data=serialize({}),
+            runtime_context=None,
+            metadata=metadata,
+            session_id="",
+            user_id="",
+            attempt=0,
+            is_streaming=False,
+            component_name="refund",
+            component_type="tool",
+        )
+        return await _Worker(runtime)._execute_tool(refund, request.input_data, request)
+
+    runtime = Runtime()
+    pull = {**base, "dispatch_mode": "pull"}
+    paused = await run(pull)
+    assert paused.event_type == "workflow.paused", paused.error_message
+    finished = await run({**pull, **paused.metadata, "user_response": "approve"})
+    assert finished.event_type == "run.completed", finished.error_message
+    # The step's changes, and the tool call's, which include them.
+    records = [json.loads(item.payload)["changes"] for item in runtime.sent]
+    assert len(records) == 2 and records[0] == records[1]
+
+
+class Scripted(LanguageModel):
+    """A model that answers from a list, which outlives the workers."""
+
+    def __init__(self, *replies):
+        self.replies = list(replies)
+
+    async def generate(self, request):
+        return self.replies.pop(0)
+
+    async def stream(self, request):  # pragma: no cover - the agent uses generate()
+        raise NotImplementedError
+        yield
+
+
+def streaming_provider(monkeypatch, *words):
+    """Make the built-in client's provider stream ``words`` one chunk each."""
+
+    def chunk(chunk_type, text=None):
+        return SimpleNamespace(
+            chunk_type=chunk_type,
+            block_type="text",
+            index=0,
+            text=text,
+            model="gpt-4o-mini",
+            usage=None,
+            finish_reason="stop",
+            tool_calls=None,
+            citations=[],
+        )
+
+    async def stream_iter(**kwargs):
+        yield chunk("content_block_start")
+        for word in words:
+            yield chunk("delta", word)
+        yield chunk("content_block_stop")
+        yield chunk("completed", " ".join(words))
+
+    async def generate(**kwargs):  # pragma: no cover - must not be called
+        raise AssertionError("the agent should have streamed this call")
+
+    def init(self, *args, **kwargs):
+        self._provider = "openai"
+        self._default_model = None
+        self._rust_lm = SimpleNamespace(generate=generate, stream_iter=stream_iter)
+
+    monkeypatch.setattr(LMClient, "__init__", init)
+
+
+async def test_a_conversation_kept_in_a_step_comes_back(base, journal, monkeypatch):
+    ship = dies_once()
+    streaming_provider(monkeypatch, "hello", "Ann")
+    agent = Agent(name="helper", model="openai/gpt-4o-mini", instructions="Help.")
+
+    async def handler(ctx):
+        async def ask():
+            return (await agent.run("I am Ann", context=ctx)).output
+
+        await ctx.step("ask", ask)
+        await ctx.step("ship", ship)
+        return [message["content"] for message in ctx.state.get("agent.helper")["messages"]]
+
+    runtime = Runtime()
+    await lose_worker(runtime, base, handler)
+    finished = await dispatch(runtime, base, handler)
+    assert output(finished, journal) == ["I am Ann", "hello Ann"]
+
+
+async def test_a_tools_read_of_a_lost_value_isnt_given_to_the_model(base, journal):
+    call = {"id": "call-1", "name": "read_doc", "arguments": "{}"}
+    model = Scripted(GenerateResponse(text="", tool_calls=[call]), GenerateResponse(text="fine"))
+
+    async def where(ctx):
+        @tool
+        async def read_doc(tool_ctx):
+            """Read the document."""
+            return ctx.state.get("doc")
+
+        agent = Agent(
+            name="reader",
+            model=model,
+            instructions="Read.",
+            tools=[read_doc],
+            # With a callback a model without streamed tool calls is asked whole.
+            after_model_callback=lambda _ctx, _request, _response: None,
+        )
+        return (await agent.run("Read it", context=ctx)).output
+
+    handler = reads_lost(where)
+    runtime = Runtime()
+    await lose_worker(runtime, base, handler)
+    _, tried_again = failure(await dispatch(runtime, base, handler), journal)
+    assert not tried_again
+    assert len(model.replies) == 1, "the model was asked again, without the value"
+
+
+@pytest.mark.parametrize("streamed", [True, False])
+async def test_what_a_model_callback_changes_comes_back(base, journal, monkeypatch, streamed):
+    ship = dies_once()
+    streaming_provider(monkeypatch, "one", "two")
+
+    async def handler(ctx):
+        agent = Agent(
+            name="writer",
+            model="openai/gpt-4o-mini" if streamed else Scripted(GenerateResponse(text="one two")),
+            instructions="Write.",
+            after_model_callback=lambda _ctx, _request, response: ctx.state.set(
+                "last", response.text
+            ),
+        )
+        async for _ in agent.stream("Count", context=ctx):
+            pass
+        await ctx.step("ship", ship)
+        return ctx.state.get("last")
+
+    runtime = Runtime()
+    await lose_worker(runtime, base, handler)
+    assert output(await dispatch(runtime, base, handler), journal) == "one two"
+
+
+async def test_steps_recorded_with_one_write_bring_their_changes(base, journal):
+    ship = dies_once()
+
+    class Writes(Runtime):
+        async def write(self, write):
+            request = write.request
+            aid = activation_id(
+                request.project_id,
+                request.run_id,
+                request.parent_activation_id,
+                request.kind,
+                request.stable_key,
+            )
+            recorded = write.completed
+            assert recorded is not None and write.failed is None
+            self.completed[request.stable_key] = (recorded.output, recorded.evidence)
+            self.attempts[request.stable_key] = write.attempt
+            return ActivationWriteResult(
+                outcome=ActivationWriteOutcome.WRITTEN,
+                activation_id=aid,
+                attempt=write.attempt,
+                accepted_journal_offset=2,
+                status="COMPLETED",
+            )
+
+    async def handler(ctx):
+        await ctx.step("pay", lambda: ctx.state.set("order", "paid"))
+        await ctx.step("ship", ship)
+        return ctx.state.get("order")
+
+    runtime = Writes()
+    fresh = {**base, "activation_writes_v1": "true", "activations_recorded": "none"}
+    await lose_worker(runtime, fresh, handler)
+    assert "step:pay:0" not in runtime.executed, "the step was begun, not written"
+    assert output(await dispatch(runtime, base, handler), journal) == "paid"
+
+
+async def test_a_step_the_runtime_had_recorded_keeps_that_records_changes(base, journal):
+    """The write finds a result an earlier worker recorded, after the body ran again."""
+    evidence = ActivationEvidence.inline(
+        "workflow_state_changes_v1",
+        b'{"cleared_at":null,"changes":[{"key":"id","at":10,"value":"first"}]}',
+    )
+
+    class Decided(Runtime):
+        async def write(self, write):
+            request = write.request
+            aid = activation_id(
+                request.project_id,
+                request.run_id,
+                request.parent_activation_id,
+                request.kind,
+                request.stable_key,
+            )
+            return ActivationWriteResult(
+                outcome=ActivationWriteOutcome.DECIDED,
+                activation_id=aid,
+                attempt=write.attempt,
+                accepted_journal_offset=2,
+                decision=ActivationDecision(
+                    kind=ActivationDecisionKind.REPLAY,
+                    activation_id=aid,
+                    attempt=1,
+                    accepted_journal_offset=1,
+                    replay_output=serialize("first"),
+                    replay_evidence=(evidence,),
+                ),
+            )
+
+    async def handler(ctx):
+        def pay():
+            ctx.state.set("id", "second")
+            return "second"
+
+        return [await ctx.step("pay", pay), ctx.state.get("id")]
+
+    fresh = {**base, "activation_writes_v1": "true", "activations_recorded": "none"}
+    assert output(await dispatch(Decided(), fresh, handler), journal) == ["first", "first"]
