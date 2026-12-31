@@ -667,6 +667,77 @@ async def test_two_calls_to_one_agent_replay_their_own_answers(hosted, monkeypat
     assert seen[0] is not seen[1], "each child marks its own place in the run"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit, ran", [(None, "abc"), (2, "abc"), (1, "a")])
+async def test_only_a_limit_of_one_keeps_later_calls_from_starting(hosted, limit, ran):
+    started = []
+
+    @tool(name="act")
+    async def act(ctx, x: str) -> str:
+        """Do one thing."""
+        started.append(x)
+        return x
+
+    calls = [(f"call-{x}", "act", {"x": x}) for x in "abc"]
+    hosted.plan.reply = lambda n: reply_with(*calls) if n == 1 else GenerateResponse(text="done")
+    hosted.transport.fail_complete_of = "tool:act:call-a"
+    result = await hosted.attempt(hosted.build(tools=[act], max_parallel_tools=limit), 0)
+
+    assert not result.success and "journal write timed out" in result.error_message
+    assert started == list(ran)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first, then", [(1, None), (None, 1), (2, 1), (1, 2)])
+async def test_another_limit_on_the_next_attempt_changes_no_key(hosted, monkeypatch, first, then):
+    ran = []
+    crash = True
+    recorded = asyncio.Event()
+    complete = hosted.transport.complete
+
+    async def completing(**request):
+        receipt = await complete(**request)
+        if hosted.transport.completions[-1]["key"] == "child:specialist:0":
+            recorded.set()
+        return receipt
+
+    hosted.transport.complete = completing
+
+    async def answer(self, message, context=None, history=None, prompt_context=None):
+        ran.append(message)
+        if message == "dogs" and crash:
+            # The first call is recorded, and nothing after it.
+            await asyncio.wait_for(recorded.wait(), 2)
+            raise asyncio.CancelledError("worker died")
+        return type("Result", (), {
+            "output": f"about {message}", "tool_calls": [], "citations": [],
+        })()
+
+    specialist = Agent(name="specialist", model=MODEL, instructions="Answer")
+    monkeypatch.setattr(Agent, "run", answer)
+    topics = ["cats", "dogs", "birds"]
+    calls = [(f"call-{topic}", "ask_specialist", {"message": topic}) for topic in topics]
+    hosted.plan.reply = lambda n: reply_with(*calls) if n == 1 else GenerateResponse(text="done")
+
+    with pytest.raises(asyncio.CancelledError):
+        await hosted.attempt(hosted.build(tools=[specialist], max_parallel_tools=first), 0)
+    hosted.transport.expire_lease()
+    crash = False
+
+    recovered = await hosted.attempt(
+        hosted.build(tools=[specialist], max_parallel_tools=then), 1
+    )
+    assert recovered.success, recovered.error_message
+    assert ran.count("cats") == 1, "its answer is replayed"
+    assert tool_messages(hosted.model_inputs[-1]) == [f'"about {topic}"' for topic in topics]
+    keys = {
+        deserialize(record["input"])["message"]: record["key"]
+        for record in hosted.transport.activations.values()
+        if record["key"].startswith("child:")
+    }
+    assert keys == {topic: f"child:specialist:{n}" for n, topic in enumerate(topics)}
+
+
 def helpers(monkeypatch, answer):
     """Two child agents whose run is ``answer(name, message)``, and calls to both."""
 

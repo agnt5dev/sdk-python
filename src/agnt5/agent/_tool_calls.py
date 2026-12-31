@@ -88,7 +88,9 @@ class ToolCallRun:
         """
         for before in self.children_before:
             await before.ended.wait()
-            if before.ends_the_attempt:
+            if before.error is not None and (
+                not isinstance(before.error, Exception) or _fails_the_run(before.error)
+            ):
                 raise CallHeldBack
 
     async def finish(self) -> None:
@@ -102,12 +104,6 @@ class ToolCallRun:
             self.error = error
         self.duration_ms = int((time.time() - self.started_at) * 1000)
         self.ended.set()
-
-    @property
-    def ends_the_attempt(self) -> bool:
-        return self.error is not None and (
-            not isinstance(self.error, Exception) or _fails_the_run(self.error)
-        )
 
     @property
     def hands_off(self) -> bool:
@@ -196,15 +192,21 @@ def _can_overlap(call: Dict[str, Any], tool: Any, context: Any, ids: Counter) ->
 
 
 def group_tool_calls(
-    calls: List[Dict[str, Any]], tools: Dict[str, Any], context: Any
+    calls: List[Dict[str, Any]],
+    tools: Dict[str, Any],
+    context: Any,
+    limit: Optional[int] = None,
 ) -> List[List[Tuple[int, Dict[str, Any]]]]:
     """Split a reply's calls into groups that run one after another.
 
     The calls of a group run together. A call that must keep its place, such
     as one that asks a person or hands off, is a group of its own, so the
-    calls before it have finished and those after it haven't started.
+    calls before it have finished and those after it haven't started. With a
+    ``limit`` of 1 every call is.
     """
 
+    if limit == 1:
+        return [[(index, call)] for index, call in enumerate(calls)]
     ids = Counter(call["id"] for call in calls if call.get("id"))
     groups: List[List[Tuple[int, Dict[str, Any]]]] = []
     # The sandboxes in use in the last group, or None if nothing may join it.
@@ -223,13 +225,14 @@ def group_tool_calls(
 
 
 async def finished_calls(
-    runs: List[ToolCallRun], *, in_order: bool
+    runs: List[ToolCallRun], *, in_order: bool, limit: Optional[int] = None
 ) -> AsyncIterator[ToolCallRun]:
-    """Run the calls together and give each as it finishes, or, ``in_order``,
-    once it and every call before it has.
+    """Run the calls together, at most ``limit`` at once, and give each as it
+    finishes, or, ``in_order``, once it and every call before it has.
 
     One call failing doesn't stop the others: a call cut short may have done
-    its work, and a retry of the run couldn't tell. Closing this stops them.
+    its work, and a retry of the run couldn't tell. Those waiting for one of
+    the ``limit`` start too. Closing this stops them all.
     """
 
     if len(runs) == 1:
@@ -241,7 +244,17 @@ async def finished_calls(
         run.children_before = list(children)
         if run.tool is not None and run.tool.wrapped_agent is not None:
             children.append(run)
-    tasks = {asyncio.create_task(run.finish()): run for run in runs}
+
+    slots = asyncio.Semaphore(limit or len(runs))
+
+    async def finish(run: ToolCallRun) -> None:
+        waits = slots.locked()
+        async with slots:
+            if waits:
+                run.started_at = time.time()
+            await run.finish()
+
+    tasks = {asyncio.create_task(finish(run)): run for run in runs}
     # A handoff ends the run, so it comes after every other call.
     handoffs: List[ToolCallRun] = []
     try:

@@ -445,6 +445,19 @@ def _check_approval_expiry(expiry: timedelta) -> timedelta:
     return expiry
 
 
+def _check_max_parallel_tools(limit: Optional[int]) -> Optional[int]:
+    if limit is None:
+        return None
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise TypeError(f"max_parallel_tools must be an int or None, not {type(limit).__name__}")
+    if limit < 1:
+        raise ConfigurationError(
+            f"max_parallel_tools must be at least 1, got {limit}. "
+            "Pass 1 to run tool calls one at a time, or None for no limit."
+        )
+    return limit
+
+
 def _approval_expiry_config(agent: Any) -> Dict[str, str]:
     """The agent's approval expiry as its registered config entry, in whole
     seconds; empty for an object that isn't an ``Agent``."""
@@ -557,6 +570,7 @@ class Agent:
         *,
         memory: Optional[Any] = None,
         accounts: Sequence[ConnectedAccount] = (),
+        max_parallel_tools: Optional[int] = None,
     ):
         """Initialize agent.
 
@@ -636,6 +650,14 @@ class Agent:
                 ``per=``. ``None`` keeps the agent as it is.
             accounts: (Preview) The outside services the agent's tools call
                 with ``ctx.http``, each a ``ConnectedAccount``.
+            max_parallel_tools: How many tool calls of one model reply run at
+                once. ``None``, the default, sets no limit. With ``1`` they run
+                one at a time, in the order the model made them, and an error
+                that stops the run keeps the calls after it from starting. Use
+                that when a tool depends on an earlier call of the same reply,
+                such as "click" then "type". Without it, plain ``def`` tools
+                run in several threads at once, so data they share needs a
+                lock. A child agent's calls have their own limit, the child's.
 
         Raises:
             ValueError: An unknown ``per``; ``per="resource"`` without
@@ -646,8 +668,10 @@ class Agent:
                 or built-in tool named like one of memory's file tools.
             ConfigurationError: ``approval_expiry`` is under one minute; an
                 account that can't be registered, such as one with no
-                ``paths``; or a tool that names an account not in ``accounts``.
-            TypeError: ``approval_expiry`` isn't a ``timedelta``.
+                ``paths``; a tool that names an account not in ``accounts``;
+                or ``max_parallel_tools`` is under 1.
+            TypeError: ``approval_expiry`` isn't a ``timedelta``, or
+                ``max_parallel_tools`` isn't an ``int``.
         """
         self.approval_expiry = _check_approval_expiry(approval_expiry)
         if per is not None and per not in _KEY_KINDS:
@@ -664,6 +688,7 @@ class Agent:
         self.name = name
         self.instructions = instructions
         self.max_iterations = max_iterations
+        self.max_parallel_tools = _check_max_parallel_tools(max_parallel_tools)
         self.sandbox = sandbox
         self.logger = logging.getLogger(f"agnt5.agent.{name}")
         base_callbacks = callbacks or AgentCallbacks()
@@ -2058,7 +2083,9 @@ class Agent:
                         # Calls the platform holds for approval. The others in
                         # this response still run, so one wait names them all.
                         pending_approvals: Dict[int, tuple] = {}
-                        for group in group_tool_calls(response_tool_calls, run_tools, context):
+                        for group in group_tool_calls(
+                            response_tool_calls, run_tools, context, self.max_parallel_tools
+                        ):
                             # A group's calls run together. Each is announced and
                             # prepared in the order the model made them.
                             runs: List[ToolCallRun] = []
@@ -2151,7 +2178,11 @@ class Agent:
                             async with aclosing(
                                 # Memory saves large results in the order the
                                 # model made the calls, which a replay repeats.
-                                finished_calls(runs, in_order=memory_run is not None)
+                                finished_calls(
+                                    runs,
+                                    in_order=memory_run is not None,
+                                    limit=self.max_parallel_tools,
+                                )
                             ) as finished:
                                 async for call_run in finished:
                                     if isinstance(call_run.error, CallHeldBack):

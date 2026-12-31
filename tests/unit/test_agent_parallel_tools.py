@@ -11,6 +11,7 @@ from agnt5.activation import ActivationClient
 from agnt5.agent import AgentContext, handoff
 from agnt5.agent._tool_calls import group_tool_calls
 from agnt5.agent.events import ToolCallCompleted
+from agnt5.exceptions import ConfigurationError
 from agnt5.lm import GenerateResponse, LanguageModel
 from agnt5.sandbox_tools import sandbox_tools
 from agnt5.tool import Tool
@@ -383,3 +384,118 @@ async def test_calls_run_together_keep_each_others_state(nested):
 
     assert results_sent(model) == (['"ok"', '"ok"'] if nested else ['"saved"', '"saved"'])
     assert sorted(await context.state.keys()) == ["a", "b"]
+
+
+class Page:
+    """Calls to its tool say when they start, and end when they are let go."""
+
+    def __init__(self, *names):
+        self.log = []
+        self.running = set()
+        self.most = 0
+        self.let_go = {name: asyncio.Event() for name in names}
+
+    def tool(self):
+        @tool(name="act")
+        async def act(ctx: Context, x: str) -> str:
+            """Do one thing."""
+            self.log.append(x)
+            self.running.add(x)
+            self.most = max(self.most, len(self.running))
+            await self.let_go[x].wait()
+            self.running.discard(x)
+            return x
+
+        return act
+
+    def agent(self, limit, **options):
+        calls = [(x, "act", {"x": x}) for x in self.let_go]
+        model = ScriptedModel(reply_with(*calls), GenerateResponse(text="done"))
+        return Agent(
+            name="limited",
+            model=model,
+            instructions="go",
+            tools=[self.tool()],
+            max_parallel_tools=limit,
+            **options,
+        )
+
+
+@pytest.fixture
+def no_saved_results(monkeypatch):
+    """Without a look for saved results, which takes as long as it takes."""
+    monkeypatch.setattr("agnt5.memoization._BACKEND_DISABLED", True)
+
+
+async def all_that_can_run():
+    """Let every task go as far as it can."""
+    for _ in range(100):
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit, running", [(None, "abcd"), (1, "a"), (2, "ab"), (3, "abc")])
+async def test_a_limit_on_the_calls_that_run_at_once(no_saved_results, limit, running):
+    page = Page(*"abcd")
+    agent = page.agent(limit)
+    run = asyncio.create_task(agent.run("go"))
+    await all_that_can_run()
+    assert page.log == list(running), "they start in the order of the reply"
+
+    page.let_go["a"].set()
+    await all_that_can_run()
+    assert page.log == list("abcd"[: len(running) + 1])
+
+    for event in page.let_go.values():
+        event.set()
+    result = await run
+    assert result.output == "done"
+    assert page.log == list("abcd")
+    assert page.most == len(running)
+    assert results_sent(agent._language_model) == ['"a"', '"b"', '"c"', '"d"']
+
+
+@pytest.mark.asyncio
+async def test_with_a_limit_of_one_a_call_is_done_before_the_next_is_prepared():
+    page = Page("click", "type")
+    for event in page.let_go.values():
+        event.set()
+
+    def before(callback):
+        page.log.append(f"before {callback.arguments['x']}")
+
+    await page.agent(1, before_tool_callback=before).run("go")
+    assert page.log == ["before click", "click", "before type", "type"]
+
+
+@pytest.mark.asyncio
+async def test_a_child_agent_has_its_own_limit(no_saved_results):
+    page = Page("a", "b")
+    child = page.agent(None)
+    parent = Agent(
+        name="parent",
+        model=ScriptedModel(
+            reply_with(("1", "ask_limited", {"message": "go"})), GenerateResponse(text="done")
+        ),
+        instructions="split",
+        tools=[child],
+        max_parallel_tools=1,
+    )
+    run = asyncio.create_task(parent.run("go"))
+    await all_that_can_run()
+    assert page.log == ["a", "b"]
+    for event in page.let_go.values():
+        event.set()
+    assert (await run).output == "done"
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_a_limit_under_one_is_refused(limit):
+    with pytest.raises(ConfigurationError, match="max_parallel_tools must be at least 1"):
+        Page().agent(limit)
+
+
+@pytest.mark.parametrize("limit", [True, 2.0, "2"])
+def test_a_limit_that_isnt_an_int_is_refused(limit):
+    with pytest.raises(TypeError, match="max_parallel_tools must be an int"):
+        Page().agent(limit)
