@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field, replace
 from enum import Enum, IntEnum
+from functools import partial
 from typing import Any, Awaitable, Callable, Iterator, Protocol, TypeVar
 
 from . import _questions, exceptions
@@ -30,6 +31,7 @@ from .exceptions import (
     ApprovalRejectedError,
     BrokerRefusedError,
     CredentialBrokerError,
+    ExecutionError,
     RunCostCapError,
     ToolCannotPauseError,
     ToolPolicyError,
@@ -225,6 +227,9 @@ class ActivationDecisionKind(str, Enum):
     # The runtime's tool policy refused the call; ``policy_result`` is what
     # the call returns instead.
     DENIED = "DENIED"
+    # The attempt is admitted as on EXECUTE, but it fails with ``message`` in
+    # place of running the call's code. Only a test environment answers this.
+    INJECTED_FAULT = "INJECTED_FAULT"
 
 
 @dataclass(frozen=True)
@@ -309,6 +314,8 @@ class ActivationDecision:
     # code and error an earlier attempt recorded when the work itself failed.
     error_code: str = ""
     error_data: bytes | None = None
+    # On INJECTED_FAULT: whether the call may be tried again.
+    fault_retryable: bool = False
 
 
 @dataclass(frozen=True)
@@ -797,6 +804,7 @@ def _decision_from_native(response: Any) -> ActivationDecision:
         ),
         error_code=getattr(response, "error_code", "") or "",
         error_data=bytes(error_data) if error_data is not None else None,
+        fault_retryable=bool(getattr(response, "fault_retryable", False)),
     )
 
 
@@ -1475,12 +1483,13 @@ class ActivationClient:
                 activation_id=decision.activation_id,
                 attempt=decision.attempt,
             )
-        if decision.kind is ActivationDecisionKind.EXECUTE and (
-            decision.attempt <= 0 or not decision.fence_token
-        ):
+        if decision.kind in (
+            ActivationDecisionKind.EXECUTE,
+            ActivationDecisionKind.INJECTED_FAULT,
+        ) and (decision.attempt <= 0 or not decision.fence_token):
             raise ActivationError(
                 ActivationErrorCode.UNKNOWN_OUTCOME,
-                "EXECUTE receipt is missing fenced authority",
+                f"{decision.kind.value} receipt is missing fenced authority",
                 activation_id=decision.activation_id,
                 attempt=decision.attempt,
             )
@@ -1643,6 +1652,7 @@ class ActivationClient:
         before_execute: Callable[[ActivationDecision], Awaitable[Earlier | None]] | None = None,
         on_failure_replayed: Callable[[], None] | None = None,
         on_skipped: Callable[[int | None], None] | None = None,
+        execute_failing: Callable[[Exception], Awaitable[T]] | None = None,
     ) -> tuple[T, ActivationDecision | ActivationCompletionReceipt]:
         """Execute or replay one activation, returning only after durable acceptance.
 
@@ -1676,6 +1686,11 @@ class ActivationClient:
 
         ``on_skipped`` is called when the work isn't run because it ended
         before, with the attempt it ended as, or None when that isn't known.
+
+        ``execute_failing`` is ``execute`` for an attempt the runtime said to
+        fail: all of it except the user's code, in whose place it raises the
+        error it is given. Without it the error is raised in place of
+        ``execute``.
         """
 
         if max_attempts is not None and max_attempts < 1:
@@ -1757,6 +1772,18 @@ class ActivationClient:
                         if on_failure_replayed is not None:
                             on_failure_replayed()
                         raise recorded if failure_is_result else _first_error(decision, recorded)
+                injected: ExecutionError | None = None
+                if decision.kind is ActivationDecisionKind.INJECTED_FAULT and request.kind in (
+                    ActivationKind.STEP,
+                    ActivationKind.TOOL,
+                ):
+                    injected = ExecutionError(decision.message or "The call failed.")
+                    # Admitted like any other attempt. A result the body
+                    # produced under a write the runtime didn't take must not
+                    # stand in for the failure.
+                    decision = replace(decision, kind=ActivationDecisionKind.EXECUTE)
+                    ran = None
+                    admitted = False
                 if decision.kind is not ActivationDecisionKind.EXECUTE:
                     raise _decision_error(decision)
                 if ran is not None and decision.attempt != ran_attempt:
@@ -1782,12 +1809,18 @@ class ActivationClient:
                     # The body already ran: record what it produced under the
                     # attempt the runtime admitted, without running it again.
                     outcome, ran = ran, None
+                elif injected is not None:
+                    outcome = await self._execute(
+                        request, partial(execute_failing or _raise, injected)
+                    )
                 else:
                     outcome = await self._execute(request, execute)
                 if outcome.error is not None:
                     user_error = outcome.error
                     with _recording_failure_of(user_error):
                         failure = self._failure(spec, user_error, decision.attempt)
+                        if user_error is injected and not decision.fault_retryable:
+                            failure = replace(failure, retryable=False)
                         receipt = await self.fail(
                             request,
                             decision,
@@ -2165,10 +2198,13 @@ class ActivationClient:
                         activation_id=expected_id,
                         attempt=attempt,
                     )
-                if decision.kind is ActivationDecisionKind.EXECUTE:
+                if decision.kind in (
+                    ActivationDecisionKind.EXECUTE,
+                    ActivationDecisionKind.INJECTED_FAULT,
+                ):
                     # Nothing is recorded for the attempt that ran: begin the
                     # step, and record what the body already produced if the
-                    # begin admits that attempt.
+                    # begin admits that attempt and doesn't fail it.
                     return _Fallback(outcome, None, attempt)
                 # REPLAY returns what was recorded; anything else raises what
                 # a begin's answer would.
@@ -2841,9 +2877,22 @@ def _error_as_first_raised(data: dict[str, Any], recorded: _RecordedError) -> Ex
         return recorded
 
 
+async def _raise(error: Exception) -> Any:
+    raise error
+
+
 def _decision_error(
     decision: ActivationDecision,
 ) -> ActivationError | RunCostCapError | UnpricedModelError:
+    if decision.kind is ActivationDecisionKind.INJECTED_FAULT:
+        # Only a step or a tool can be failed this way, and those are handled
+        # where they run.
+        return ActivationError(
+            ActivationErrorCode.UNKNOWN_OUTCOME,
+            "runtime answered with an injected fault for a call that can't take one",
+            activation_id=decision.activation_id,
+            attempt=decision.attempt,
+        )
     refused = _cost_cap_refusal(decision)
     if refused is not None:
         return refused

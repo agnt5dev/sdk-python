@@ -18,6 +18,7 @@ async def call_workflow_function(
     step_name: str,
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
+    handler_error: Exception | None = None,
 ) -> Any:
     policy = config.retries
     maximum = (
@@ -35,6 +36,8 @@ async def call_workflow_function(
         # A handler written without `ctx` gets its inputs only.
         context_args = (function_context,) if config.needs_context else ()
         try:
+            if handler_error is not None:
+                raise handler_error
             if not args and "input" in call_kwargs:
                 value = call_kwargs.pop("input")
                 result = config.handler(*context_args, value, **call_kwargs)

@@ -7,6 +7,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- Steps and tools can be made to fail from `agnt5 faults` in a dev session, without changing your code.
+
 ### Removed
 
 - Tools no longer read simulated failures from the run's metadata. The setting was an unfinished, undocumented part of evals that nothing in AGNT5 ever wrote.
