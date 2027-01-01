@@ -512,15 +512,22 @@ class StepStateLog:
     def lost_keys(self) -> set[Any]:
         return set(self._lost)
 
-    def waits(self) -> None:
-        """A question or sleep is open from here on. A step beside it doesn't run
-        alone: the run goes on with the answer, and then gets to the step. One
-        that asks or sleeps itself can."""
+    @contextmanager
+    def waits(self) -> Iterator[None]:
+        """A question or sleep is open from here on, unless it fails or is
+        cancelled in the block. A step beside it doesn't run alone: the run goes
+        on with the answer, and then gets to the step. One that asks or sleeps
+        itself can."""
         with self.lock:
             self._waits += 1
             asking = self._open_steps()
             for step in self._called:
                 step._beside = step._beside or step not in asking
+        try:
+            yield
+        except BaseException:
+            self.waited()
+            raise
 
     def waited(self) -> None:
         with self.lock:

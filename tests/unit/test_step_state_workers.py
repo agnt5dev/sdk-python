@@ -73,7 +73,8 @@ class Run:
 
     def waits(self):
         """A question or sleep is open from here on."""
-        self.entity._step_state.waits()
+        with self.entity._step_state.waits():
+            pass
 
     def waited(self):
         self.entity._step_state.waited()

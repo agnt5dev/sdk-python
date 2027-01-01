@@ -1533,3 +1533,23 @@ async def test_a_step_beside_another_recorded_call_isnt_recorded(
     [item] = runtime.completed_evidence("edit:0")
     assert json.loads(item.payload)["not_recorded"] is True
     assert output(await dispatch(runtime, base, handler), journal) == [["first"], ["first"]]
+
+
+@pytest.mark.parametrize("wait", ["sleep", "question"])
+async def test_a_step_after_a_cancelled_wait_runs_alone(base, journal, wait):
+    """The wait was given up before the run paused for it, so it isn't open."""
+
+    async def handler(ctx):
+        running = asyncio.create_task(ctx.step("slow", lambda: asyncio.sleep(0.05)))
+        await asyncio.sleep(0)
+        # Neither pauses the run while a step is in flight.
+        waiting = ctx.sleep(60, name="wait") if wait == "sleep" else ctx.wait_for_user("Go?")
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(waiting, 0.01)
+        await running
+        await ctx.step("pay", lambda: ctx.state.set("order", "paid"))
+
+    runtime = Runtime()
+    await dispatch(runtime, base, handler)
+    [item] = next(kept for key, (_, kept) in runtime.completed.items() if "pay" in key)
+    assert "not_recorded" not in json.loads(item.payload)

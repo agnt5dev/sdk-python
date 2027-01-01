@@ -10,6 +10,7 @@ import sys
 import time
 import uuid
 import warnings
+from contextlib import nullcontext
 from contextvars import ContextVar
 from datetime import datetime
 from typing import (
@@ -1740,17 +1741,17 @@ class WorkflowContext(Context):
 
             return _decode_user_response(response, input_type)
 
-        if self._workflow_entity._step_state is not None:
-            self._workflow_entity._step_state.waits()
+        step_state = self._workflow_entity._step_state
         # Pausing releases the run lease and a person may take days to answer,
         # so let other steps finish first: under a released lease they never can.
         # This comes before the checkpoint below, so it holds what they changed,
         # and before the question is announced, so nobody answers a pause that
         # hasn't happened.
-        if self._activation_client is not None:
-            await self._activation_client.drain(self.run_id)
-        else:
-            self._saved_steps.asked()
+        with step_state.waits() if step_state is not None else nullcontext():
+            if self._activation_client is not None:
+                await self._activation_client.drain(self.run_id)
+            else:
+                self._saved_steps.asked()
 
         # No cached response - this is a fresh execution, emit step.started
         step_correlation_id = generate_cid()

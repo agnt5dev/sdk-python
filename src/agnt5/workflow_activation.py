@@ -7,6 +7,7 @@ import hashlib
 import inspect
 import math
 import time
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, TypeVar
 
@@ -235,9 +236,10 @@ async def run_durable_sleep(
 
     client = context._activation_client
     step_state = context._workflow_entity._step_state
-    if step_state is not None:
-        step_state.waits()
-    with client.track(context.run_id):
+    with (
+        step_state.waits() if step_state is not None else nullcontext(),
+        client.track(context.run_id),
+    ):
         decision = await client.begin(request)
         if decision.kind is ActivationDecisionKind.REPLAY:
             output = decision.replay_output
