@@ -164,6 +164,44 @@ async def test_a_real_pause_resumes_with_its_calls_and_their_results():
     assert "Friday" in answer.content
 
 
+async def test_a_pause_keeps_the_results_of_the_calls_beside_it():
+    """Calls after the paused one ran too, so the model must not hear they didn't."""
+    from agnt5.exceptions import WaitingForUserInputException
+    from agnt5.tool import tool
+
+    @tool
+    async def ask(ctx: Context) -> str:
+        """Ask the user."""
+        raise WaitingForUserInputException(
+            question="Which day?", input_type="text", options=None, checkpoint_state={}
+        )
+
+    @tool
+    async def hold(ctx: Context, table: str) -> str:
+        """Hold a table."""
+        return f"held {table}"
+
+    calls = [
+        {"id": "call-1", "name": "hold", "arguments": '{"table": "one"}'},
+        {"id": "call-2", "name": "ask", "arguments": "{}"},
+        {"id": "call-3", "name": "hold", "arguments": '{"table": "two"}'},
+    ]
+    model = Scripted(GenerateResponse(text="", tool_calls=calls), GenerateResponse(text="Done."))
+    agent = Agent(name="booker", model=model, instructions="Book it.", tools=[ask, hold])
+
+    with pytest.raises(WaitingForUserInputException) as paused:
+        await agent.run("Book a table")
+    with pytest.warns(DeprecationWarning, match="resume_from_hitl"):
+        await agent.resume_from_hitl(
+            context=None, agent_context=paused.value.agent_context, user_response="Friday"
+        )
+
+    results = [(m.tool_call_id, m.content) for m in model.requests[1] if m.tool_call_id]
+    assert [call_id for call_id, _ in results] == ["call-1", "call-2", "call-3"]
+    for (_, content), expected in zip(results, ["held one", "Friday", "held two"]):
+        assert expected in content
+
+
 async def test_a_snapshot_from_an_earlier_sdk_gives_the_answer_as_text():
     """A run paused by an SDK that saved no call ids resumes with its
     results, the user's answer among them, in one message."""

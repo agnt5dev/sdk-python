@@ -295,6 +295,41 @@ async def test_closing_a_stream_waits_for_a_tool_in_a_thread(nested):
 
 
 @pytest.mark.asyncio
+async def test_closing_a_stream_waits_for_a_tool_with_an_event_loop_of_its_own():
+    started = threading.Event()
+    finished = []
+
+    @tool(name="quick")
+    async def quick(ctx: Context) -> str:
+        """Return once the slow tool runs."""
+        while not started.is_set():
+            await asyncio.sleep(0.01)
+        return "quick"
+
+    @tool(name="inner")
+    def inner(ctx: Context) -> str:
+        """Take a while."""
+        started.set()
+        time.sleep(0.3)
+        finished.append("inner")
+        return "inner"
+
+    @tool(name="slow")
+    def slow(ctx: Context) -> str:
+        """Run another plain tool in a loop of its own."""
+        result = asyncio.run(inner.invoke(ctx))
+        finished.append("slow")
+        return result
+
+    model = ScriptedModel(reply_with(("1", "quick", {}), ("2", "slow", {})))
+    agent = Agent(name="closed", model=model, instructions="go", tools=[quick, slow])
+
+    await _close_after_the_quick_tool(agent, started)
+
+    assert finished == ["inner", "slow"]
+
+
+@pytest.mark.asyncio
 async def test_closing_a_stream_drops_a_tool_still_waiting_for_a_thread():
     """Closing waits for what runs, not for threads that others keep busy."""
     loop = asyncio.get_running_loop()

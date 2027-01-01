@@ -2382,10 +2382,9 @@ class Agent:
                                         "agent_name": self.name,
                                         "iteration": iteration,
                                         "messages": messages_dict,
+                                        # Those after the paused call too: they ran beside it.
                                         "tool_results": [
-                                            result
-                                            for index, result in sorted(tool_results.items())
-                                            if index < call_run.index
+                                            result for _, result in sorted(tool_results.items())
                                         ],
                                         "pending_tool_call": {
                                             "id": call_run.call.get("id"),
@@ -3046,7 +3045,15 @@ class Agent:
 
         if all(tr.get("tool_call_id") for tr in tool_results):
             # The answer and the round's other results go back as tool
-            # results, paired with the calls the saved reply made.
+            # results, paired with the calls the saved reply made and in
+            # their order.
+            reply = next(
+                (m for m in reversed(messages) if m.role == lm.MessageRole.ASSISTANT and m.tool_calls),
+                None,
+            )
+            calls = [call.get("id") for call in reply.tool_calls] if reply is not None else []
+            places = {call_id: place for place, call_id in enumerate(calls)}
+            tool_results.sort(key=lambda tr: places.get(tr["tool_call_id"], len(places)))
             for tr in tool_results:
                 messages.append(Message.tool_result(
                     tool_call_id=tr["tool_call_id"],
@@ -3055,14 +3062,10 @@ class Agent:
             # Some calls of the reply never ran. A provider refuses a call
             # with no result, so each gets one that says so.
             answered = {tr["tool_call_id"] for tr in tool_results}
-            reply = next(
-                (m for m in reversed(messages) if m.role == lm.MessageRole.ASSISTANT and m.tool_calls),
-                None,
-            )
-            for call in (reply.tool_calls if reply is not None else []):
-                if call.get("id") and call["id"] not in answered:
+            for call_id in calls:
+                if call_id and call_id not in answered:
                     messages.append(Message.tool_result(
-                        tool_call_id=call["id"], content=_NOT_RUN_AFTER_PAUSE_RESULT
+                        tool_call_id=call_id, content=_NOT_RUN_AFTER_PAUSE_RESULT
                     ))
         else:
             # A run paused by an earlier SDK saved no call ids, so its reply

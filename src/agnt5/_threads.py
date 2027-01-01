@@ -31,6 +31,9 @@ async def run_in_thread(func: Callable[..., Any], *args: Any, **kwargs: Any) -> 
     def call() -> Any:
         nonlocal begun
         begun = True
+        # This thread ends after the threads it starts in an event loop of its
+        # own, which another loop couldn't wait for.
+        _noting.set(())
         return None if given_up else func(*args, **kwargs)
 
     thread = asyncio.create_task(asyncio.to_thread(call))
