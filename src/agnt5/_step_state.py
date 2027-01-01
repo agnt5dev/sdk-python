@@ -59,7 +59,7 @@ import pickle
 import threading
 import time
 from bisect import bisect_right
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
@@ -350,6 +350,11 @@ class StepStateLog:
         # another worker would have later changes without those they were made on.
         self._unrecorded = 0
         self._recorded_around = 0
+        # When each key was last changed in such a way here.
+        self._unrecorded_seq: dict[Any, int] = {}
+        # Steps that recorded no more than that, with their ``at``, whose change
+        # this worker has made or went on without already.
+        self._markers_here: set[tuple[tuple[str, ...], int]] = set()
         # For each key with recorded changes, what it held without them, or None
         # when that can't be told, and what the last one left.
         self._own: dict[Any, Before | None] = {}
@@ -462,7 +467,7 @@ class StepStateLog:
         late = None if edit else self._late_reads.pop(key, None)
         if late is not None and late[1] is held and _fingerprint(held) != late[2]:
             # Seen only now, and the new value can be a copy that has the edit.
-            self._not_recorded(late[0])
+            self._not_recorded({key: self._seq + 1}, late[0])
         self._touch(key, value, edit=edit)
         if not edit:
             self._given(key, value)
@@ -470,7 +475,7 @@ class StepStateLog:
         if steps or left_by is not None:
             self._note(steps, key, value, edit=edit, by=left_by)
             if left_by is not None:
-                self._not_recorded(left_by)
+                self._not_recorded({key: self._seq}, left_by)
 
     def clear(self) -> None:
         """Clear the state, which ``changed`` can't be told about afterwards."""
@@ -506,7 +511,7 @@ class StepStateLog:
                 step._replaced.clear()
             self._set_by.update(dict.fromkeys(keys, change))
             if left_by is not None:
-                self._not_recorded(left_by)
+                self._not_recorded(dict.fromkeys(keys, self._seq), left_by)
 
     @property
     def lost_keys(self) -> set[Any]:
@@ -591,7 +596,8 @@ class StepStateLog:
     def _reach_marker(self, step: StepChanges, at: int, into: list[StepChanges]) -> None:
         """A finished step changed the state beside others. What was recorded
         before is then half of what the run had, which can be worse than nothing.
-        So each key gets back what it would have without recorded changes.
+        So each key gets back what it would have without recorded changes. Not
+        on the worker that ran the step: that has all of it.
 
         Known limit: a key that other code edited after a recorded change keeps
         both, as its edit can't be told from the rest.
@@ -602,6 +608,9 @@ class StepStateLog:
             return
         self._not_recorded()
         self._warn_not_recorded(step._path[-1])
+        if (step._path, at) in self._markers_here:
+            return
+        self._markers_here.add((step._path, at))
         # Also what the run recorded later, as it can't have had this change.
         self._not_before = self._next_at()
         # Only a record can have lost keys that it doesn't name.
@@ -634,9 +643,13 @@ class StepStateLog:
                 one._replaced[key] = change
             self._set_by[key] = change
 
-    def _not_recorded(self, left_by: StepChanges | None = None) -> None:
-        """The state changed in a way that no record says. ``left_by`` is the
-        finished step whose work did it, if one did."""
+    def _not_recorded(
+        self, keys: Mapping[Any, int] | None = None, left_by: StepChanges | None = None
+    ) -> None:
+        """The state changed in a way that no record says: on this worker when
+        ``keys`` were. ``left_by`` is the finished step whose work did it, if one
+        did."""
+        self._changed_unrecorded(keys or {})
         if not self._has_gap:
             self._next_at()
         self._unrecorded += 1
@@ -645,6 +658,10 @@ class StepStateLog:
             for step in self._called:
                 # Even if the change is only seen while this one runs.
                 step._after_gap = step._after_gap or step not in around
+
+    def _changed_unrecorded(self, keys: Mapping[Any, int]) -> None:
+        for key, seq in keys.items():
+            self._unrecorded_seq[key] = max(seq, self._unrecorded_seq.get(key, 0))
 
     @property
     def _has_gap(self) -> bool:
@@ -747,7 +764,7 @@ class StepStateLog:
             self._touch(key, value, edit=True)
             outer = [step for step in left_by._enclosing() if step._open]
             self._note(outer, key, value, edit=True, by=left_by)
-            self._not_recorded(left_by)
+            self._not_recorded({key: self._seq}, left_by)
 
     def _touch(self, key: Any, value: Any, *, edit: bool = False) -> None:
         self._seq += 1
@@ -800,8 +817,13 @@ class StepStateLog:
     def _stands(self, key: Any, seq: int) -> bool:
         """Whether a change this worker had by ``seq`` is still in the state, or
         was followed there by one that won't be made again: by code outside
-        steps, which runs once for each worker."""
-        return self._set_seq.get(key, 0) <= seq or self._last_set_by(key) is None
+        steps, which runs once for each worker, or that no record has. Making
+        this one again would then lose the other."""
+        return (
+            self._set_seq.get(key, 0) <= seq
+            or self._last_set_by(key) is None
+            or self._unrecorded_seq.get(key, 0) > seq
+        )
 
     def _put(self, key: Any, value: Any) -> None:
         """Make ``key`` hold a recorded value, nothing, or nothing known."""
@@ -1190,7 +1212,7 @@ class StepChanges:
             # A cancelled try notes nothing, so what it changed is in no record.
             if self._latest:
                 with log.lock:
-                    log._not_recorded()
+                    log._not_recorded(self._changed_when())
             raise
         else:
             self._end()
@@ -1222,6 +1244,11 @@ class StepChanges:
             for at in without_value:
                 self._log._made_here[at] = self._log._seq
         if isinstance(self._written, _NotRecorded):
+            with self._log.lock:
+                self._log._markers_here.add((self._path, self._written.at))
+                # Only now: if its last try had failed, the next one makes the
+                # changes of its own code again.
+                self._log._changed_unrecorded(self._written.changed)
             self._log._warn_not_recorded(self._path[-1])
         if without_value:
             logger.warning(
@@ -1515,10 +1542,10 @@ class StepChanges:
             self._note_edits()
             self._beside = self._beside or self._overtaken()
             self._written = None
-            edited = self._beside and self._edited_beside()
+            edited = self._edited_beside() if self._beside else []
             if (self._latest or edited) and (self._beside or self._after_gap):
                 log._not_recorded()
-                self._written = _NotRecorded(log._next_at())
+                self._written = _NotRecorded(log._next_at(), self._changed_when(edited))
             elif self._latest:
                 self._written = _Written(self, self._latest.by_key)
             if not (self._beside or self._after_gap):
@@ -1605,14 +1632,25 @@ class StepChanges:
             every is not None and any(after(key, every.seq) for key in [*log._set_seq, None])
         )
 
-    def _edited_beside(self) -> bool:
-        """Whether a list or dict was edited while the step ran beside other code.
-        The step can have done that without reading the state."""
+    def _edited_beside(self) -> list[Any]:
+        """The lists and dicts edited while the step ran beside other code. The
+        step can have done that without reading the state."""
         values = self._log._values
-        return any(
-            values.get(key, _MISSING) is before.value and not before.unchanged()
+        return [
+            key
             for key, before in self._log._called[self].items()
-        )
+            if values.get(key, _MISSING) is before.value and not before.unchanged()
+        ]
+
+    def _changed_when(self, edited: Iterable[Any] = ()) -> dict[Any, int]:
+        """When it last changed each key. Nothing tells when a value that was only
+        ``edited`` was."""
+        log = self._log
+        every = self._latest.every
+        when = dict.fromkeys(log._set_seq, every.seq) if every is not None else {}
+        when.update(dict.fromkeys(edited, log._seq + 1))
+        when.update((key, change.seq) for key, change in self._latest.by_key.items())
+        return when
 
     def _note_whole(self) -> None:
         """Note what the step changed in the dict that it was handed."""
@@ -1663,11 +1701,13 @@ class _Entry:
 class _NotRecorded:
     """Says that the step changed the state, but not how."""
 
-    def __init__(self, at: int) -> None:
-        self._at = at
+    def __init__(self, at: int, changed: dict[Any, int]) -> None:
+        self.at = at
+        # When it last changed each key, which only this worker knows.
+        self.changed = changed
 
     def fitted(self, room: int) -> tuple[bytes, list[int]]:
-        return b'{"not_recorded":true,"at":%d}' % self._at, []
+        return b'{"not_recorded":true,"at":%d}' % self.at, []
 
 
 class _Written:

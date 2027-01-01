@@ -68,7 +68,7 @@ class Run:
         )
         self.running = {}
         self.ended = {}
-        #: Whether this worker did.
+        #: Whether this worker did, and an earlier one had run the step.
         self.reached_marker = False
 
     def waits(self):
@@ -156,7 +156,9 @@ class Run:
                 self.ended_at.get(step, 0),
             )
         if self.has_marker(step):
-            self.reached_marker = self.reached_markers = True
+            self.reached_markers = True
+            # Nothing is missing on the worker that ran the step.
+            self.reached_marker = self.reached_marker or step not in self.ended
         changes.ends()
 
     def has_marker(self, step):
@@ -533,3 +535,114 @@ def test_a_change_isnt_taken_for_that_of_the_step_around_it():
     run.records["inner"] = [json.dumps(inner).encode()]
     run.reach("inner", "outer")
     assert run.read("log") == "inner"
+
+
+def set_beside_another(run, inside, value):
+    """Step ``c`` sets the key while ``b`` runs, so its change is in no record."""
+    run.start("b", inside)
+    run.start("c", inside)
+    run.finish("b")
+    run.within("c", lambda: run.state.set("doc", value))
+    run.finish("c")
+
+
+@pytest.mark.parametrize("first", ["set", "clear"])
+def test_a_step_tried_again_keeps_an_unrecorded_change_made_after_its_inner_step(first):
+    """Its code between the two inner steps sees that change as well, and can build on it."""
+    run = Run()
+    run.state.set("doc", {"old": 1})
+    run.start("outer")
+    run.start("a", "outer")
+    run.within("a", run.state.clear if first == "clear" else lambda: run.state.set("doc", {"a": 1}))
+    run.finish("a")
+    set_beside_another(run, "outer", {"c": 1})
+    run.within("outer", lambda: run.state.set("doc", {"c": 1, "outer": 1}))
+
+    run.try_again("outer")
+    run.reach("a", "outer")
+    assert run.read("doc") == {"c": 1, "outer": 1}
+    run.within("outer", lambda: run.state.set("doc", {**run.read("doc"), "between": 1}))
+    run.reach("b", "outer")
+    run.reach("c", "outer")
+    run.finish("outer")
+    assert run.read("doc") == {"c": 1, "outer": 1, "between": 1}
+
+
+def tried_program(rng):
+    """Steps that run before a step that is tried again, and what that runs: its own code, steps,
+    and steps side by side. Each change is an entry added to one of two values."""
+
+    def change():
+        return rng.choice(["edit", "copy", "count"]), rng.choice("pq")
+
+    def part(kinds):
+        kind = rng.choice(kinds)
+        if kind == "code":
+            return kind, [change()]
+        if kind == "step":
+            return kind, [change() for _ in range(rng.randint(1, 2))]
+        return kind, [[change() for _ in range(rng.randint(0, 2))] for _ in range(2)]
+
+    return (
+        [part(["code", "step"]) for _ in range(rng.randint(0, 2))],
+        [part(["code", "step", "beside"]) for _ in range(rng.randint(2, 5))],
+    )
+
+
+def run_tried_program(program, tries, recovery=True):
+    """``tries`` says after how many parts each try ends, and whether the worker is lost then."""
+    before, inside = program
+    run = Run(recovery)
+
+    def make(step, name, changes):
+        for how, key in changes:
+            value = run.within(step, lambda key=key: run.state.get(key)) or {}
+            if how == "edit" and value:
+                value[name] = 1
+                continue
+            entry = {"n": value.get("n", 0) + 1} if how == "count" else {name: 1}
+            new = {**value, **entry}
+            run.within(step, lambda key=key, new=new: run.state.set(key, new))
+
+    def go(parts, step):
+        for n, (kind, changes) in enumerate(parts):
+            name = f"{step or 'run'}-{n}"
+            if kind == "code":
+                make(step, name, changes)
+                continue
+            steps = {name: changes} if kind == "step" else dict(zip((name, name + "b"), changes))
+            if name in run.records:
+                for each in steps:
+                    run.reach(each, step)
+                continue
+            for each in steps:
+                run.start(each, step)
+            for each, its_changes in steps.items():
+                make(each, each, its_changes)
+                run.finish(each)
+
+    go(before, None)
+    run.start("outer")
+    for parts, lost in tries:
+        go(inside[:parts], "outer")
+        if lost:
+            run.lose_worker()
+            go(before, None)
+            run.start("outer")
+        else:
+            run.try_again("outer")
+    go(inside, "outer")
+    run.finish("outer")
+    return {(key, name) for key, value in run.state._state.items() for name in value}
+
+
+@pytest.mark.parametrize("seed", range(400))
+def test_a_step_tried_again_finds_what_it_does_without_recovery(seed):
+    """What the run has without recovery, and would have without a failure, is there with it too."""
+    rng = random.Random(seed)
+    program = tried_program(rng)
+    tries = [
+        (rng.randint(0, len(program[1])), rng.random() < 0.4) for _ in range(rng.randint(1, 3))
+    ]
+    without_recovery = run_tried_program(program, tries, recovery=False)
+    assert run_tried_program(program, tries) >= without_recovery & run_tried_program(program, [])
