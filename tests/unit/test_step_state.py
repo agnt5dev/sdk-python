@@ -589,6 +589,24 @@ def test_the_step_that_ran_here_keeps_a_value_too_large_to_record(start):
     assert entity.state.get("doc") == "x" * 70_000
 
 
+def test_the_runtimes_record_of_a_step_replaces_the_edit_it_just_made(start):
+    """An earlier worker had finished the step, and only now the runtime says so."""
+    entity = start()
+    rows = ["workflow"]
+    entity.state.set("rows", rows)
+    changes = changes_of_step("run-1")
+    with changes.all_tries():
+        changes.asking()
+        with changes.running():
+            entity.state.get("rows").append("second")
+        edited = {"key": "rows", "at": 1 << 52, "value": ["workflow", "first"]}
+        edited["edited"] = [[[], []], None]
+        record = json.dumps({"cleared_at": None, "changes": [edited]}).encode()
+        changes.replay([ActivationEvidence.inline(STEP_CHANGES, record)], next(offsets))
+    assert entity.state.get("rows") == ["workflow", "first"]
+    assert entity.state.get("rows") is rows
+
+
 def test_a_lost_key_can_be_checked_and_set_again(start):
     entity = start({"state": {}, "through": {"at": 1, "lost": ["agent.a", "doc"]}})
     assert entity.list_agents() == ["a"]

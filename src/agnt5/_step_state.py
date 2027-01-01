@@ -1190,7 +1190,8 @@ class StepChanges:
             # Here, as a cancelled try is over too.
             self._let_go()
             _running_step.reset(token)
-            self.asking()
+            # The runtime can still answer with what an earlier worker recorded.
+            self._asked_at = log._seq
             if uncalled:
                 with log.lock:
                     self._is_over()
@@ -1542,6 +1543,9 @@ class StepChanges:
         def note(key: Any, value: Any) -> None:
             log._touch(key, value, edit=True)
             log._note(steps, key, value, edit=True)
+            if log._held.get(key) is not None:
+                # Seen, so that it isn't taken for a later edit by other code.
+                log._held[key] = _before(value)
 
         # Workflow code can have edited the same object while the step ran. That
         # is recorded here too, and made twice on another worker.
