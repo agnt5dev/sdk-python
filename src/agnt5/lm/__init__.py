@@ -15,6 +15,7 @@ import json
 from dataclasses import dataclass, replace
 from typing import Any, AsyncGenerator, Dict, List, Optional, Sequence, Union
 
+from .._questions import came_to_call
 from .._schema_utils import detect_format_type
 from ..context import get_current_context
 from ..events import Event
@@ -472,6 +473,7 @@ async def generate(
         _response_format=response_format,
     )
 
+    came_to_call(get_current_context(), "model")
     return await client.generate(request)
 
 
@@ -530,6 +532,7 @@ async def stream(
     if cache_config is not None and cache_config.resource is not None and provider not in {"google", "gemini"}:
         raise ValueError("Explicit context caches can only be used with google/gemini models")
 
+    came_to_call(get_current_context(), "model")
     client = LMClient(provider=provider.lower())
 
     config = GenerationConfig(

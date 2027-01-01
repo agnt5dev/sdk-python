@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from agnt5 import Agent, tool
+from agnt5._serialization import deserialize, serialize
 from agnt5.activation import ActivationClient
 from agnt5.context import set_current_context
 from agnt5.exceptions import (
@@ -832,7 +833,7 @@ class Serverless:
             run_id="run-1",
             attempt=0,
             component_name="workflow",
-            checkpoints=json.loads(json.dumps(self.checkpoint)),
+            checkpoints=deserialize(serialize(self.checkpoint)),
             metadata=self.metadata,
         )
         try:

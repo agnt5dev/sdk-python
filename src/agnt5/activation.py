@@ -16,7 +16,7 @@ import sys
 import time
 from collections.abc import Mapping
 from contextlib import contextmanager
-from contextvars import ContextVar, Token
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from enum import Enum, IntEnum
 from functools import partial
@@ -674,7 +674,7 @@ def _set_current_activation(
     interrupted: bool | None = None,
     again: bool = False,
     retried: bool = False,
-) -> tuple[Token, ...]:
+) -> tuple[Any, ...]:
     activation_token = _current_activation.set(
         ActivationExecution(
             activation_id=decision.activation_id,
@@ -698,7 +698,7 @@ def _set_current_activation(
     )
 
 
-def _reset_current_activation(token: tuple[Token, ...]) -> None:
+def _reset_current_activation(token: tuple[Any, ...]) -> None:
     activation_token, display_parent_token, ordinals_token, enclosing_token, questions_token = token
     _enclosing.reset(enclosing_token)
     _activation_ordinals.reset(ordinals_token)

@@ -28,6 +28,7 @@ from .. import lm
 from .._capture import span_payload_policy
 from .._connected_accounts import ConnectedAccount, check_accounts
 from .._ids import generate_cid
+from .._questions import came_to_call, set_apart
 from .._serialization import deserialize, serialize, serialize_to_str
 from .._telemetry import setup_module_logger
 from .._threads import threads_are_noted
@@ -1777,12 +1778,15 @@ class Agent:
             )
 
         context._agent_running = True
+        context._agent_given = (self.name, user_message, history, prompt_context)
 
         if self.sandbox is not None:
             setattr(context, "sandbox", self.sandbox)
 
         original_agent_parent = context.parent_correlation_id
         token = None
+        came_to_call(context, f"agent:{self.name}")
+        go_on = set_apart()
         # How many iterations the run started, for agent.failed.
         iterations_started = 0
         try:
@@ -2539,6 +2543,7 @@ class Agent:
         finally:
             context.restore_parent(original_agent_parent)
             context._agent_running = False
+            go_on()
             if self.sandbox is not None:
                 close = getattr(self.sandbox, "close", None)
                 if close is not None:

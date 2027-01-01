@@ -860,7 +860,7 @@ async def test_confirmation_does_not_run_when_arguments_changed_after_approval()
     result = await probe.invoke(_resumed_ctx(first, ["approve"]), record_id="r2")
 
     assert calls == []
-    assert "differs from the one the user approved" in result
+    assert "differs from the one the user was asked to approve" in result
 
 
 @pytest.mark.asyncio
@@ -881,7 +881,7 @@ async def test_confirmation_does_not_run_another_tool_the_model_picks_after_appr
     result = await probe.invoke(_resumed_ctx(first, ["approve"]), record_id="r1")
 
     assert calls == []
-    assert "differs from the one the user approved" in result
+    assert "differs from the one the user was asked to approve" in result
 
 
 @pytest.mark.asyncio
@@ -988,7 +988,7 @@ async def test_confirmation_does_not_carry_an_approval_to_another_pause_position
     result = await probe.invoke(_resumed_ctx(second, ["approve", "reject"]), record_id="r1")
 
     assert calls == []
-    assert "differs from the one the user approved" in result
+    assert "differs from the one the user was asked to approve" in result
 
 
 @pytest.mark.asyncio

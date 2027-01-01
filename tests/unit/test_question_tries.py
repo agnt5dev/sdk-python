@@ -514,7 +514,7 @@ async def test_other_options_are_another_question(durable):
 
 
 @durable_or_not
-async def test_a_question_outside_steps_with_retries_is_known_by_its_place(durable):
+async def test_a_text_with_a_time_outside_steps_with_retries_is_asked_once_more(durable):
     asked = []
 
     async def workflow(context):
@@ -525,8 +525,9 @@ async def test_a_question_outside_steps_with_retries_is_known_by_its_place(durab
         return await context.step("ask", body)
 
     run = Run(workflow, durable=durable)
-    assert await run.attempt() is None
-    run.answer("yes")
+    for _ in range(2):
+        assert await run.attempt() is None
+        run.answer("yes")
     assert await run.attempt() == "yes"
 
 

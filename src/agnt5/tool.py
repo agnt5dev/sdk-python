@@ -6,9 +6,12 @@ with automatic schema generation from Python type hints and docstrings.
 """
 
 import asyncio
+import dataclasses
 import functools
+import hashlib
 import inspect
 import json
+import re
 import time
 import weakref
 from contextlib import nullcontext
@@ -43,6 +46,7 @@ from .activation import (
     _reset_current_activation,
     _set_current_activation,
     activation_request_from_context,
+    canonical_activation_value,
     current_activation,
     enclosing_frame,
 )
@@ -53,6 +57,7 @@ from .exceptions import (
     ToolPolicyError,
     WaitingForUserInputException,
 )
+from .lm.types import Message
 
 if TYPE_CHECKING:
     from .workflow import WorkflowContext
@@ -368,6 +373,26 @@ class _AgentCallbacks:
 _asked: "weakref.WeakSet[CodeType]" = weakref.WeakSet()
 
 
+# In the text of an object that doesn't say what it holds. Another one can get the
+# same address.
+_ADDRESS = re.compile(r" at 0x[0-9a-fA-F]+")
+
+
+def _agent_call(ctx: Any) -> str:
+    """A hash of the agent running on this context and of what it was given, or ""
+    when that holds something that can't be compared."""
+    try:
+        name, message, history, prompt_context = ctx._agent_given
+        messages = [
+            dataclasses.asdict(entry) if isinstance(entry, Message) else entry
+            for entry in history or ()
+        ]
+        given = canonical_activation_value([name, message, messages, prompt_context])
+    except Exception:
+        return ""
+    return hashlib.sha256(given).hexdigest()
+
+
 def _names_wait_for_user(code: CodeType) -> bool:
     """Whether the code, or a function written inside it, names wait_for_user."""
     return "wait_for_user" in code.co_names or any(
@@ -482,6 +507,7 @@ class Tool:
         return code is not None and (_names_wait_for_user(code) or code in _asked)
 
     async def invoke(self, ctx: Context, **kwargs) -> Any:
+        _questions.came_to_call(ctx, f"tool:{self.name}")
         if self.confirmation and not tool_policy_decides(self, ctx):
             return await self._run_confirmed(
                 ctx, kwargs, lambda: self._invoke(ctx, kwargs, stable_key=None)
@@ -517,10 +543,20 @@ class Tool:
             else (getattr(ctx, "_trace_metadata", None) or {}).get("parent_activation_id", "")
         )
         step = f"tool:{self.name}:{stable_key or tool_call_id or ''}"
-        with enclosing_frame(
-            kind=ActivationKind.TOOL,
-            origin=ActivationOrigin.MODEL,
-            step=f"{parent}/{step}" if parent else step,
+        # A callback, or a subclass, could take the answer for a decision.
+        handler = getattr(self.handler, "__func__", None)
+        for_model = _callbacks is None and handler in (
+            AskUserTool._handler,
+            RequestApprovalTool._handler,
+        )
+        asker = f"{self.name}:{getattr(ctx, '_agent_name', '')}" if for_model else ""
+        with (
+            _questions.asking(asker, _agent_call(ctx) if for_model else ""),
+            enclosing_frame(
+                kind=ActivationKind.TOOL,
+                origin=ActivationOrigin.MODEL,
+                step=f"{parent}/{step}" if parent else step,
+            ),
         ):
             return await self._invoke_model_proposed(
                 ctx,
@@ -603,17 +639,26 @@ class Tool:
         )
 
         question = f"Allow `{self.name}` to run?"
+        compared = question
         if arguments:
             question += "\n\nArguments:\n" + json.dumps(arguments, indent=2, default=str)
-        # Answers are matched to pauses by position only. Without durable model
-        # replay, an agent resumed after the pause asks the model again and may
-        # propose another tool or other arguments, so record what the person
-        # is asked to approve. The step is keyed by the confirmation's position,
-        # not the tool, so on resume it returns the recorded proposal whichever
-        # tool the model picks now.
+            compared += json.dumps(arguments, default=str, sort_keys=True)
+        # Without durable model replay, an agent resumed after the pause asks the
+        # model again and may propose another tool or other arguments, so record
+        # what the person is asked to approve. The step is keyed by the
+        # confirmation's position, not the tool, so on resume it returns the
+        # recorded proposal whichever tool the model picks now.
         # The pause position is part of the proposal too, so if the resumed run
         # reaches this approval at another position, for example because the
         # model skipped an earlier question, the approval doesn't carry over.
+        unclear = []
+
+        def as_text(value: Any) -> str:
+            text = str(value)
+            if _ADDRESS.search(text):
+                unclear.append(value)
+            return text
+
         proposal = json.dumps(
             {
                 "tool": self.name,
@@ -622,23 +667,36 @@ class Tool:
             },
             sort_keys=True,
             separators=(",", ":"),
-            default=str,
+            default=as_text,
         )
         ordinal = getattr(workflow_ctx, "_confirmation_count", 0)
         workflow_ctx._confirmation_count = ordinal + 1
+        if unclear:
+            workflow_ctx._questions.pass_over()
+            return (
+                f"The call to '{self.name}' has an argument that can't be told apart from another "
+                "one, so nobody was asked to approve it and it did not run."
+            )
         approved_proposal = await workflow_ctx.step(f"confirm:{ordinal}", lambda: proposal)
-        decision = await workflow_ctx.wait_for_user(
-            question,
-            input_type="approval",
-            options=[{"id": "approve", "label": "Approve"}, {"id": "reject", "label": "Reject"}],
-        )
+        if approved_proposal != proposal:
+            # Whatever a person says, this call isn't the one on record for this
+            # place, so nobody is asked about it.
+            workflow_ctx._questions.pass_over()
+            return f"The call to '{self.name}' differs from the one the user was asked to approve, so it did not run."
+        with _questions.compared_by(compared):
+            decision = await workflow_ctx.wait_for_user(
+                question,
+                input_type="approval",
+                options=[
+                    {"id": "approve", "label": "Approve"},
+                    {"id": "reject", "label": "Reject"},
+                ],
+            )
         # Older Studio versions answer approval pauses with "approved".
         if not (
             isinstance(decision, str) and decision.strip().lower() in ("approve", "approved")
         ):
             return f"The user rejected the call to '{self.name}', so it did not run."
-        if approved_proposal != proposal:
-            return f"The call to '{self.name}' differs from the one the user approved, so it did not run."
         # A durable activation records the result itself. Otherwise checkpoint
         # it, so a replay for a later pause returns it instead of running the
         # approved effect again.
