@@ -192,6 +192,8 @@ def spelled_out(value, held=None):
         return [{"id": n} for n in range(first, last + 1)]
     if isinstance(value, dict) and "$held" in value:
         return held[value["$held"]]
+    if isinstance(value, dict) and "$copy" in value:
+        return [*held[value["$copy"]], *(spelled_out(item, held) for item in value["and"])]
     if isinstance(value, dict):
         return {key: spelled_out(child, held) for key, child in value.items()}
     return [spelled_out(child, held) for child in value] if isinstance(value, list) else value
@@ -222,9 +224,9 @@ def test_shared_run(case):
                 value = value[part]
             held[act["as"]] = value
         elif do == "put":
-            held[act["in"]][act["at"]] = spelled_out(act["value"])
+            held[act["in"]][act["at"]] = spelled_out(act["value"], held)
         elif do == "append":
-            held[act["in"]].append(spelled_out(act["value"]))
+            held[act["in"]].append(spelled_out(act["value"], held))
         elif do == "insert":
             held[act["in"]].insert(act["at"], spelled_out(act["value"], held))
         elif do == "remove":
@@ -251,7 +253,7 @@ def test_shared_run(case):
                     del change["at"]
                     if "sha256" in change:
                         change["sha256"] = len(change["sha256"]) == 64
-                assert changes == act["changes"]
+                assert changes == spelled_out(act["changes"])
         else:
             assert do == "try_again"
             run.try_again(step)

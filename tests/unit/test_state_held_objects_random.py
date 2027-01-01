@@ -114,7 +114,7 @@ class Program:
             return ("mark", rng.choice(["a", "b"]), f"m{next(self.numbers)}")
         if kind < 0.85:
             return (rng.choice(["again", "anew"]), key)
-        if in_step and not self.beside and kind < 0.92:
+        if in_step and kind < 0.92:
             return ("set", key, self.entry())
         if in_step and self.late:
             return ("late", key, self.entry(), rng.random() < 0.3 and not self.beside)
@@ -123,7 +123,12 @@ class Program:
     def each(self):
         """Steps side by side, whose results the workflow adds as they come."""
         where = self.rng.choice(["rows", "doc", "a", "b"])
-        return ("each", where, [(self.step(0, ()), self.entry()) for _ in range(3)])
+
+        def acts():
+            count = self.rng.randint(0, 3) if self.beside else 0
+            return [self.edit(in_step=True) for _ in range(count)]
+
+        return ("each", where, [(self.step(0, acts()), self.entry()) for _ in range(3)])
 
     def step(self, depth, acts=None):
         if acts is not None:
@@ -179,6 +184,8 @@ class Player:
                 yield from self.step(act, step, held)
             elif act[0] == "beside":
                 branches = [self.step(one, step, held) for one in act[1]]
+                for branch in branches:
+                    next(branch)  # All are called before any of them goes on.
                 while branches:
                     branch = self.rng.choice(branches)
                     if next(branch, "ended") == "ended":
@@ -186,6 +193,8 @@ class Player:
                     yield
             elif act[0] == "each":
                 left = [(self.step(one, step, held), entry) for one, entry in act[2]]
+                for branch, _ in left:
+                    next(branch)
                 while left:
                     branch, entry = self.rng.choice(left)
                     if next(branch, "ended") == "ended":
@@ -210,6 +219,7 @@ class Player:
     def step(self, act, inside, held):
         _, name, acts = act
         self.run.call(name, inside)
+        yield
         # The runtime takes a while to answer, and longer for some.
         for _ in range(self.rng.choice([0, 0, 1, 4])):
             yield
@@ -301,10 +311,6 @@ def check_program(program, seed, fails, losses, limit=None):
     on = run.state._state
     if not fails and not losses and not pauses:
         assert on == off, "recording alone changed the state"
-        return
-    if beside and (losses or pauses):
-        # Steps side by side that edit one list can lose an entry on another
-        # worker. Without another worker they can't.
         return
     acts, program.acts = program.acts, [act for act in program.acts if act[0] != "pause"]
     whole = kept(played(False, 0, 0).state._state)

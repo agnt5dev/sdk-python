@@ -444,8 +444,8 @@ def test_edits_of_the_dict_that_to_dict_gives_are_changes(start):
     assert found == {"a": 2, "b": [1, 2], "new": 3, "gone": "deleted"}
 
 
-def test_an_edit_side_by_side_isnt_undone_by_the_step_that_set_the_value(start):
-    """B edits A's list and ends; A edits it again. A's record is the later one."""
+def test_an_edit_side_by_side_is_only_in_the_record_of_the_step_that_set_the_value(start):
+    """B edits A's list. Workflow code could have made that edit as well."""
     entity = start()
     a, b = changes_of_step("run-1"), changes_of_step("run-1")
     with a.running():
@@ -455,9 +455,9 @@ def test_an_edit_side_by_side_isnt_undone_by_the_step_that_set_the_value(start):
         with b.running():
             entity.state.get("rows").append("b")
         rows.append("a")
-    [from_a], [from_b] = recorded(a)[0]["changes"], recorded(b)[0]["changes"]
-    assert from_b["value"] == ["b"] and from_a["value"] == ["b", "a"]
-    assert from_a["at"] > from_b["at"]
+    [from_a] = recorded(a)[0]["changes"]
+    assert from_a["value"] == ["b", "a"]
+    assert recorded(b) == []
 
 
 def test_a_failed_try_stays_in_the_record(start):

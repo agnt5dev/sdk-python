@@ -13,10 +13,13 @@ later would put an edit on the wrong item.
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from operator import is_
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 Path = tuple[Any, ...]
 _NESTS = (dict, list, tuple)
@@ -159,6 +162,9 @@ class Before:
         except RuntimeError:
             # Another thread edits it.
             return False
+        except Exception as error:
+            cant_compare(error)
+            return True
 
     def _had_container(self, path: Path) -> bool:
         """Whether there was one at ``path``. True when that isn't known."""
@@ -171,6 +177,22 @@ class Before:
             if not isinstance(value, _NESTS):
                 return False
         return True
+
+    def has_part_of(self, value: Any) -> bool:
+        """Whether a container in ``value``, or that itself, was there before."""
+        left, seen = [value], set()
+        while left:
+            found = left.pop()
+            if id(found) in self._was:
+                return True
+            if id(found) in seen:
+                continue
+            seen.add(id(found))
+            try:
+                left.extend(child for _, child in _children(found) if isinstance(child, _NESTS))
+            except Exception as error:
+                cant_compare(error)
+        return False
 
     def kept(self, value: Any, *, set_anew: bool = False) -> Kept:
         """Which containers of ``value`` were there before. ``set_anew`` says
@@ -218,12 +240,29 @@ class Before:
                 # The value itself always, which says that it isn't a new one.
                 if in_new or path != was[0] or not path or differs(now):
                     kept.places.append((path, was[0]))
+                in_new = False
             for step, child in _children(now):
                 if isinstance(child, _NESTS):
-                    walk((*path, step), child, was is None)
+                    # A tuple isn't listed, so one in a new container is new.
+                    walk((*path, step), child, was is None or in_new)
 
         walk((), value, False)
         return kept
+
+
+_warned: set[str] = set()
+
+
+def cant_compare(error: Exception) -> None:
+    """Say once that an edit of some value isn't noticed."""
+    name = type(error).__name__
+    if name not in _warned:
+        _warned.add(name)
+        logger.warning(
+            "A value in ctx.state can't be compared with what it was: its own code raised %s. "
+            "What a step changes in it in place isn't recorded with the step.",
+            name,
+        )
 
 
 def _as_it_was(found: Any, inside: Any) -> bool:
