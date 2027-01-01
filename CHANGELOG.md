@@ -7,6 +7,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Removed
+
+- Tools no longer read simulated failures from the run's metadata. The setting was an unfinished, undocumented part of evals that nothing in AGNT5 ever wrote.
+
 ### Fixed
 
 - **What a finished step changed in `ctx.state` comes back with its result, for steps that run one at a time.** A finished step isn't run again when its run goes on, and its changes to `ctx.state` were lost: when a worker was lost, and after an answered question when code outside a step had set the same key. A step that ran alone now records its last change to each key with its result, and a run that skips the step makes those changes again. Deletes, `clear()`, a list or dict that the step edited in place, steps inside steps, tools, child agents, model callbacks, and a failed step whose error the workflow catches are covered. It takes effect only on a runtime that hands the recorded changes back. On other runtimes state is lost as before, and a worker with workflows says so once when it starts. `AGNT5_STEP_STATE_RECOVERY=off` on a worker turns it off.

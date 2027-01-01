@@ -199,7 +199,6 @@ class AgentContext(Context):
         with one per copy the writes of all but one would be refused.
         """
 
-        self.__dict__.setdefault("_eval_tool_fault_counts", {})
         nested = copy.copy(self)
         nested._copied_from = self._copied_from or self
         nested._agent_running = False
