@@ -16,17 +16,19 @@ import json
 import random
 import sys
 import time
+from unittest.mock import create_autospec
 
 import pydantic
 import pytest
 
 from agnt5 import Agent, tool
 from agnt5.activation import ActivationWriteOutcome, ActivationWriteResult, activation_id
+from agnt5.context import _current_context, set_current_context
 from agnt5.exceptions import ActivationError, ActivationErrorCode
 from agnt5.lm import Message
 from agnt5.serverless import WorkerlessSuspension
 from agnt5.tool import AskUserTool, RequestApprovalTool
-from agnt5.workflow import WorkflowState
+from agnt5.workflow import WorkflowContext, WorkflowState
 
 from .test_questions import NAME, Run, Serverless, Turns, kept_results, unnamed  # noqa: F401
 from .test_step_numbers import Journal
@@ -86,12 +88,23 @@ class OneWrite(Remote):
         )
 
 
+async def in_context(workflow, context, run):
+    """Runs the workflow as the SDK does, with its context as the current one."""
+    token = set_current_context(context)
+    try:
+        return await workflow(context, run)
+    finally:
+        _current_context.reset(token)
+
+
 class Worker(Run):
     """Runs a workflow that gets the context and this, to the end."""
 
     def __init__(self, workflow, mode="durable", **metadata):
         super().__init__(
-            lambda context: workflow(context, self), durable=mode != "not durable", **metadata
+            lambda context: in_context(workflow, context, self),
+            durable=mode != "not durable",
+            **metadata,
         )
         self.passes = 0
         self.answers = to
@@ -132,7 +145,7 @@ class Hosted(Serverless):
     """The same for a serverless workflow."""
 
     def __init__(self, workflow):
-        super().__init__(lambda context: workflow(context, self))
+        super().__init__(lambda context: in_context(workflow, context, self))
         self.passes = 0
         self.numbers: list[int] = []
         self.answers = to
@@ -1049,6 +1062,62 @@ async def test_two_values_that_print_the_same_until_a_pause_saves_them(start, qu
     assert len(run.asked) == 2 and [answer for _, answer in used] == ["answer 2"]
 
 
+@dataclasses.dataclass
+class Delete(Data):
+    pass
+
+
+class Target(pydantic.BaseModel):
+    id: int
+    where: str = pydantic.Field(exclude=True)
+
+
+@on_each
+@pytest.mark.parametrize("beside", [False, True])
+@pytest.mark.parametrize(
+    "approved, other",
+    [
+        (lambda: Data(7), lambda: Delete(7)),
+        (lambda: [Data(7)], lambda: [Delete(7)]),
+        (lambda: {"on": Target(id=7, where="test")}, lambda: {"on": Target(id=7, where="live")}),
+        (lambda: Kind.LATE, lambda: "late"),
+    ],
+    ids=["class", "in a list", "left out", "enum"],
+)
+async def test_an_approval_isnt_for_another_value_that_a_pause_saves_the_same(
+    start, approved, other, beside, quick
+):
+    """The person saw two texts, and the pause leaves one of them both."""
+    ran = []
+
+    async def one(context, number, value, ask=True):
+        await context.step(f"wait {number}", lambda: asyncio.sleep(0.05 if number == 0 else 0))
+        text = f"Approve {value}?"
+        if ask and await context.wait_for_user(text, "approval") == to(text):
+            ran.append(number)
+
+    async def workflow(context, run):
+        ask, context.wait_for_user = context.wait_for_user, None
+        context.wait_for_user = lambda text, kind: ask(text, input_type=kind)
+        values = [await context.step("a", approved), await context.step("b", other)]
+        if beside:
+            await asyncio.gather(*(one(context, n, value) for n, value in enumerate(values)))
+        else:
+            await one(context, 0, values[0], ask=run.passes == 1)
+            await one(context, 1, values[1])
+        return "done"
+
+    run = start(workflow)
+    texts = [f"Approve {value}?" for value in (approved(), other())]
+    # Only the first is approved, in the words that the person saw.
+    run.answers = lambda text: to(text) if text == texts[0] else "no"
+    try:
+        await run.finish()
+    except ActivationError as error:
+        assert error.code == ActivationErrorCode.NON_DETERMINISTIC_REPLAY
+    assert 1 not in ran
+
+
 DATA = [
     ('{"id":"a:b"}', '{"id":"a,b"}'),
     ("1,2", "1 2"),
@@ -1601,6 +1670,60 @@ async def test_a_plain_gather_of_steps_that_ask(start, steps):
     texts = [f"Refund {number}?" for number in range(3)]
     assert await run.finish() == [to(text) for text in texts]
     assert sorted(run.asked) == texts
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="a task can't tell its run there")
+@on_each
+async def test_a_step_that_asked_beside_a_branch_that_had_called_nothing(start):
+    """Each branch has a step of its own before the one that asks."""
+    got = {}
+
+    async def workflow(context, run):
+        async def one(tag, seconds):
+            await asyncio.sleep(seconds)
+            await context.step(f"load {tag}", lambda: tag)
+            text = f"Pay {tag}?"
+            got.setdefault(text, []).append(
+                await context.step("approve", lambda: context.wait_for_user(text))
+            )
+
+        # Requests that aren't steps, so they take their time again.
+        await asyncio.gather(one("A", 0.4 if run.passes > 2 else 0.01), one("B", 0.2))
+        return "done"
+
+    await ends_or_stops(start(workflow))
+    assert all(answer == to(text) for text, answers in got.items() for answer in answers)
+
+
+async def test_a_step_can_be_mocked():
+    """A mock with the class's interface gives something that can be awaited."""
+    context = create_autospec(WorkflowContext, instance=True)
+    context.step.return_value = 1
+    assert await context.step("load", lambda: 1) == 1
+
+
+# Without durable steps, one that is running when the run pauses runs again, as before.
+@pytest.mark.parametrize("mode", ["durable", "one write"])
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+async def test_an_approved_call_beside_a_question_runs_once(mode, order):
+    ran = []
+
+    async def workflow(context, _run):
+        async def pay():
+            if await context.wait_for_user("Pay?") == to("Pay?"):
+                await context.step("pay", charge)
+
+        async def charge():
+            ran.append("pay")
+            await asyncio.sleep(0.03)
+
+        branches = [pay(), context.wait_for_user("B?")]
+        await asyncio.gather(*(branches[n] for n in order))
+        return "done"
+
+    assert await Worker(workflow, mode).finish() == "done"
+    await asyncio.sleep(0.05)
+    assert ran == ["pay"]
 
 
 @on_workers

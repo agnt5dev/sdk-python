@@ -42,6 +42,8 @@ Some cases aren't noticed:
   again after a question that is skipped now. They can get each other's answer.
 - A question with the time of day in it is skipped now, and another one that
   differs in nothing but the time comes in its place.
+- On Python 3.11, a branch that hasn't called the SDK yet when another one asks
+  in such a step isn't seen, and can get that step's result later.
 - Two branches come to steps of one name that ask, and differ only in work that
   isn't seen here, such as a request of their own or helpers they start together
   before they make a call themselves. One can get the other's result.
@@ -65,20 +67,25 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import datetime
 import functools
 import hashlib
 import inspect
 import json
+import os
 import re
+import sys
+import uuid
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Container, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, cast
 from weakref import WeakSet
 
 from ._serialization import deserialize, serialize
+from .context import _current_context
 from .exceptions import ActivationError, ActivationErrorCode
 
 if TYPE_CHECKING:
@@ -300,9 +307,11 @@ def noted_by_its_caller(call: _Call) -> _Call:
             _path.set(_Path(_Branch(), 0, 0))
         return call(context, *args, **kwargs)
 
-    # From Python 3.12 on, it can still say that it is a coroutine function.
-    mark: Any = getattr(inspect, "markcoroutinefunction", lambda function: function)
-    return mark(start)
+    # It still says that it is a coroutine function, so that mocks of it can be awaited.
+    if sys.version_info >= (3, 12):
+        return cast(_Call, inspect.markcoroutinefunction(start))
+    start._is_coroutine = asyncio.coroutines._is_coroutine  # type: ignore[attr-defined]
+    return cast(_Call, start)
 
 
 def _before_this_call() -> str:
@@ -311,11 +320,35 @@ def _before_this_call() -> str:
     return "" if path is None else f"{len(path.branch.line)}:{path.before:032x}"
 
 
+_SDK = os.path.dirname(__file__) + os.sep
+
+
 def _runs_beside(own: Work) -> bool:
     """Whether a branch is open that this task wasn't started from."""
     path = _path.get()
     line = {_current_task()} if path is None else path.branch.line
-    return any(not task.done() for task in own.branches - line)
+    if any(not task.done() for task in own.branches - line):
+        return True
+    # One that hasn't called the SDK yet may still come to a step of this name.
+    return any(_is_silent_branch(task, own) for task in _all_tasks() - line - {own.task})
+
+
+def _is_silent_branch(task: asyncio.Task[Any], own: Work) -> bool:
+    # Python 3.11 can't tell which run a task belongs to.
+    variables = getattr(task, "get_context", dict)()
+    questions = _questions_of(variables.get(_current_context))
+    if questions is None or questions.task is not own.task:
+        return False
+    # The SDK's own, such as the one that keeps a step alive, ask nothing.
+    code = getattr(task.get_coro(), "cr_code", None)
+    return code is None or not code.co_filename.startswith(_SDK)
+
+
+def _all_tasks() -> set[asyncio.Task[Any]]:
+    try:
+        return asyncio.all_tasks()
+    except RuntimeError:
+        return set()
 
 
 def set_apart() -> Callable[[], None]:
@@ -333,12 +366,19 @@ def set_apart() -> Callable[[], None]:
 
 def came_to_call(context: Any, name: str) -> None:
     """Note a call of a model, tool or agent made with this context."""
+    questions = _questions_of(context)
+    if questions is not None:
+        questions.came_to(name)
+
+
+def _questions_of(context: Any) -> Any:
+    """Those of the run that this context, or one around it, belongs to."""
     while context is not None:
         questions = getattr(context, "_questions", None)
         if questions is not None:
-            questions.came_to(name)
-            return
+            return questions
         context = getattr(context, "parent_context", None)
+    return None
 
 
 def enter(name: str, **how: Any) -> tuple[Token[Work | None], Callable[[], None]]:
@@ -462,6 +502,9 @@ class _Asked:
     asker: str = ""
     agent_call: str = ""
     text: str = ""
+    # What ``printed`` has in place of values that the pause leaves something of
+    # out, each as a hash with one of the step that returned it.
+    sources: list[list[str]] = field(default_factory=list)
 
     @classmethod
     def now(cls, own: Work, question: str, input_type: str, options: Any) -> _Asked:
@@ -497,6 +540,7 @@ class _Asked:
             str(saved.get("asker") or ""),
             str(saved.get("agent_call") or ""),
             str(saved.get("text") or ""),
+            saved.get("sources") or [],
         )
 
     def saved(self) -> dict[str, Any]:
@@ -505,6 +549,7 @@ class _Asked:
             "unordered": self.unordered,
             "words": self.words,
             "printed": self.printed,
+            "sources": self.sources,
             "options": self.options,
             "matched": self.matched,
             "in_branch": self.in_branch,
@@ -520,16 +565,26 @@ class _Asked:
             self.unordered is not None and self.unordered == other.unordered
         )
 
-    def same_words(self, now: _Asked) -> bool:
-        return now.words in (self.words, self.printed)
+    def same_words(self, now: _Asked, printed: _Printed) -> bool:
+        if now.words == self.words:
+            return True
+        return now.words == self.printed and all(
+            printed.only_source(form) == source for form, source in self.sources
+        )
+
+
+# A pause saves all there is to these, but for what is in them.
+_SAVED_WHOLE = (dict, list, tuple, set, datetime.datetime, datetime.date, datetime.time, uuid.UUID)
 
 
 class _Printed:
     """How a text reads once a pause saved what the steps returned: a model comes
     back as a dict, a tuple as a list and a timestamp as a text.
 
-    ``saved`` is None where a pause keeps only the text of such a value. Two that
-    differ can read the same then, so such a question is asked once more.
+    A model loses its class and the fields it leaves out, so another one can read
+    the same then. An answer for it counts while the step that returned it is the
+    only one with a value that reads so. ``saved`` is None where a pause keeps
+    only the text of such values. There, such a question is asked once more.
     """
 
     def __init__(
@@ -538,48 +593,95 @@ class _Printed:
         self._results = results
         self._saved = saved
         self._seen = -1
-        # What each such value prints now and then.
+        # What each such value prints now and then, and which of them lose something.
         self._forms: dict[str, str] = {}
+        self._lossy: set[str] = set()
+        # The steps of the values that read so then, by the hash of how they read.
+        self._steps: dict[str, list[str]] | None = None
 
     def later(self, asked: _Asked, question: str, input_type: str) -> None:
         """Add the hash of the text that the same code asks after the pause."""
         if self._saved is None:
             return
-        results = self._results()
-        if self._seen != len(results):
-            self._seen, self._forms = len(results), {}
-            for result in results.values():
+        self._look_again()
+        if not self._forms:
+            for result in self._results().values():
                 # A value that can't be printed or saved doesn't make a run fail here.
                 with suppress(Exception):
                     self._note(result)
         text = _compared.get() or str(question)
         found = sorted((form for form in self._forms if form and form in text), key=len, reverse=True)
-        if found:
-            # A number or a word is never replaced in the middle of a longer one.
-            form = "|".join(map(re.escape, found))
-            whole = rf"(?:(?<!\w)|(?!\w))(?:{form})(?:(?<!\w)|(?!\w))"
-            text = re.sub(whole, lambda match: self._forms[match[0]], text)
-            asked.printed = _words_hash(text, input_type)
+        if not found:
+            return
+        # A number or a word is never replaced in the middle of a longer one.
+        form = "|".join(map(re.escape, found))
+        whole = rf"(?:(?<!\w)|(?!\w))(?:{form})(?:(?<!\w)|(?!\w))"
+        replaced: set[str] = set()
 
-    def _note(self, value: Any) -> bool:
-        """Note this value and those in it, and return whether any prints differently."""
+        def then(match: re.Match[str]) -> str:
+            replaced.add(match[0])
+            return self._forms[match[0]]
+
+        text = re.sub(whole, then, text)
+        sources = []
+        for reads in sorted({self._forms[form] for form in replaced & self._lossy}):
+            source = self.only_source(_short_hash(reads))
+            if source is None:
+                return
+            sources.append([_short_hash(reads), source])
+        asked.printed, asked.sources = _words_hash(text, input_type), sources
+
+    def only_source(self, reads: str) -> str | None:
+        """The step that returned the one value that reads so after a pause."""
+        self._look_again()
+        if self._steps is None:
+            self._steps = defaultdict(list)
+            for key, result in self._results().items():
+                if not key.startswith("__agnt5__/"):
+                    with suppress(Exception):
+                        self._note_steps(_short_hash(key), as_json(result))
+        steps = self._steps.get(reads, [])
+        return steps[0] if len(steps) == 1 else None
+
+    def _look_again(self) -> None:
+        results = self._results()
+        if self._seen != len(results):
+            self._seen = len(results)
+            self._forms, self._lossy, self._steps = {}, set(), None
+
+    def _note_steps(self, key: str, value: Any) -> None:
+        assert self._steps is not None
+        for form in {str(value), repr(value)}:
+            self._steps[_short_hash(form)].append(key)
+        if isinstance(value, (dict, list)):
+            for one in value.values() if isinstance(value, dict) else value:
+                self._note_steps(key, one)
+
+    def _note(self, value: Any) -> tuple[bool, bool]:
+        """Note this value and those in it. Returns whether it prints differently
+        after the pause, and whether it has lost something then."""
         if value is None or type(value) in (str, int, float, bool):
-            return False
+            return False, False
         inside: Iterable[Any] = ()
         if isinstance(value, dict):
             inside = (*value, *value.values())
         elif isinstance(value, (list, tuple, set)):
             inside = value
-        if not any([self._note(one) for one in inside]) and type(value) in (dict, list):
+        noted = [self._note(one) for one in inside]
+        changes = any(one_changes for one_changes, _ in noted)
+        lossy = type(value) not in _SAVED_WHOLE or any(one_lossy for _, one_lossy in noted)
+        if not changes and type(value) in (dict, list):
             if type(value) is list or all(type(key) is str for key in value):
-                return False
-        then = self._saved(value)
+                return False, False
+        then = self._saved(value)  # type: ignore[misc]
         for show in (str, repr, format):
             form = show(value)
             # Two values that print the same now can differ then. Neither is replaced.
             if self._forms.setdefault(form, show(then)) != show(then):
                 self._forms[form] = form
-        return True
+            if lossy:
+                self._lossy.add(form)
+        return True, lossy
 
 
 class _UnclearAnswerError(Exception):
@@ -593,7 +695,8 @@ class _Places:
     so its answers are never used in a resumed run, and aren't for anyone else.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, printed: _Printed) -> None:
+        self._printed = printed
         self.known: dict[int, _Asked] = {}
         # The questions of each place, and of each text in the same work.
         self._at: defaultdict[str, list[int]] = defaultdict(list)
@@ -625,7 +728,7 @@ class _Places:
         printed = [
             number
             for number in here
-            if self.known[number].same_words(now) and self.known[number].options == now.options
+            if self.known[number].same_words(now, self._printed) and self.known[number].options == now.options
         ]
         return max(printed, key=lambda n: (n in answered, n), default=None)
 
@@ -659,7 +762,7 @@ class _Places:
         if in_order:
             for number in reversed(left):
                 known = self.known[number]
-                if known.same_words(now) and _offers(offered, answered[number], known.options):
+                if known.same_words(now, self._printed) and _offers(offered, answered[number], known.options):
                     return number
         if len(left) < 2:
             return None
@@ -702,7 +805,7 @@ class _Places:
         if known is None or known.question is None:
             self.add(number, now)
             return True
-        same = known.same(now) or known.same_words(now)
+        same = known.same(now) or known.same_words(now, self._printed)
         if not same or not answered or (known.matched and known.unordered == now.unordered):
             return False
         known.matched = True
@@ -844,7 +947,7 @@ class Questions:
         # The steps with retries that each question was asked in a step without a
         # key of, or None when an earlier version saved it and didn't say.
         self._asked_in: dict[int, list[str] | None] = {}
-        self._places = _Places()
+        self._places = _Places(self._printed)
         self._inside = _Inside()
         # The questions this attempt reached.
         self._used: set[int] = set()
@@ -1233,7 +1336,7 @@ class CheckpointedQuestions:
         self._own = Work()
         self._reached = 0
         self._task = _current_task()
-        self._places = _Places()
+        self._places = _Places(self._printed)
         self._inside = _Inside()
         for key, name in checkpoints.items():
             number = _number(key, _NAME)
