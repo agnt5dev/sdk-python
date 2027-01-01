@@ -133,7 +133,14 @@ def sandbox_tools(sandbox: Optional["SandboxLike"] = None) -> List[Tool]:
         auto_schema=True,
     )
 
-    return [execute_code, write_file, read_file, list_files]
+    # What these change, the calls after them may read.
+    execute_code._runs_in_order = True
+    write_file._runs_in_order = True
+
+    tools = [execute_code, write_file, read_file, list_files]
+    for sandbox_tool in tools:
+        sandbox_tool._sandbox = sandbox
+    return tools
 
 
 class _SandboxToolState:

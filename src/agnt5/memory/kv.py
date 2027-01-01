@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, List, Optional
 
+from .._state_adapter import StateLock
 from ..exceptions import StateConflictError
 from .types import MemoryScope
 
@@ -63,6 +64,7 @@ class KVMemory:
         # checked against it, so a write made by someone else after our read
         # is refused rather than overwritten.
         self._version: Optional[int] = None
+        self._lock = StateLock()
 
     async def _ensure_loaded(self) -> None:
         """Lazy-load state from runtime on first access."""
@@ -95,8 +97,9 @@ class KVMemory:
         Example:
             theme = await ctx.memory.get("theme", "light")
         """
-        await self._ensure_loaded()
-        return self._cache.get(key, default)  # type: ignore[union-attr]
+        async with self._lock:
+            await self._ensure_loaded()
+            return self._cache.get(key, default)  # type: ignore[union-attr]
 
     async def set(self, key: str, value: Any) -> None:
         """Set a value by key.
@@ -109,9 +112,10 @@ class KVMemory:
             await ctx.memory.set("theme", "dark")
             await ctx.memory.set("preferences", {"lang": "en"})
         """
-        await self._ensure_loaded()
-        self._cache[key] = value  # type: ignore[index]
-        await self._save()
+        async with self._lock:
+            await self._ensure_loaded()
+            self._cache[key] = value  # type: ignore[index]
+            await self._save()
 
     async def delete(self, key: str) -> bool:
         """Delete a key.
@@ -125,12 +129,13 @@ class KVMemory:
         Example:
             await ctx.memory.delete("temp_data")
         """
-        await self._ensure_loaded()
-        if key in self._cache:  # type: ignore[operator]
-            del self._cache[key]  # type: ignore[index]
-            await self._save()
-            return True
-        return False
+        async with self._lock:
+            await self._ensure_loaded()
+            if key in self._cache:  # type: ignore[operator]
+                del self._cache[key]  # type: ignore[index]
+                await self._save()
+                return True
+            return False
 
     async def keys(self) -> List[str]:
         """Get all stored keys.
@@ -141,8 +146,9 @@ class KVMemory:
         Example:
             all_keys = await ctx.memory.keys()
         """
-        await self._ensure_loaded()
-        return list(self._cache.keys())  # type: ignore[union-attr]
+        async with self._lock:
+            await self._ensure_loaded()
+            return list(self._cache.keys())  # type: ignore[union-attr]
 
     async def clear(self) -> None:
         """Clear all keys in this memory scope.
@@ -150,9 +156,10 @@ class KVMemory:
         Example:
             await ctx.memory.clear()
         """
-        await self._ensure_loaded()
-        self._cache = {}
-        await self._save()
+        async with self._lock:
+            await self._ensure_loaded()
+            self._cache = {}
+            await self._save()
 
     async def _save(self) -> None:
         """Persist current cache to runtime with optimistic locking."""

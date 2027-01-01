@@ -45,6 +45,7 @@ from ._step_numbers import (
     inner_step_key,
 )
 from ._telemetry import setup_module_logger
+from ._threads import run_in_thread
 from .activation import RESUME_STATE_BY_REFERENCE_V1
 from .context import Context, get_current_context, set_current_context
 from .function import FunctionContext
@@ -2723,12 +2724,12 @@ def workflow(
             handler_func = cast(HandlerFunc, func)
         else:
             # Run synchronous workflow bodies outside the shared event-loop
-            # thread. asyncio.to_thread() also propagates contextvars, so the
+            # thread. run_in_thread() also propagates contextvars, so the
             # workflow context and tracing parent remain available to the
             # handler without blocking unrelated workflow coroutines.
             @functools.wraps(func)
             async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-                return await asyncio.to_thread(func, *args, **kwargs)
+                return await run_in_thread(func, *args, **kwargs)
 
             handler_func = cast(HandlerFunc, async_wrapper)
 

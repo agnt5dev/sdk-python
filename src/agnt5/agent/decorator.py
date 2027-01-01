@@ -22,6 +22,7 @@ def agent(
     # explicit and would be sent to models that reject temperature.
     temperature: Optional[float] = _DEFAULT_AGENT_TEMPERATURE,
     max_iterations: int = 10,
+    max_parallel_tools: Optional[int] = None,
 ) -> Callable:
     """
     Decorator to register a function as an agent and automatically register it.
@@ -37,6 +38,8 @@ def agent(
         model_name: Model name to use
         temperature: LLM temperature
         max_iterations: Maximum reasoning iterations
+        max_parallel_tools: How many tool calls of one model reply run at once
+            (see ``Agent``)
 
     Returns:
         Decorated function that returns an Agent instance
@@ -90,6 +93,7 @@ def agent(
                     model_name=model_name,
                     temperature=temperature,
                     max_iterations=max_iterations,
+                    max_parallel_tools=max_parallel_tools,
                 )
             else:
                 raise ValueError(

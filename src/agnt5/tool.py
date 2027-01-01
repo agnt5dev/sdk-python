@@ -10,8 +10,10 @@ import functools
 import inspect
 import json
 import time
+import weakref
 from contextlib import nullcontext
 from dataclasses import dataclass
+from types import CodeType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -45,7 +47,12 @@ from .activation import (
     enclosing_frame,
 )
 from .context import Context, set_current_context
-from .exceptions import ConfigurationError, ToolCannotPauseError, ToolPolicyError
+from .exceptions import (
+    ConfigurationError,
+    ToolCannotPauseError,
+    ToolPolicyError,
+    WaitingForUserInputException,
+)
 
 if TYPE_CHECKING:
     from .workflow import WorkflowContext
@@ -403,6 +410,18 @@ class _AgentCallbacks:
     decided: Optional[Callable[[], Awaitable[Any]]] = None
 
 
+# The code of tools that asked a person on this worker. Not the tools: a
+# workflow can build them again on each attempt.
+_asked: "weakref.WeakSet[CodeType]" = weakref.WeakSet()
+
+
+def _names_wait_for_user(code: CodeType) -> bool:
+    """Whether the code, or a function written inside it, names wait_for_user."""
+    return "wait_for_user" in code.co_names or any(
+        _names_wait_for_user(inner) for inner in code.co_consts if isinstance(inner, CodeType)
+    )
+
+
 class Tool:
     """
     Represents a tool that agents can use.
@@ -417,6 +436,15 @@ class Tool:
     # Returning a cached tool result instead leaves the counter behind, so
     # every later pause would read the answer meant for the one before it.
     waits_for_user: bool = False
+
+    # An agent runs one reply's tool calls together. A tool that changes a
+    # workspace its other calls read, such as a sandbox's files, keeps its
+    # place instead: "write the file" then "run it" only works in that order.
+    _runs_in_order: bool = False
+
+    # The sandbox the tool was made with, if it works in one of its own rather
+    # than in the calling agent's.
+    _sandbox: Optional[Any] = None
 
     def __init__(
         self,
@@ -485,6 +513,20 @@ class Tool:
                 f"Tool handler '{self.name}' first parameter should be 'ctx: Context', "
                 f"got '{first_param.annotation}'"
             )
+
+    @property
+    def _code(self) -> Optional[CodeType]:
+        code = getattr(inspect.unwrap(self.handler), "__code__", None)
+        return code if isinstance(code, CodeType) else None
+
+    @property
+    def _may_ask(self) -> bool:
+        """Whether the tool may ask a person without saying so
+        (``waits_for_user``): its code names wait_for_user, or it has asked
+        before. Of the calls an agent runs together, those that may ask take
+        turns."""
+        code = self._code
+        return code is not None and (_names_wait_for_user(code) or code in _asked)
 
     async def invoke(self, ctx: Context, **kwargs) -> Any:
         if self.confirmation and not tool_policy_decides(self, ctx):
@@ -808,6 +850,10 @@ class Tool:
                         await memo.cache_tool_result(step_key, content_hash, result)
 
                     return result
+            except WaitingForUserInputException:
+                if self._code is not None:
+                    _asked.add(self._code)
+                raise
             except Exception:
                 # Don't emit ToolCallFailed here - the agent's _run_core() already
                 # emits it with proper correlation_id tracking. Emitting here would
