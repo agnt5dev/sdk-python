@@ -655,9 +655,12 @@ class Agent:
                 one at a time, in the order the model made them, and an error
                 that stops the run keeps the calls after it from starting. Use
                 that when a tool depends on an earlier call of the same reply,
-                such as "click" then "type". Without it, plain ``def`` tools
-                run in several threads at once, so data they share needs a
-                lock. A child agent's calls have their own limit, the child's.
+                such as "click" then "type", or when ``before_tool`` checks
+                what earlier calls did, such as a spending limit: it runs for
+                all calls that run together before any starts. Without it,
+                plain ``def`` tools run in several threads at once, so data
+                they share needs a lock. A child agent's calls have their own
+                limit, the child's.
 
         Raises:
             ValueError: An unknown ``per``; ``per="resource"`` without
