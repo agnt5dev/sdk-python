@@ -1675,8 +1675,7 @@ class WorkflowContext(Context):
                 stacklevel=2,
             )
             input_type = "select"
-        from .events import Completed, ComponentType, OperationType, Paused, Resumed, Started
-        from .exceptions import WaitingForUserInputException
+        from .events import Completed, ComponentType, OperationType, Resumed
 
         pause_index = self._questions.next(question, input_type, options)
         response_key = f"user_response:{self.run_id}:{pause_index}"
@@ -1742,16 +1741,43 @@ class WorkflowContext(Context):
             return _decode_user_response(response, input_type)
 
         step_state = self._workflow_entity._step_state
+        with step_state.waits() if step_state is not None else nullcontext():
+            await self._pause_for_user(
+                question,
+                input_type,
+                options,
+                allow_custom,
+                skippable,
+                pause_index=pause_index,
+                step_name=step_name,
+                parent_correlation_id=parent_correlation_id,
+            )
+
+    async def _pause_for_user(
+        self,
+        question: str,
+        input_type: str,
+        options: Optional[List[Dict]],
+        allow_custom: bool,
+        skippable: bool,
+        *,
+        pause_index: int,
+        step_name: str,
+        parent_correlation_id: str,
+    ) -> NoReturn:
+        """Ask the question, and pause the run until it is answered."""
+        from .events import ComponentType, OperationType, Paused, Started
+        from .exceptions import WaitingForUserInputException
+
         # Pausing releases the run lease and a person may take days to answer,
         # so let other steps finish first: under a released lease they never can.
         # This comes before the checkpoint below, so it holds what they changed,
         # and before the question is announced, so nobody answers a pause that
         # hasn't happened.
-        with step_state.waits() if step_state is not None else nullcontext():
-            if self._activation_client is not None:
-                await self._activation_client.drain(self.run_id)
-            else:
-                self._saved_steps.asked()
+        if self._activation_client is not None:
+            await self._activation_client.drain(self.run_id)
+        else:
+            self._saved_steps.asked()
 
         # No cached response - this is a fresh execution, emit step.started
         step_correlation_id = generate_cid()

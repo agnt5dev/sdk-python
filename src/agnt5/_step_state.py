@@ -75,7 +75,7 @@ from ._held_values import (
     same,
     updated,
 )
-from .exceptions import StateLoadError, _LostStateValueError
+from .exceptions import StateLoadError, WaitingForUserInputException, _LostStateValueError
 
 if TYPE_CHECKING:
     from .activation import ActivationEvidence
@@ -514,10 +514,10 @@ class StepStateLog:
 
     @contextmanager
     def waits(self) -> Iterator[None]:
-        """A question or sleep is open from here on, unless it fails or is
-        cancelled in the block. A step beside it doesn't run alone: the run goes
-        on with the answer, and then gets to the step. One that asks or sleeps
-        itself can."""
+        """A question or sleep is open from here on, unless the block fails or is
+        cancelled before the run pauses. A step beside it doesn't run alone: the
+        run goes on with the answer, and then gets to the step. One that asks or
+        sleeps itself can."""
         with self.lock:
             self._waits += 1
             asking = self._open_steps()
@@ -525,6 +525,8 @@ class StepStateLog:
                 step._beside = step._beside or step not in asking
         try:
             yield
+        except WaitingForUserInputException:
+            raise
         except BaseException:
             self.waited()
             raise

@@ -1535,11 +1535,27 @@ async def test_a_step_beside_another_recorded_call_isnt_recorded(
     assert output(await dispatch(runtime, base, handler), journal) == [["first"], ["first"]]
 
 
-@pytest.mark.parametrize("wait", ["sleep", "question"])
+@pytest.mark.parametrize("wait", ["sleep", "question", "question being sent"])
 async def test_a_step_after_a_cancelled_wait_runs_alone(base, journal, wait):
     """The wait was given up before the run paused for it, so it isn't open."""
 
     async def handler(ctx):
+        if wait == "question being sent":
+            send, sending = ctx.emit_async, asyncio.Event()
+
+            async def stuck(event):
+                sending.set()
+                await asyncio.sleep(30)
+
+            ctx.emit_async = stuck
+            waiting = asyncio.create_task(ctx.wait_for_user("Go?"))
+            await sending.wait()
+            waiting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiting
+            ctx.emit_async = send
+            await ctx.step("pay", lambda: ctx.state.set("order", "paid"))
+            return
         running = asyncio.create_task(ctx.step("slow", lambda: asyncio.sleep(0.05)))
         await asyncio.sleep(0)
         # Neither pauses the run while a step is in flight.
