@@ -81,13 +81,12 @@ _ANSWER = "__agnt5__/answer@"
 # question's when a run goes back to it.
 _ASKED_THERE_AGAIN = 1_000_000
 
-# A word that is the time of day, or a timestamp with one. An amount, a date or an
-# ID is part of what is asked.
+# The time of day, in a word of its own or in a timestamp. An amount, an ID, a date
+# or a time zone is part of what is asked.
 _TIME = re.compile(
-    r"(?<!\S)([(\[\"']*)"
-    r"(?:\d{4}-\d\d-\d\dT)?(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?"
-    r"(?:Z|[+-]\d\d:?\d\d)?"
-    r"([)\]\"'.,;:!?]*)(?!\S)",
+    r"(?<!\S)([(\[\"']*(?:\d{4}-\d\d-\d\dT)?)"
+    r"(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?"
+    r"((?:Z|[+-]\d\d:?\d\d)?[)\]\"'.,;:!?]*)(?!\S)",
     re.ASCII,
 )
 
@@ -267,8 +266,8 @@ _asker: ContextVar[tuple[str, str]] = ContextVar("agnt5_asker", default=("", "")
 
 
 @contextmanager
-def asking(asker: str, given: Any) -> Iterator[None]:
-    token = _asker.set((asker, _hash(repr(given)) if asker else ""))
+def asking(asker: str, agent_call: str) -> Iterator[None]:
+    token = _asker.set((asker, agent_call))
     try:
         yield
     finally:
@@ -292,7 +291,7 @@ class _Asked:
     # and for a step without a key neither is which one it is.
     in_branch: bool = False
     # For a question of a built-in tool: which tool and agent, a hash of what the
-    # agent was given, and the text.
+    # agent was given, or "" if that can't be compared, and the text.
     asker: str = ""
     agent_call: str = ""
     text: str = ""
@@ -415,7 +414,7 @@ class _Places:
             and number in answered
             and known.matched
             and not known.in_branch
-            and known.agent_call == now.agent_call
+            and known.agent_call == now.agent_call != ""
         ]
         same = [
             number for number in (*sorted(used), *left) if self.known[number].asker == now.asker

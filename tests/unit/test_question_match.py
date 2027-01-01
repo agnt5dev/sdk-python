@@ -8,6 +8,7 @@ Each answer here names its question, so a mix-up shows.
 from __future__ import annotations
 
 import asyncio
+import datetime
 import hashlib
 import json
 import random
@@ -18,6 +19,7 @@ import pytest
 from agnt5 import Agent, tool
 from agnt5.activation import ActivationWriteOutcome, ActivationWriteResult, activation_id
 from agnt5.exceptions import ActivationError, ActivationErrorCode
+from agnt5.lm import Message
 from agnt5.serverless import WorkerlessSuspension
 from agnt5.tool import AskUserTool, RequestApprovalTool
 from agnt5.workflow import WorkflowState
@@ -375,8 +377,26 @@ def asks_each(texts, used, **options):
         ["Pay $10 by 12:01?", "Pay $20 by 12:02?", "Pay $999999 by 12:03?"],
         ["Pay $12:01?", "Pay $12:02?", "Pay $12:03?"],
         ["Pay at 12:01?", "Pay at 12:02?", "Pay in 12:03?"],
+        ["At 2027-01-01T14:05:01Z?", "At 2027-01-02T14:05:02Z?", "At 2027-01-03T14:05:03Z?"],
+        ["At 2027-01-01T14:05:01Z?", "At 2027-01-01T14:05:02Z?", "At 2027-01-01T14:05:02+09:00?"],
+        ["At 14:05:01+00:00?", "At 14:05:02+00:00?", "At 14:05:03-08:00?"],
+        ["At 14:05:01+00:00?", "At 14:05:02+00:00?", "At 14:05:03?"],
     ],
-    ids=["amount", "date", "ID", "mixed ID", "marked ID", "ratio", "time beside", "price", "words"],
+    ids=[
+        "amount",
+        "date",
+        "ID",
+        "mixed ID",
+        "marked ID",
+        "ratio",
+        "time beside",
+        "price",
+        "words",
+        "timestamp's date",
+        "timestamp's zone",
+        "clock's zone",
+        "no zone",
+    ],
 )
 async def test_an_answer_is_for_no_other_amount_date_or_id(start, texts, input_type, quick):
     used = []
@@ -399,7 +419,7 @@ async def test_an_answer_is_for_no_other_amount_date_or_id(start, texts, input_t
         "14:05:03.12345{}",
         "14:05:0{}.5+00:00",
         "2027-01-01T14:05:0{}Z",
-        "2027-01-0{}T14:05:03.123+02:00",
+        "2027-01-01T14:05:03.12{}+02:00",
     ],
 )
 async def test_only_the_time_of_day_can_change_and_never_in_an_approval(
@@ -684,6 +704,101 @@ async def test_an_agent_with_another_task_asks_its_own_question(mode):
     approve = "Action: delete {}\n\nDo you approve?".format
     assert run.asked == [approve(1), "Done with 1?", approve(2), "Done with 2?"]
     assert set(got) == {to(approve(1)), to(approve(2))}
+
+
+class Plain:
+    """Says nothing of what it holds."""
+
+    def __init__(self, item):
+        self.item = item
+
+    def __repr__(self):
+        return "Plain"
+
+
+def _cycle(item):
+    cycle = {"item": item}
+    cycle["self"] = cycle
+    return cycle
+
+
+@pytest.mark.parametrize(
+    "given",
+    [Plain, _cycle, lambda item: {Plain(item)}, lambda _item: float("nan"), lambda n: {n: "x"}],
+    ids=["object", "cycle", "set", "NaN", "number as key"],
+)
+async def test_an_agent_given_what_cannot_be_compared_asks_again(given):
+    got = []
+
+    async def workflow(context, run):
+        def says(number):
+            action = "delete x" if number < 3 else "drop x"
+            return [("request_approval", {"action": action}), ("ask_user", {"question": "B"})]
+
+        agent = words(run, says, got, [RequestApprovalTool(), AskUserTool()])
+        await agent.run("go", context=context, prompt_context={"given": given(run.passes)})
+        return "done"
+
+    run = Worker(workflow)
+    with_first = ["Action: delete x\n\nDo you approve?", "B"]
+    assert await run.finish() == "done"
+    assert run.asked == [*with_first, "Action: drop x\n\nDo you approve?"]
+    assert set(got) == {to(question) for question in run.asked}
+
+
+async def test_an_agent_given_messages_and_bytes_is_told_what_was_asked():
+    got = []
+
+    async def workflow(context, run):
+        def says(number):
+            action = "delete x" if number < 3 else "drop x"
+            return [("request_approval", {"action": action}), ("ask_user", {"question": "B"})]
+
+        agent = words(run, says, got, [RequestApprovalTool(), AskUserTool()])
+        history = [Message.user("Hello"), {"role": "user", "content": "there"}]
+        await agent.run("go", context=context, history=history, prompt_context={"key": b"1"})
+        return "done"
+
+    run = Worker(workflow)
+    assert await run.finish() == "done"
+    assert run.asked == ["Action: delete x\n\nDo you approve?", "B"]
+
+
+@on_workers
+async def test_a_confirmed_call_with_an_object_without_a_text_is_not_run(mode):
+    """Its text is an address, and another object can have that one later."""
+    ran = []
+
+    class Order:
+        pass
+
+    order = Order()
+
+    @tool(name="pay", confirmation=True)
+    async def pay(ctx, orders: list) -> str:
+        """Pay."""
+        ran.append(orders)
+        return "paid"
+
+    run = Worker(lambda context, _run: pay.invoke(context, orders=[order]), mode)
+    run.answers = lambda _question: "approve"
+    assert "can't be told apart" in await run.finish()
+    assert ran == [] and run.asked == []
+
+
+async def test_a_confirmed_call_with_a_date_runs_without_durable_steps():
+    """Nor does the address in a text that the model wrote stop it."""
+
+    @tool(name="pay", confirmation=True)
+    async def pay(ctx, day, note: str) -> str:
+        """Pay."""
+        return f"paid on {day}"
+
+    day, note = datetime.date(2027, 1, 1), "<Order at 0x7f00>"
+    run = Worker(lambda context, _run: pay.invoke(context, day=day, note=note), "not durable")
+    run.answers = lambda _question: "approve"
+    assert await run.finish() == "paid on 2027-01-01"
+    assert len(run.asked) == 1
 
 
 @pytest.mark.parametrize("words_change", [False, True])

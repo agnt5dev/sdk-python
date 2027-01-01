@@ -6,9 +6,12 @@ with automatic schema generation from Python type hints and docstrings.
 """
 
 import asyncio
+import dataclasses
 import functools
+import hashlib
 import inspect
 import json
+import re
 import time
 import weakref
 from contextlib import nullcontext
@@ -43,6 +46,7 @@ from .activation import (
     _reset_current_activation,
     _set_current_activation,
     activation_request_from_context,
+    canonical_activation_value,
     current_activation,
     enclosing_frame,
 )
@@ -53,6 +57,7 @@ from .exceptions import (
     ToolPolicyError,
     WaitingForUserInputException,
 )
+from .lm.types import Message
 
 if TYPE_CHECKING:
     from .workflow import WorkflowContext
@@ -368,6 +373,26 @@ class _AgentCallbacks:
 _asked: "weakref.WeakSet[CodeType]" = weakref.WeakSet()
 
 
+# In the text of an object that doesn't say what it holds. Another one can get the
+# same address.
+_ADDRESS = re.compile(r" at 0x[0-9a-fA-F]+")
+
+
+def _agent_call(ctx: Any) -> str:
+    """A hash of the agent running on this context and of what it was given, or ""
+    when that holds something that can't be compared."""
+    try:
+        name, message, history, prompt_context = ctx._agent_given
+        messages = [
+            dataclasses.asdict(entry) if isinstance(entry, Message) else entry
+            for entry in history or ()
+        ]
+        given = canonical_activation_value([name, message, messages, prompt_context])
+    except Exception:
+        return ""
+    return hashlib.sha256(given).hexdigest()
+
+
 def _names_wait_for_user(code: CodeType) -> bool:
     """Whether the code, or a function written inside it, names wait_for_user."""
     return "wait_for_user" in code.co_names or any(
@@ -525,7 +550,7 @@ class Tool:
         )
         asker = f"{self.name}:{getattr(ctx, '_agent_name', '')}" if for_model else ""
         with (
-            _questions.asking(asker, getattr(ctx, "_agent_given", None)),
+            _questions.asking(asker, _agent_call(ctx) if for_model else ""),
             enclosing_frame(
                 kind=ActivationKind.TOOL,
                 origin=ActivationOrigin.MODEL,
@@ -623,6 +648,14 @@ class Tool:
         # The pause position is part of the proposal too, so if the resumed run
         # reaches this approval at another position, for example because the
         # model skipped an earlier question, the approval doesn't carry over.
+        unclear = []
+
+        def as_text(value: Any) -> str:
+            text = str(value)
+            if _ADDRESS.search(text):
+                unclear.append(value)
+            return text
+
         proposal = json.dumps(
             {
                 "tool": self.name,
@@ -631,10 +664,16 @@ class Tool:
             },
             sort_keys=True,
             separators=(",", ":"),
-            default=str,
+            default=as_text,
         )
         ordinal = getattr(workflow_ctx, "_confirmation_count", 0)
         workflow_ctx._confirmation_count = ordinal + 1
+        if unclear:
+            workflow_ctx._questions.pass_over()
+            return (
+                f"The call to '{self.name}' has an argument that can't be told apart from another "
+                "one, so nobody was asked to approve it and it did not run."
+            )
         approved_proposal = await workflow_ctx.step(f"confirm:{ordinal}", lambda: proposal)
         if approved_proposal != proposal:
             # Whatever a person says, this call isn't the one on record for this
