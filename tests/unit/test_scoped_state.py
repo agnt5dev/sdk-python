@@ -234,6 +234,14 @@ async def test_text_appended_together_is_all_kept():
     assert await ctx.state.get("log") == "abc"
 
 
+@pytest.mark.parametrize("nested", [False, True], ids=["one agent", "agents run by it"])
+async def test_messages_added_together_are_all_kept(nested):
+    ctx = slow_context()
+    contexts = [ctx._for_nested_agent() if nested else ctx for _ in range(3)]
+    await asyncio.gather(*(c.conversation.add("user", str(n)) for n, c in enumerate(contexts)))
+    assert [m.content for m in await ctx.conversation.get_messages()] == ["0", "1", "2"]
+
+
 async def test_a_write_that_is_stopped_while_it_waits_leaves_the_others_going():
     ctx = slow_context()
     writes = [asyncio.create_task(ctx.state.set(f"key-{n}", n)) for n in range(3)]

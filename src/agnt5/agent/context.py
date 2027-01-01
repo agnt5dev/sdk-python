@@ -464,14 +464,15 @@ class AgentContext(Context):
         """
         from ..memory import ConversationAccessor
 
-        if not hasattr(self, '_conversation_accessor'):
-            self._conversation_accessor = ConversationAccessor(
+        owner = self._copied_from or self
+        if not hasattr(owner, '_conversation_accessor'):
+            owner._conversation_accessor = ConversationAccessor(
                 state_adapter=self._state_adapter,
                 session_id=self._session_id,
                 component_name=self._agent_name,
             )
 
-        return self._conversation_accessor
+        return owner._conversation_accessor
 
     @property
     def session_id(self) -> str:
