@@ -22,7 +22,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   - When `before_tool` pauses or stops the run, none of the calls that would run together start, also not those before it in the reply: they run on the next attempt.
   - In a hosted run whose runtime doesn't record each tool call, and in a run that goes on from a pause saved by an earlier version, calls still run one at a time.
   - When one call fails, the others finish. An error that stops the run is raised once they have.
-  - Closing `agent.stream(...)` stops the tools that are still running. A plain `def` tool runs in a thread, which can't be stopped, so closing waits for it to finish.
+  - Closing `agent.stream(...)` stops the tools that are still running. A plain `def` tool runs in a thread, which can't be stopped, so closing waits for it to finish. A child agent that is stopped this way closes its sandbox only then.
 
 ### Fixed
 

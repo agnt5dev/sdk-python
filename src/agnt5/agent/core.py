@@ -30,6 +30,7 @@ from .._connected_accounts import ConnectedAccount, check_accounts
 from .._ids import generate_cid
 from .._serialization import deserialize, serialize, serialize_to_str
 from .._telemetry import setup_module_logger
+from .._threads import threads_are_noted
 from ..activation import (
     ActivationDecision,
     ActivationKind,
@@ -2196,6 +2197,8 @@ class Agent:
                                     runs,
                                     in_order=memory_run is not None,
                                     limit=self.max_parallel_tools,
+                                    # The sandbox closes as soon as this run ends.
+                                    drain=self.sandbox is not None and threads_are_noted(),
                                 )
                             ) as finished:
                                 async for call_run in finished:

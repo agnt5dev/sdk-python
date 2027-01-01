@@ -2,7 +2,8 @@
 
 import asyncio
 import contextvars
-from typing import Any, Callable, List, Tuple
+from contextlib import contextmanager
+from typing import Any, Callable, Iterator, List, Tuple
 
 #: The lists that note the threads started from here on: one for each group of
 #: tool calls this code runs in, as a child agent's tools run inside a call.
@@ -11,9 +12,19 @@ _noting: contextvars.ContextVar[Tuple[List["asyncio.Task[Any]"], ...]] = context
 )
 
 
-def note_threads(started: List["asyncio.Task[Any]"]) -> None:
-    """Note in ``started`` the threads that this task starts from now on."""
-    _noting.set((*_noting.get(), started))
+def threads_are_noted() -> bool:
+    """Whether this runs in a tool call beside others, whose threads are noted."""
+    return bool(_noting.get())
+
+
+@contextmanager
+def note_threads(started: List["asyncio.Task[Any]"]) -> Iterator[None]:
+    """Note in ``started`` the threads that this task starts meanwhile."""
+    token = _noting.set((*_noting.get(), started))
+    try:
+        yield
+    finally:
+        _noting.reset(token)
 
 
 async def run_in_thread(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:

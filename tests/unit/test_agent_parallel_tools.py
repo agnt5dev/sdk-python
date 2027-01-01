@@ -295,6 +295,46 @@ async def test_closing_a_stream_waits_for_a_tool_in_a_thread(nested):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("calls", [1, 2])
+async def test_a_child_keeps_its_sandbox_until_its_tool_in_a_thread_is_done(calls):
+    started = threading.Event()
+    log = []
+
+    class Sandbox:
+        async def close(self):
+            log.append("sandbox closed")
+
+    @tool(name="quick")
+    async def quick(ctx: Context) -> str:
+        """Return once the slow tool runs."""
+        while not started.is_set():
+            await asyncio.sleep(0.01)
+        return "quick"
+
+    @tool(name="slow")
+    def slow(ctx: Context) -> str:
+        """Work in the sandbox for a while."""
+        started.set()
+        time.sleep(0.3)
+        log.append("slow done")
+        return "slow"
+
+    child = Agent(
+        name="child",
+        model=ScriptedModel(reply_with(*[("1", "slow", {}), ("2", "missing", {})][:calls])),
+        instructions="go",
+        tools=[slow],
+    )
+    child.sandbox = Sandbox()
+    model = ScriptedModel(reply_with(("1", "quick", {}), ("2", "ask_child", {"message": "go"})))
+    agent = Agent(name="closed", model=model, instructions="go", tools=[quick, child.to_tool()])
+
+    await _close_after_the_quick_tool(agent, started)
+
+    assert log == ["slow done", "sandbox closed"]
+
+
+@pytest.mark.asyncio
 async def test_closing_a_stream_waits_for_a_tool_with_an_event_loop_of_its_own():
     started = threading.Event()
     finished = []

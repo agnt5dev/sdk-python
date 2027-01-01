@@ -4,6 +4,7 @@ import asyncio
 import contextvars
 import time
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import (
     Any,
@@ -275,7 +276,7 @@ def group_tool_calls(
 
 
 async def finished_calls(
-    runs: List[ToolCallRun], *, in_order: bool, limit: Optional[int] = None
+    runs: List[ToolCallRun], *, in_order: bool, limit: Optional[int] = None, drain: bool = False
 ) -> AsyncIterator[ToolCallRun]:
     """Run the calls together, at most ``limit`` at once, and give each as it
     finishes, or, ``in_order``, once it and every call before it has.
@@ -284,10 +285,15 @@ async def finished_calls(
     its work, and a retry of the run couldn't tell. Those waiting for one of
     the ``limit`` start too. Closing this stops them all, and waits for those in
     a thread, which can't be stopped.
+    With ``drain``, so does cancelling it.
     """
 
+    threads: List["asyncio.Task[Any]"] = []
     if len(runs) == 1:
-        await runs[0].finish()
+        with note_threads(threads) if drain else nullcontext():
+            await runs[0].finish()
+        if isinstance(runs[0].error, asyncio.CancelledError):
+            await asyncio.gather(*threads, return_exceptions=True)
         yield runs[0]
         return
     children: List[ToolCallRun] = []
@@ -301,15 +307,14 @@ async def finished_calls(
             asking.append(run)
 
     slots = asyncio.Semaphore(limit or len(runs))
-    threads: List["asyncio.Task[Any]"] = []
 
     async def finish(run: ToolCallRun) -> None:
-        note_threads(threads)
         waits = slots.locked()
         async with slots:
             if waits:
                 run.started_at = time.time()
-            await run.finish()
+            with note_threads(threads):
+                await run.finish()
 
     tasks = {asyncio.create_task(finish(run)): run for run in runs}
     # A handoff ends the run, so it comes after every other call.
@@ -334,6 +339,9 @@ async def finished_calls(
             yield run
     except GeneratorExit:
         closed = True
+        raise
+    except asyncio.CancelledError:
+        closed = drain
         raise
     finally:
         left = [task for task in tasks if not task.done()]
