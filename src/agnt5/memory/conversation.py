@@ -18,6 +18,7 @@ import logging
 import time
 from typing import Any, Dict, List, Optional
 
+from .._state_adapter import StateLock
 from ..exceptions import StateLoadError
 from .types import ConversationMessage
 
@@ -67,6 +68,8 @@ class ConversationAccessor:
         self._component_name = component_name or ""
         self._entity_key = f"history:{session_id}"
         self._session_created = False
+        # Without native messages, each change saves the whole history.
+        self._lock = StateLock()
 
     @property
     def _use_native(self) -> bool:
@@ -110,7 +113,8 @@ class ConversationAccessor:
         """
         if self._use_native:
             return await self._add_native(role, content, metadata)
-        return await self._add_fallback(role, content, metadata)
+        async with self._lock:
+            return await self._add_fallback(role, content, metadata)
 
     async def _add_native(self, role: str, content: str, metadata: Optional[Dict[str, Any]]) -> str:
         """Add via native message.enqueued journal event."""
@@ -311,36 +315,37 @@ class ConversationAccessor:
         Example:
             await ctx.conversation.clear()
         """
-        _, current_version = await self._state_adapter.load_with_version(
-            entity_type=self._ENTITY_TYPE,
-            entity_key=self._entity_key,
-            scope="session",
-            scope_id=self._session_id,
-        )
-
-        now = time.time()
-        session_data = {
-            "session_id": self._session_id,
-            "component_name": self._component_name,
-            "created_at": now,
-            "last_message_at": now,
-            "message_count": 0,
-            "messages": [],
-        }
-
-        try:
-            await self._state_adapter.save_state(
+        async with self._lock:
+            _, current_version = await self._state_adapter.load_with_version(
                 entity_type=self._ENTITY_TYPE,
                 entity_key=self._entity_key,
-                state=session_data,
-                expected_version=current_version,
                 scope="session",
                 scope_id=self._session_id,
             )
-            logger.info(f"Cleared conversation {self._session_id}")
-        except Exception as e:
-            logger.error(f"Failed to clear conversation {self._session_id}: {e}")
-            raise
+
+            now = time.time()
+            session_data = {
+                "session_id": self._session_id,
+                "component_name": self._component_name,
+                "created_at": now,
+                "last_message_at": now,
+                "message_count": 0,
+                "messages": [],
+            }
+
+            try:
+                await self._state_adapter.save_state(
+                    entity_type=self._ENTITY_TYPE,
+                    entity_key=self._entity_key,
+                    state=session_data,
+                    expected_version=current_version,
+                    scope="session",
+                    scope_id=self._session_id,
+                )
+                logger.info(f"Cleared conversation {self._session_id}")
+            except Exception as e:
+                logger.error(f"Failed to clear conversation {self._session_id}: {e}")
+                raise
 
     @property
     def session_id(self) -> str:

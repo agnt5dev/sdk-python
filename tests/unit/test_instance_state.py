@@ -9,6 +9,8 @@ import asyncio
 import base64
 import inspect
 import json
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -702,6 +704,26 @@ async def test_a_timer_isnt_set_when_the_reads_before_it_cant_be_kept(
     assert state_engine.changes[-1]["reads"] == ["state:get:notes:0"]
 
 
+async def test_agents_run_together_keep_their_reads_together(instance_context, state_engine):
+    """Each works on a copy of the context, made before any of them reads."""
+    from agnt5.state import keep_pending_reads
+
+    ctx = instance_context()
+    copies = [ctx._for_nested_agent() for _ in range(2)]
+    for copy, key in zip(copies, ("notes", "plan"), strict=True):
+        await copy.state.get(key)
+
+    kept = []
+
+    async def keep(run_id, metadata, reads):
+        kept.extend(read_id for read_id, _ in reads)
+        return 0
+
+    ctx._worker.keep_instance_state_reads_async = keep
+    await keep_pending_reads(RUN_ID)
+    assert kept == ["state:get:notes:0", "state:get:plan:0"]
+
+
 async def test_a_keep_waits_for_another_tasks_keep_still_in_flight(instance_context, state_engine):
     # Two gathered tasks: one keeps the run's reads and is still waiting for
     # the runtime when the other reaches its own activation. The second must
@@ -770,6 +792,43 @@ async def test_a_keep_waits_for_a_change_still_carrying_the_reads(instance_conte
     release.set()
     await asyncio.gather(setting, other)
     assert order == [("change", ["state:get:notes:0"]), ("activation", None)]
+
+
+async def test_a_keep_waits_for_a_change_made_in_another_event_loop(instance_context, state_engine):
+    """A plain ``def`` tool runs in a thread, where it can start its own loop."""
+    from agnt5.state import keep_pending_reads
+
+    ctx = instance_context()
+    original_change = state_engine.change_instance_state_async
+    entered, release = threading.Event(), threading.Event()
+    order: list = []
+
+    async def change(*args, **kwargs):
+        entered.set()
+        while not release.is_set():
+            await asyncio.sleep(0.01)
+        order.append("change")
+        return await original_change(*args, **kwargs)
+
+    ctx._worker.change_instance_state_async = change
+    await ctx.state.get("notes")
+
+    def in_a_loop_of_its_own():
+        asyncio.run(ctx.state.set("notes", "one"))
+
+    thread = threading.Thread(target=in_a_loop_of_its_own)
+    thread.start()
+    while not entered.is_set():
+        await asyncio.sleep(0.01)
+    threading.Timer(0.1, release.set).start()
+    # Nothing else runs in this loop, so only the change itself can wake it.
+    began = time.monotonic()
+    async with asyncio.timeout(5):
+        await keep_pending_reads(RUN_ID)
+    order.append("kept")
+    thread.join(5)
+    assert order == ["change", "kept"]
+    assert time.monotonic() - began < 4
 
 
 async def test_reads_a_failed_keep_puts_back_are_kept_by_the_task_waiting_on_it(

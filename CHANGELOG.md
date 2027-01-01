@@ -11,6 +11,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - **Model call spans no longer carry prompts, answers and tool definitions unless you opt in.** The spans keep the model, token counts, cost, duration and number of tools. Run events are unchanged, so Studio shows the same prompts and answers. To keep the content in your own traces, set `AGNT5_LLM_CAPTURE_CONTENT=true` or `AGNT5_CAPTURE_CONTENT_MODE=redacted` or `full`. Credential fields are then redacted and `Worker(span_payload_redactor=...)` runs, as on the other spans. `AGNT5_CAPTURE=off` now turns this content off too. Needs sdk-core with this change.
 - **Breaking for misconfigured workers:** a worker whose own settings keep it from recording steps in the runtime refuses `ctx.step`, `ctx.sleep` and `ctx.now` with `ActivationError` (`DURABILITY_UNAVAILABLE`), which names the setting and the fix. That is a worker with `AGNT5_DURABLE_ACTIVATION_MODE=disabled`, or with an `AGNT5_ACTIVATION_ARTIFACT_SHA256` that isn't a SHA-256 or doesn't match its deployment. Before, it logged a warning and kept steps in memory, so a restart ran finished steps again and started pauses over. Runtimes that offer no durable steps, and contexts with no worker, work as before. It takes effect once this SDK is built on the sdk-core release after 0.7.5; until then such a worker still only logs the warning.
+- An agent runs the tool calls of one model reply together instead of one after another. Three lookups that take 2 s each take about 2 s, not 6. The model still gets the results in the order it made the calls, and a resumed run replays the finished calls and runs only the others.
+  - `Agent(max_parallel_tools=...)` and `@agent(max_parallel_tools=...)` limit how many run at once. There is no limit by default. With `1` they run one at a time in the order of the reply, as before, and an error that stops the run keeps the calls after it from starting. A child agent has its own limit.
+  - **A tool that relies on an earlier call of the same reply being done**, such as "click" then "type" on one page, may now start before it. Set `max_parallel_tools=1`, or do both in one tool call.
+  - **A `before_tool` callback that allows or refuses a call by what earlier calls did**, such as a spending limit, now runs for every call that runs together before any of them starts, so it can't see what the others are about to do. Count in the callback itself as it allows a call, or set `max_parallel_tools=1`.
+  - **Plain `def` tools now run in several threads at once.** Put a lock around data that they share, or set `max_parallel_tools=1`.
+  - These keep their place in the reply, with nothing running beside them: a tool that waits for the user (`AskUserTool`, `RequestApprovalTool`), needs confirmation or has `durable=False`; a handoff; the sandbox tools that run code or write files; `load_skill`, if a skill has files of its own; and the file memory tools.
+  - Tools that call `ctx.wait_for_user` themselves run beside the others but one after another, so a person gets one question at a time. A tool that asks through another function is only known to ask once it has: the first time, two such tools can both run up to their questions, and the code before the second question runs once more than before.
+  - Calls to agents that work in the same sandbox run one after the other. `before_tool` callbacks run one at a time, in call order, before the calls start. For child agents, `after_tool` callbacks run in call order too.
+  - In a hosted run, an agent with both `before_tool` and `after_tool` runs its calls to child agents one at a time. Both callbacks can record steps around a child agent, and those steps must keep their order for a run that began on an earlier version or under another limit to go on. Its other tools still run together.
+  - When `before_tool` pauses or stops the run, none of the calls that would run together start, also not those before it in the reply: they run on the next attempt.
+  - In a hosted run whose runtime doesn't record each tool call, and in a run that goes on from a pause saved by an earlier version, calls still run one at a time.
+  - When one call fails, the others finish. An error that stops the run is raised once they have.
+  - Closing `agent.stream(...)` stops the tools that are still running. A plain `def` tool runs in a thread, which can't be stopped, so closing waits for it to finish. A child agent that is stopped this way closes its sandbox only then.
 
 ### Fixed
 
@@ -53,6 +66,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Conversation and session calls name the run that makes them, as state calls did.
 - `ctx.now()` in a workflow called directly from inside a run, without a context, returns that run's time and is recorded there. It read the machine's clock, and read it again when the run was retried or resumed.
 - Printing or logging a chat message whose text is long and has accents, emoji or non-Latin characters no longer raises `PanicException`, which `except Exception` doesn't catch.
+- Changes made at the same time to `ctx.state`, `ctx.session.state`, `ctx.user.state`, `ctx.memory` or `ctx.conversation`, with `asyncio.gather` or by an agent's tools and child agents, are all kept. One was saved and the others raised `StateConflictError`. This holds for changes made through one context and the agents run with it; a change that another worker made in between is still refused.
+- Calls made at the same time to a `Sandbox` that hasn't started yet create one provider sandbox. Each created its own, and only the last was destroyed.
 
 ## [0.20.1] - 2026-12-28
 

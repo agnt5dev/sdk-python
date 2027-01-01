@@ -8,8 +8,10 @@ from agnt5 import Agent
 from agnt5 import Skill as ExportedSkill
 from agnt5 import discover_skills as exported_discover_skills
 from agnt5 import resolve_skills as exported_resolve_skills
+from agnt5.agent import AgentContext
 from agnt5.agent import discover_skills as agent_discover_skills
 from agnt5.agent import resolve_skills as agent_resolve_skills
+from agnt5.agent._tool_calls import group_tool_calls
 from agnt5.agent.skill_events import SkillLoaded
 from agnt5.agent.skills import (
     Skill,
@@ -305,3 +307,17 @@ def test_agent_without_skills_is_unchanged():
     assert "load_skill" not in agent.tools
     assert agent._skills == {}
     assert agent._compose_system_prompt() == "Base instructions."
+
+
+@pytest.mark.parametrize("bundled", [True, False])
+def test_load_skill_keeps_its_place_in_a_reply_if_it_writes_files(tmp_path, bundled):
+    folder = _write_skill(tmp_path, "a", "a", "Skill A")
+    if bundled:
+        (folder / "run.py").write_text("print(1)")
+    agent = Agent(
+        name="loader", model="openai/gpt-4o-mini", instructions="Load.", skills_dir=tmp_path
+    )
+    calls = [{"id": str(n), "name": "load_skill", "arguments": "{}"} for n in range(2)]
+    context = AgentContext(run_id="run", agent_name="loader")
+    groups = group_tool_calls(calls, agent.tools, context)
+    assert [len(group) for group in groups] == ([1, 1] if bundled else [2])

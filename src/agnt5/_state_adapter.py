@@ -11,10 +11,14 @@ import contextvars
 import functools
 import hashlib
 import json
+import threading
+from collections import deque
+from concurrent.futures import Future
 from dataclasses import asdict, is_dataclass
 from dataclasses import fields as dataclass_fields
 from typing import (
     Any,
+    Deque,
     Dict,
     Optional,
     Tuple,
@@ -173,6 +177,47 @@ _state_adapter_ctx: contextvars.ContextVar[Optional["StateAdapter"]] = \
 _state_request_route_ctx: contextvars.ContextVar[str] = contextvars.ContextVar(
     '_state_request_route', default=''
 )
+
+
+class StateLock:
+    """Lets one caller at a time load, change and save a copy of saved state.
+
+    Tools of one model reply run together, and each save names the version it
+    read, so of two that overlap one would be refused. A plain ``def`` tool
+    runs in a thread and can bring an event loop of its own, which an
+    ``asyncio.Lock`` refuses. Callers go in the order they came.
+    """
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._held = False
+        self._waiting: Deque["Future[None]"] = deque()
+
+    async def __aenter__(self) -> None:
+        with self._guard:
+            if not self._held:
+                self._held = True
+                return
+            turn: "Future[None]" = Future()
+            self._waiting.append(turn)
+        try:
+            await asyncio.wrap_future(turn)
+        except asyncio.CancelledError:
+            if not turn.cancel():
+                self._pass_on()  # The turn had come already.
+            raise
+
+    async def __aexit__(self, *_: Any) -> None:
+        self._pass_on()
+
+    def _pass_on(self) -> None:
+        with self._guard:
+            while self._waiting:
+                turn = self._waiting.popleft()
+                if turn.set_running_or_notify_cancel():
+                    turn.set_result(None)
+                    return
+            self._held = False
 
 
 class StateAdapter:

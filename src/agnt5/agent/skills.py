@@ -33,7 +33,7 @@ import logging
 import secrets
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, Optional, Sequence, Union
+from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Union
 
 from .skill_events import SkillLoaded
 
@@ -226,6 +226,15 @@ def render_catalog(skills: Dict[str, Skill]) -> str:
     return "\n".join(lines)
 
 
+def _bundled_files(skill: Skill) -> List[Path]:
+    """The files that come with a skill, besides its ``SKILL.md``."""
+    if skill.resources_dir is None:
+        return []
+    return [
+        f for f in sorted(skill.resources_dir.rglob("*")) if f.is_file() and f.name != SKILL_FILE
+    ]
+
+
 async def _materialize_resources(ctx, skill: Skill, sandbox) -> Optional[tuple[str, list[str]]]:
     """Copy a skill's bundled files into the sandbox so its scripts can run.
 
@@ -235,14 +244,12 @@ async def _materialize_resources(ctx, skill: Skill, sandbox) -> Optional[tuple[s
     no sandbox or no resources to copy.
     """
     sandbox = sandbox or getattr(ctx, "sandbox", None)
-    if sandbox is None or skill.resources_dir is None:
+    if sandbox is None:
         return None
 
     base = f"skills/{skill.name}"
     written: list[str] = []
-    for f in sorted(skill.resources_dir.rglob("*")):
-        if not f.is_file() or f.name == SKILL_FILE:
-            continue
+    for f in _bundled_files(skill):
         dest = f"{base}/{f.relative_to(skill.resources_dir).as_posix()}"
         await sandbox.write_file(dest, f.read_bytes())
         written.append(dest)
@@ -312,7 +319,7 @@ def make_load_skill_tool(skills: Dict[str, Skill], sandbox=None) -> "Tool":
             f"Bundled resources are available in the sandbox under '{base}':\n{files}"
         )
 
-    return Tool(
+    tool = Tool(
         name="load_skill",
         description=(
             "Load the full instructions for a skill by name. Call this when a task "
@@ -321,3 +328,7 @@ def make_load_skill_tool(skills: Dict[str, Skill], sandbox=None) -> "Tool":
         handler=load_skill,
         auto_schema=True,
     )
+    # It writes these into the sandbox, where the calls after it may use them.
+    tool._runs_in_order = any(_bundled_files(skill) for skill in skills.values())
+    tool._sandbox = sandbox
+    return tool
