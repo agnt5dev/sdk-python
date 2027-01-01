@@ -9,7 +9,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
-- Steps and tools can be made to fail from `agnt5 faults` in a dev session, without changing your code.
+- Steps and tools can be made to fail or time out from `agnt5 faults` in a dev session, without changing your code.
 
 ### Removed
 

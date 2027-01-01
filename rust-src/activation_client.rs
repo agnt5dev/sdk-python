@@ -143,6 +143,10 @@ pub struct PyActivationDecision {
     /// `INJECTED_FAULT`. `message` is then the failure's text.
     #[pyo3(get)]
     pub fault_retryable: bool,
+    /// On `INJECTED_FAULT`: `error`, or `timeout` for a call that must take
+    /// its own timeout and fail as that does.
+    #[pyo3(get)]
+    pub fault_kind: String,
 }
 
 impl PyActivationDecision {
@@ -164,6 +168,7 @@ impl PyActivationDecision {
             error_code: String::new(),
             error_data: None,
             fault_retryable: false,
+            fault_kind: String::new(),
         }
     }
 }
@@ -375,6 +380,7 @@ fn decision_to_python(decision: ActivationDecision) -> PyResult<PyActivationDeci
             fence_token: execution.fence_token,
             message: fault.message,
             fault_retryable: fault.retryable,
+            fault_kind: fault.kind,
             ..PyActivationDecision::empty("INJECTED_FAULT", execution.activation_id)
         }),
         ActivationDecision::Replay(receipt) => {
@@ -1410,6 +1416,7 @@ mod tests {
         assert_eq!(decision.accepted_journal_offset, 7);
         assert_eq!(decision.message, "429: rate limited");
         assert!(decision.fault_retryable);
+        assert_eq!(decision.fault_kind, "error");
     }
 
     #[test]

@@ -7,8 +7,10 @@ call twice, once with a handler that raises and once with an injected fault, and
 compare what the runtime is sent and what the caller gets.
 """
 
+import asyncio
 import base64
 import json
+import time
 import warnings
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -595,6 +597,102 @@ async def test_a_step_write_answered_with_a_fault_is_not_a_success():
     assert context._step_event_stack == []
 
 
+# Timeouts
+
+
+def timing_out():
+    return {**fault(message="The runtime's words."), "fault_kind": "timeout"}
+
+
+@pytest.mark.parametrize("times", [1, 3])
+async def test_a_step_times_out_as_its_own_timeout_does(times):
+    """FLT-33: each attempt takes the step's timeout, and what follows is what
+    follows a handler that takes too long."""
+
+    async def run(faults, hanging):
+        runs = 0
+
+        @step(name="lookup", retries=NO_DELAY, timeout_ms=150)
+        async def lookup():
+            nonlocal runs
+            runs += 1
+            if runs <= hanging:
+                await asyncio.sleep(30)
+            return "done"
+
+        transport = FaultTransport({"lookup": faults})
+        started = time.monotonic()
+        try:
+            outcome = await workflow_context(transport).step(lookup)
+        except Exception as error:
+            outcome = error
+        return outcome, runs, transport, time.monotonic() - started
+
+    real, _, real_transport, _ = await run([], times)
+    outcome, runs, transport, took = await run([timing_out()] * times, 0)
+
+    assert type(outcome) is type(real)
+    assert str(outcome) == str(real)
+    assert runs == (1 if times == 1 else 0)
+    assert times * 0.15 <= took < times * 0.15 + 2
+    assert [comparable(each) for each in transport.fails] == [
+        comparable(each) for each in real_transport.fails
+    ]
+
+
+@pytest.mark.parametrize("make", [plain_declared_step, function_step])
+async def test_a_step_without_a_timeout_times_out_at_once(make):
+    started = time.monotonic()
+    outcome, work, transport, _ = await run_step(make, faults=[timing_out()] * 3)
+
+    assert type(outcome) is TimeoutError
+    assert str(outcome) == "The call timed out."
+    assert time.monotonic() - started < 2
+    assert work.runs == 0
+    assert [failed["retryable"] for failed in transport.fails] == [True, True, False]
+
+
+async def test_a_timeout_that_is_not_retryable_ends_a_step_after_one_attempt():
+    @step(name="lookup", retries=NO_DELAY, timeout_ms=20)
+    async def lookup():
+        raise AssertionError("the step ran")
+
+    transport = FaultTransport({"lookup": [{**timing_out(), "fault_retryable": False}]})
+    with pytest.raises(TimeoutError):
+        await workflow_context(transport).step(lookup)
+    assert [failed["retryable"] for failed in transport.fails] == [False]
+
+
+async def test_a_step_cancelled_while_it_times_out_stops_at_once():
+    @step(name="lookup", timeout_ms=30_000)
+    async def lookup():
+        raise AssertionError("the step ran")
+
+    transport = FaultTransport({"lookup": [timing_out()]})
+    running = asyncio.create_task(workflow_context(transport).step(lookup))
+    await asyncio.sleep(0.05)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(running, 2)
+
+
+@pytest.mark.parametrize("policy, retryable", [("idempotent_retry", True), ("unknown_outcome", False)])
+async def test_a_tool_times_out_at_once_in_the_handler_that_called_it(policy, retryable):
+    @tool(name="post_slack", recovery_policy=policy)
+    async def post_slack(ctx):
+        """Post a message."""
+        raise AssertionError("the tool ran")
+
+    transport = FaultTransport({"post_slack": [timing_out()]})
+    context = handler_context(transport)
+    with pytest.raises(TimeoutError) as raised:
+        await post_slack.invoke(context)
+    assert str(raised.value) == "The call timed out."
+    [failed] = transport.fails
+    assert failed["error_code"] == "TOOL_FAILED"
+    assert failed["retryable"] is retryable
+
+
 # The native binding
 
 
@@ -609,6 +707,7 @@ async def test_the_native_answer_keeps_the_faults_fields():
         replay_output=None,
         message=MESSAGE,
         fault_retryable=True,
+        fault_kind="timeout",
     )
 
     class Native:
@@ -622,9 +721,11 @@ async def test_the_native_answer_keeps_the_faults_fields():
     assert decision.fence_token == b"fence"
     assert decision.message == MESSAGE
     assert decision.fault_retryable is True
+    assert decision.fault_kind == "timeout"
 
 
-def test_the_compiled_binding_carries_whether_the_fault_can_be_retried():
+def test_the_compiled_binding_carries_how_the_call_fails():
     from agnt5 import _core
 
     assert hasattr(_core.PyActivationDecision, "fault_retryable")
+    assert hasattr(_core.PyActivationDecision, "fault_kind")

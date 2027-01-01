@@ -314,8 +314,10 @@ class ActivationDecision:
     # code and error an earlier attempt recorded when the work itself failed.
     error_code: str = ""
     error_data: bytes | None = None
-    # On INJECTED_FAULT: whether the call may be tried again.
+    # On INJECTED_FAULT: whether the call may be tried again, and ``timeout``
+    # for a call that fails as its own timeout does.
     fault_retryable: bool = False
+    fault_kind: str = ""
 
 
 @dataclass(frozen=True)
@@ -805,6 +807,7 @@ def _decision_from_native(response: Any) -> ActivationDecision:
         error_code=getattr(response, "error_code", "") or "",
         error_data=bytes(error_data) if error_data is not None else None,
         fault_retryable=bool(getattr(response, "fault_retryable", False)),
+        fault_kind=getattr(response, "fault_kind", "") or "",
     )
 
 
@@ -1689,8 +1692,9 @@ class ActivationClient:
 
         ``execute_failing`` is ``execute`` for an attempt the runtime said to
         fail: all of it except the user's code, in whose place it raises the
-        error it is given. Without it the error is raised in place of
-        ``execute``.
+        error it is given. For a ``TimeoutError`` it first takes the time that
+        its own timeout allows, if it has one. Without it the error is raised in
+        place of ``execute``.
         """
 
         if max_attempts is not None and max_attempts < 1:
@@ -1772,12 +1776,16 @@ class ActivationClient:
                         if on_failure_replayed is not None:
                             on_failure_replayed()
                         raise recorded if failure_is_result else _first_error(decision, recorded)
-                injected: ExecutionError | None = None
+                injected: Exception | None = None
                 if decision.kind is ActivationDecisionKind.INJECTED_FAULT and request.kind in (
                     ActivationKind.STEP,
                     ActivationKind.TOOL,
                 ):
-                    injected = ExecutionError(decision.message or "The call failed.")
+                    injected = (
+                        TimeoutError("The call timed out.")
+                        if decision.fault_kind == "timeout"
+                        else ExecutionError(decision.message or "The call failed.")
+                    )
                     # Admitted like any other attempt. A result the body
                     # produced under a write the runtime didn't take must not
                     # stand in for the failure.
@@ -1819,7 +1827,7 @@ class ActivationClient:
                     user_error = outcome.error
                     with _recording_failure_of(user_error):
                         failure = self._failure(spec, user_error, decision.attempt)
-                        if user_error is injected and not decision.fault_retryable:
+                        if injected is not None and not decision.fault_retryable:
                             failure = replace(failure, retryable=False)
                         receipt = await self.fail(
                             request,
