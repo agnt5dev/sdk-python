@@ -812,7 +812,8 @@ class Tool:
         if (
             allow_memo
             and not self.waits_for_user
-            and getattr(ctx, "_memo", None)
+            and hasattr(ctx, "_memo")
+            and ctx._memo
             and not self._child_brings_state(ctx)
         ):
             memo = ctx._memo

@@ -1100,6 +1100,7 @@ class Agent:
 
         # Get the tool from registry
         agent_tool = ToolRegistry.get(f"ask_{agent.name}")
+        assert agent_tool is not None
         # The worker follows this to the accounts a nested agent declares.
         agent_tool.wrapped_agent = agent
         agent_tool._runs_child = True
@@ -1162,6 +1163,7 @@ class Agent:
             }
 
         handoff_tool = ToolRegistry.get(handoff.tool_name)
+        assert handoff_tool is not None
         handoff_tool._runs_child = True
         return handoff_tool
 
