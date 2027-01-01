@@ -1777,6 +1777,7 @@ class Agent:
             )
 
         context._agent_running = True
+        context._agent_given = (self.name, user_message, history, prompt_context)
 
         if self.sandbox is not None:
             setattr(context, "sandbox", self.sandbox)

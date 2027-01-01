@@ -517,10 +517,20 @@ class Tool:
             else (getattr(ctx, "_trace_metadata", None) or {}).get("parent_activation_id", "")
         )
         step = f"tool:{self.name}:{stable_key or tool_call_id or ''}"
-        with enclosing_frame(
-            kind=ActivationKind.TOOL,
-            origin=ActivationOrigin.MODEL,
-            step=f"{parent}/{step}" if parent else step,
+        # A callback, or a subclass, could take the answer for a decision.
+        handler = getattr(self.handler, "__func__", None)
+        for_model = _callbacks is None and handler in (
+            AskUserTool._handler,
+            RequestApprovalTool._handler,
+        )
+        asker = f"{self.name}:{getattr(ctx, '_agent_name', '')}" if for_model else ""
+        with (
+            _questions.asking(asker, getattr(ctx, "_agent_given", None)),
+            enclosing_frame(
+                kind=ActivationKind.TOOL,
+                origin=ActivationOrigin.MODEL,
+                step=f"{parent}/{step}" if parent else step,
+            ),
         ):
             return await self._invoke_model_proposed(
                 ctx,
@@ -605,12 +615,11 @@ class Tool:
         question = f"Allow `{self.name}` to run?"
         if arguments:
             question += "\n\nArguments:\n" + json.dumps(arguments, indent=2, default=str)
-        # Answers are matched to pauses by position only. Without durable model
-        # replay, an agent resumed after the pause asks the model again and may
-        # propose another tool or other arguments, so record what the person
-        # is asked to approve. The step is keyed by the confirmation's position,
-        # not the tool, so on resume it returns the recorded proposal whichever
-        # tool the model picks now.
+        # Without durable model replay, an agent resumed after the pause asks the
+        # model again and may propose another tool or other arguments, so record
+        # what the person is asked to approve. The step is keyed by the
+        # confirmation's position, not the tool, so on resume it returns the
+        # recorded proposal whichever tool the model picks now.
         # The pause position is part of the proposal too, so if the resumed run
         # reaches this approval at another position, for example because the
         # model skipped an earlier question, the approval doesn't carry over.
@@ -627,6 +636,11 @@ class Tool:
         ordinal = getattr(workflow_ctx, "_confirmation_count", 0)
         workflow_ctx._confirmation_count = ordinal + 1
         approved_proposal = await workflow_ctx.step(f"confirm:{ordinal}", lambda: proposal)
+        if approved_proposal != proposal:
+            # Whatever a person says, this call isn't the one on record for this
+            # place, so nobody is asked about it.
+            workflow_ctx._questions.pass_over()
+            return f"The call to '{self.name}' differs from the one the user was asked to approve, so it did not run."
         decision = await workflow_ctx.wait_for_user(
             question,
             input_type="approval",
@@ -637,8 +651,6 @@ class Tool:
             isinstance(decision, str) and decision.strip().lower() in ("approve", "approved")
         ):
             return f"The user rejected the call to '{self.name}', so it did not run."
-        if approved_proposal != proposal:
-            return f"The call to '{self.name}' differs from the one the user approved, so it did not run."
         # A durable activation records the result itself. Otherwise checkpoint
         # it, so a replay for a later pause returns it instead of running the
         # approved effect again.

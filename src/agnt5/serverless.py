@@ -26,6 +26,7 @@ from ._serialization import deserialize, serialize
 from ._step_identity import READ_IN_STEP, SavedSteps, StepCall
 from .agent import AgentContext, AgentRegistry
 from .context import runtime_context_from_metadata, set_current_context
+from .exceptions import ActivationErrorCode
 from .function import FunctionContext, FunctionRegistry
 from .tool import ToolRegistry
 from .workflow import WorkflowRegistry, _decode_user_response
@@ -280,7 +281,7 @@ class WorkerlessContext:
         allow_custom: bool = False,
         skippable: bool = False,
     ) -> str | None:
-        pause_index, answered, answer = self._questions.next()
+        pause_index, answered, answer = await self._questions.next(question, input_type, options)
         if answered:
             return answer
 
@@ -867,7 +868,9 @@ class ServerlessApp:
                 "WORKERLESS_HANDLER_FAILED",
                 f"{type(exc).__name__}: {exc}",
                 500,
-                retryable=True,
+                # Another try finds the same answers, and can't tell either.
+                retryable=getattr(exc, "code", None)
+                is not ActivationErrorCode.NON_DETERMINISTIC_REPLAY,
             )
         finally:
             from .context import _current_context

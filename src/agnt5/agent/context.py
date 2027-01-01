@@ -53,6 +53,8 @@ class AgentContext(Context):
 
     # Whether an agent is running on this context.
     _agent_running = False
+    # That agent's name and what it was given.
+    _agent_given: Optional[tuple] = None
     # What a child agent started beside others reads as its history.
     _starting_history: Optional[List[Message]] = None
     # The context this one was copied from, which makes the state and memory

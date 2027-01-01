@@ -30,7 +30,7 @@ from typing import (
 
 from ._capture import SpanPayloadPolicy
 from ._ids import generate_cid
-from ._questions import Questions, inside
+from ._questions import SETTLE_SECONDS, TURN_SECONDS, Questions, inside
 from ._run_clock import NOW_KIND, NOW_NAME, instant
 from ._schema_utils import extract_function_metadata, extract_function_schemas
 from ._serialization import serialize_to_str
@@ -1566,6 +1566,16 @@ class WorkflowContext(Context):
         await self.emit_async(step_completed)
         self._logger.info(f"⏰ Sleep '{sleep_name}' completed")
 
+    async def _settle_branches(self) -> None:
+        """Wait until the branches of the run reached their next question or ended."""
+        if self._activation_client is not None:
+            try:
+                await asyncio.wait_for(self._activation_client.drain(self.run_id), SETTLE_SECONDS)
+            except asyncio.TimeoutError:
+                pass
+        else:
+            await asyncio.sleep(TURN_SECONDS)
+
     async def wait_for_user(
         self,
         question: str,
@@ -1675,7 +1685,9 @@ class WorkflowContext(Context):
         from .events import Completed, ComponentType, OperationType, Paused, Resumed, Started
         from .exceptions import WaitingForUserInputException
 
-        pause_index = self._questions.next(question, input_type, options)
+        pause_index = await self._questions.next(
+            question, input_type, options, self._settle_branches
+        )
         response_key = f"user_response:{self.run_id}:{pause_index}"
         step_name = f"wait_for_user_{pause_index}"
 
@@ -1736,7 +1748,11 @@ class WorkflowContext(Context):
                 self._workflow_entity._resumed_step_correlation_id = None
                 self._workflow_entity._resumed_step_name = None
 
-            return _decode_user_response(response, input_type)
+            answer = _decode_user_response(response, input_type)
+            asked_before = self._questions.text_before(pause_index)
+            if asked_before is not None:
+                return f'The user was asked "{asked_before}" and answered "{answer}".'
+            return answer
 
         # Pausing releases the run lease and a person may take days to answer,
         # so let other steps finish first: under a released lease they never can.
