@@ -9,6 +9,8 @@ import asyncio
 import base64
 import inspect
 import json
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -790,6 +792,43 @@ async def test_a_keep_waits_for_a_change_still_carrying_the_reads(instance_conte
     release.set()
     await asyncio.gather(setting, other)
     assert order == [("change", ["state:get:notes:0"]), ("activation", None)]
+
+
+async def test_a_keep_waits_for_a_change_made_in_another_event_loop(instance_context, state_engine):
+    """A plain ``def`` tool runs in a thread, where it can start its own loop."""
+    from agnt5.state import keep_pending_reads
+
+    ctx = instance_context()
+    original_change = state_engine.change_instance_state_async
+    entered, release = threading.Event(), threading.Event()
+    order: list = []
+
+    async def change(*args, **kwargs):
+        entered.set()
+        while not release.is_set():
+            await asyncio.sleep(0.01)
+        order.append("change")
+        return await original_change(*args, **kwargs)
+
+    ctx._worker.change_instance_state_async = change
+    await ctx.state.get("notes")
+
+    def in_a_loop_of_its_own():
+        asyncio.run(ctx.state.set("notes", "one"))
+
+    thread = threading.Thread(target=in_a_loop_of_its_own)
+    thread.start()
+    while not entered.is_set():
+        await asyncio.sleep(0.01)
+    threading.Timer(0.1, release.set).start()
+    # Nothing else runs in this loop, so only the change itself can wake it.
+    began = time.monotonic()
+    async with asyncio.timeout(5):
+        await keep_pending_reads(RUN_ID)
+    order.append("kept")
+    thread.join(5)
+    assert order == ["change", "kept"]
+    assert time.monotonic() - began < 4
 
 
 async def test_reads_a_failed_keep_puts_back_are_kept_by_the_task_waiting_on_it(

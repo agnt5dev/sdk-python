@@ -27,7 +27,9 @@ import hashlib
 import json
 import logging
 import re
+import threading
 import weakref
+from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Literal, NoReturn, Optional, Tuple, Union
@@ -525,17 +527,28 @@ class _InstanceSession:
         self.starting_version: Optional[int] = None
         self._pending: List[Tuple[str, bytes]] = []
         self._pending_bytes = 0
-        # Calls carrying reads that haven't returned yet.
-        self._in_flight: "set[asyncio.Future[None]]" = set()
+        # Calls carrying reads that haven't returned yet. A plain ``def`` tool
+        # runs in a thread and can bring an event loop of its own, so these
+        # belong to no loop, and the lock keeps a read from falling between
+        # taking the queue and marking the call that carries it.
+        self._in_flight: "set[Future[None]]" = set()
+        self._lock = threading.Lock()
 
     def note_offset(self, offset: Any) -> None:
         self.min_offset = max(self.min_offset, int(offset or 0))
 
-    def take_reads(self) -> List[Tuple[str, bytes]]:
-        reads, self._pending, self._pending_bytes = self._pending, [], 0
-        return reads
+    def take_reads(self) -> "Tuple[List[Tuple[str, bytes]], Future[None]]":
+        """The pending reads, and the mark that a call carries them: pass it to
+        ``landed`` once the call returned."""
+        call: "Future[None]" = Future()
+        with self._lock:
+            reads, self._pending, self._pending_bytes = self._pending, [], 0
+            self._in_flight.add(call)
+        return reads, call
 
-    async def reads_for_change(self, change_bytes: int) -> List[Tuple[str, bytes]]:
+    async def reads_for_change(
+        self, change_bytes: int
+    ) -> "Tuple[List[Tuple[str, bytes]], Future[None]]":
         """The pending reads a change of ``change_bytes`` can carry.
 
         The change's record holds its value and its reads together, so when
@@ -546,38 +559,38 @@ class _InstanceSession:
             await self.flush()
         return self.take_reads()
 
-    def carrying(self) -> "asyncio.Future[None]":
-        """Mark a call carrying reads as in flight; pass the result to ``landed``."""
-        call: "asyncio.Future[None]" = asyncio.get_running_loop().create_future()
-        self._in_flight.add(call)
-        return call
-
-    def landed(self, call: "asyncio.Future[None]") -> None:
+    def landed(self, call: "Future[None]") -> None:
         """The call returned: its reads are kept, or were put back."""
-        self._in_flight.discard(call)
+        with self._lock:
+            self._in_flight.discard(call)
         if not call.done():
             call.set_result(None)
 
     def put_back(self, reads: List[Tuple[str, bytes]]) -> None:
         # Not known to be kept: keeping a read twice is harmless, losing one
         # isn't.
-        self._pending = list(reads) + self._pending
-        self._pending_bytes = sum(_kept_size(i, r) for i, r in self._pending)
+        with self._lock:
+            self._pending = list(reads) + self._pending
+            self._pending_bytes = sum(_kept_size(i, r) for i, r in self._pending)
 
     async def pend(self, read_id: str, result: bytes) -> None:
         # A read past the limit on its own can't be split, so it goes alone.
         size = _kept_size(read_id, result)
         if self._pending and self._pending_bytes + size > _MAX_KEPT_READS_BYTES:
             await self.flush()
-        self._pending.append((read_id, result))
-        self._pending_bytes += size
+        with self._lock:
+            self._pending.append((read_id, result))
+            self._pending_bytes += size
 
     async def flush(self) -> None:
         """Return once every read this attempt made is in the journal."""
         while True:
-            reads = self.take_reads()
-            if reads:
-                call = self.carrying()
+            if self._pending:
+                reads, call = self.take_reads()
+                if not reads:
+                    # Another thread took them first, and its call is waited for.
+                    self.landed(call)
+                    continue
                 try:
                     offset = await self.worker.keep_instance_state_reads_async(
                         self.run_id, self.metadata, reads
@@ -589,11 +602,13 @@ class _InstanceSession:
                     self.landed(call)
                 self.note_offset(offset)
                 continue
-            if not self._in_flight:
+            with self._lock:
+                in_flight = list(self._in_flight)
+            if not in_flight:
                 return
             # Another task's keep or change holds reads; a failed one puts
             # them back, and the next pass keeps them.
-            await asyncio.wait(list(self._in_flight))
+            await asyncio.wait([asyncio.wrap_future(call) for call in in_flight])
 
 
 # The live session of each attempt on this worker, so the activation and
@@ -705,8 +720,7 @@ class _InstanceState:
         step_key = self._named(f"state:{op}", f"{key}:{_args_hash(*hash_args)}")
         model_proposed, tool_step = enclosing_model_tool_step()
         session = self._session
-        reads = await session.reads_for_change(len(key.encode("utf-8")) + size)
-        call = session.carrying()
+        reads, call = await session.reads_for_change(len(key.encode("utf-8")) + size)
         try:
             try:
                 answer = await worker.change_instance_state_async(
