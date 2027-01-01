@@ -857,7 +857,7 @@ class WorkflowContext(Context):
                 place=place,
                 handler_name=handler_name,
                 input_value=input_value,
-                execute=lambda step_correlation_id: execute_function_callable(
+                execute=lambda step_correlation_id, handler_error: execute_function_callable(
                     self,
                     handler_name,
                     step_name,
@@ -865,6 +865,7 @@ class WorkflowContext(Context):
                     step_correlation_id,
                     args,
                     kwargs,
+                    handler_error,
                 ),
             )
 
@@ -1241,8 +1242,8 @@ class WorkflowContext(Context):
                 place=place,
                 handler_name="checkpoint",
                 input_value=input_value,
-                execute=lambda _step_correlation_id: execute_checkpoint_callable(
-                    self, name, step_key, func_or_awaitable, args, kwargs
+                execute=lambda _step_correlation_id, handler_error: execute_checkpoint_callable(
+                    self, name, step_key, func_or_awaitable, args, kwargs, handler_error
                 ),
             )
 

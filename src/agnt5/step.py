@@ -135,7 +135,7 @@ async def run_declared_step(
         else context._correlation_id
     )
 
-    async def execute(activation_cid: str) -> Any:
+    async def execute(activation_cid: str, handler_error: Exception | None = None) -> Any:
         active = context.activation
         step_context = StepContext(
             run_id=context.run_id,
@@ -157,6 +157,12 @@ async def run_declared_step(
 
         async def call() -> Any:
             nonlocal executor_work
+            if handler_error is not None:
+                if isinstance(handler_error, TimeoutError) and config.timeout_ms is not None:
+                    # Like a handler that never returns: the step's own timeout
+                    # ends this, with the error it always raises.
+                    await asyncio.Event().wait()
+                raise handler_error
             # Every retry must execute the input that admission hashed, even
             # when an earlier attempt mutated its arguments before failing.
             attempt_args, attempt_kwargs = deepcopy((saved_args, saved_kwargs))

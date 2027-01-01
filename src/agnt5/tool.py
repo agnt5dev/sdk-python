@@ -738,6 +738,7 @@ class Tool:
         requires_confirmation: bool = False,
         failure_is_result: bool = False,
         callbacks: Optional[_AgentCallbacks] = None,
+        handler_error: Optional[Exception] = None,
     ) -> Any:
         """
         Invoke the tool with given arguments.
@@ -812,6 +813,13 @@ class Tool:
                     workflow_ctx._questions.skipped()
                 return cached_result
 
+        async def call_handler() -> Any:
+            # The runtime can say that this attempt fails in place of running
+            # the tool; everything around the handler stays as it is.
+            if handler_error is not None:
+                raise handler_error
+            return await self.handler(ctx, **kwargs)
+
         # Set context in task-local storage for automatic propagation to nested calls
         token = set_current_context(ctx)
         # ctx.http lets a tool use only the accounts it names.
@@ -842,9 +850,9 @@ class Tool:
                     # Handler is already async (validated in tool() decorator)
                     with nullcontext() if work is None else _questions.inside(work):
                         if callbacks is not None and callbacks.around is not None:
-                            result = await callbacks.around(lambda: self.handler(ctx, **kwargs))
+                            result = await callbacks.around(call_handler)
                         else:
-                            result = await self.handler(ctx, **kwargs)
+                            result = await call_handler()
 
                     for key, value in payload_policy.attributes("output", result).items():
                         span.set_attribute(key, value)
@@ -924,7 +932,7 @@ class Tool:
             nonlocal activation_token
             activation_token = _set_current_activation(decision)
 
-        async def execute():
+        async def execute(handler_error: Optional[Exception] = None) -> Any:
             return await self._invoke(
                 ctx,
                 arguments,
@@ -932,6 +940,7 @@ class Tool:
                 allow_activation=False,
                 allow_memo=False,
                 callbacks=callbacks,
+                handler_error=handler_error,
             )
 
         retryable = recovery_policy in {
@@ -957,6 +966,7 @@ class Tool:
                     if workflow_ctx is None
                     else lambda attempt: workflow_ctx._questions.skipped(attempt=attempt)
                 ),
+                execute_failing=execute,
             )
             return result
         finally:

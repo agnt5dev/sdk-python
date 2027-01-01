@@ -139,6 +139,14 @@ pub struct PyActivationDecision {
     /// The receipt's inline error data, on `UNKNOWN_OUTCOME`.
     #[pyo3(get)]
     pub error_data: Option<Vec<u8>>,
+    /// Whether the call may be tried again after the failure, on
+    /// `INJECTED_FAULT`. `message` is then the failure's text.
+    #[pyo3(get)]
+    pub fault_retryable: bool,
+    /// On `INJECTED_FAULT`: `error`, or `timeout` for a call that must take
+    /// its own timeout and fail as that does.
+    #[pyo3(get)]
+    pub fault_kind: String,
 }
 
 impl PyActivationDecision {
@@ -159,6 +167,8 @@ impl PyActivationDecision {
             spend_reservation_micros: None,
             error_code: String::new(),
             error_data: None,
+            fault_retryable: false,
+            fault_kind: String::new(),
         }
     }
 }
@@ -362,6 +372,17 @@ fn decision_to_python(decision: ActivationDecision) -> PyResult<PyActivationDeci
             spend_reservation_micros: receipt.spend.map(|spend| spend.reservation_micros),
             ..PyActivationDecision::empty("EXECUTE", receipt.activation_id)
         }),
+        // The attempt is admitted as on EXECUTE; Python fails it in place of
+        // running the call's code.
+        ActivationDecision::InjectedFault { execution, fault } => Ok(PyActivationDecision {
+            attempt: execution.attempt,
+            accepted_journal_offset: execution.accepted_journal_offset,
+            fence_token: execution.fence_token,
+            message: fault.message,
+            fault_retryable: fault.retryable,
+            fault_kind: fault.kind,
+            ..PyActivationDecision::empty("INJECTED_FAULT", execution.activation_id)
+        }),
         ActivationDecision::Replay(receipt) => {
             let replay_output = match receipt.result.value {
                 Some(activation_payload::Value::InlineData(value)) => value,
@@ -501,15 +522,23 @@ fn write_outcome_name(outcome: i32) -> &'static str {
     }
 }
 
-/// What a `DECIDED` write says a begin would answer. An `EXECUTE` decision
-/// carries no fence, since nothing was recorded for the attempt the worker
-/// ran: Python begins the step with `BeginActivation` to get one.
+/// What a `DECIDED` write says a begin would answer. A decision that admits
+/// the attempt (`EXECUTE`, `INJECTED_FAULT`) carries no fence, since nothing
+/// was recorded for the attempt the worker ran: Python begins the step with
+/// `BeginActivation` to get one.
 fn written_decision(response: BeginActivationResponse) -> PyResult<PyActivationDecision> {
     if response.outcome == BeginActivationOutcome::Execute as i32 {
         return Ok(PyActivationDecision {
             attempt: response.attempt,
             accepted_journal_offset: response.accepted_journal_offset,
             ..PyActivationDecision::empty("EXECUTE", response.activation_id)
+        });
+    }
+    if response.outcome == BeginActivationOutcome::InjectedFault as i32 {
+        return Ok(PyActivationDecision {
+            attempt: response.attempt,
+            accepted_journal_offset: response.accepted_journal_offset,
+            ..PyActivationDecision::empty("INJECTED_FAULT", response.activation_id)
         });
     }
     decision_to_python(activation_decision(response).map_err(activation_error)?)
@@ -1360,6 +1389,47 @@ mod tests {
         );
         assert_eq!(denied.policy_reason, "rejected");
         assert!(denied.fence_token.is_empty());
+    }
+
+    #[test]
+    fn an_injected_fault_carries_its_failure_and_the_attempts_authority() {
+        let fault = agnt5_sdk_core::pb::ActivationInjectedFaultReceipt {
+            fault_id: "fault-1".to_string(),
+            kind: "error".to_string(),
+            message: "429: rate limited".to_string(),
+            retryable: true,
+        };
+        let decision = decision_to_python(ActivationDecision::InjectedFault {
+            execution: agnt5_sdk_core::runtime_adapter::ActivationExecutionReceipt {
+                activation_id: "activation-1".to_string(),
+                attempt: 2,
+                fence_token: b"fence".to_vec(),
+                accepted_journal_offset: 7,
+                spend: None,
+            },
+            fault,
+        })
+        .expect("INJECTED_FAULT decision");
+        assert_eq!(decision.kind, "INJECTED_FAULT");
+        assert_eq!(decision.attempt, 2);
+        assert_eq!(decision.fence_token, b"fence".to_vec());
+        assert_eq!(decision.accepted_journal_offset, 7);
+        assert_eq!(decision.message, "429: rate limited");
+        assert!(decision.fault_retryable);
+        assert_eq!(decision.fault_kind, "error");
+    }
+
+    #[test]
+    fn a_decided_write_reads_an_injected_fault_without_a_fence() {
+        let decision = written_decision(BeginActivationResponse {
+            outcome: BeginActivationOutcome::InjectedFault as i32,
+            activation_id: "activation-1".to_string(),
+            attempt: 1,
+            ..Default::default()
+        })
+        .expect("INJECTED_FAULT decision");
+        assert_eq!(decision.kind, "INJECTED_FAULT");
+        assert!(decision.fence_token.is_empty());
     }
 
     #[test]

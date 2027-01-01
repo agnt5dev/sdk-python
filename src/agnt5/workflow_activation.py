@@ -300,9 +300,15 @@ async def execute_checkpoint_callable(
     func_or_awaitable: Callable[..., Awaitable[T]] | Awaitable[T],
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
+    handler_error: Exception | None = None,
 ) -> T:
     """Execute only the user-code portion of an arbitrary checkpoint step."""
 
+    if handler_error is not None:
+        if inspect.iscoroutine(func_or_awaitable):
+            # Nobody will await it now, and Python warns about that.
+            func_or_awaitable.close()
+        raise handler_error
     with context.memo_child_scope("step", step_key):
         if inspect.isasyncgen(func_or_awaitable):
             return await context._consume_streaming_result(func_or_awaitable, name)
@@ -328,6 +334,7 @@ async def execute_function_callable(
     step_correlation_id: str,
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
+    handler_error: Exception | None = None,
 ) -> Any:
     """Execute the language-local @function body and its nested lifecycle events."""
 
@@ -388,7 +395,13 @@ async def execute_function_callable(
                 from ._workflow_function import call_workflow_function
 
                 result = await call_workflow_function(
-                    context, func_config, func_context, step_name, args, call_kwargs
+                    context,
+                    func_config,
+                    func_context,
+                    step_name,
+                    args,
+                    call_kwargs,
+                    handler_error,
                 )
             finally:
                 _current_context.reset(context_token)
@@ -522,11 +535,14 @@ async def run_durable_step(
     step_key: str,
     handler_name: str,
     input_value: Any,
-    execute: Callable[[str], Awaitable[T]],
+    execute: Callable[[str, Exception | None], Awaitable[T]],
     step_config: StepConfig | None = None,
     place: StepPlace | None = None,
 ) -> T:
     """Run one step through the journal-authoritative activation protocol.
+
+    ``execute`` takes the step's activation ID, and the error to raise in
+    place of running the user's code when the runtime says this attempt fails.
 
     ``place`` says which step this one is inside. A read such as the run's
     time has none.
@@ -712,7 +728,7 @@ async def run_durable_step(
                 raise old.__cause__ from None
         result, _receipt = await client.run(
             request,
-            lambda: execute(activation_cid),
+            lambda: execute(activation_cid, None),
             encode_output=serialize,
             decode_output=deserialize,
             latency_ms=lambda: int((time.monotonic() - started_at) * 1000),
@@ -727,6 +743,7 @@ async def run_durable_step(
             before_execute=before_execute,
             on_failure_replayed=on_failure_replayed,
             on_skipped=on_skipped,
+            execute_failing=lambda error: execute(activation_cid, error),
         )
         return result
 
