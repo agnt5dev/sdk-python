@@ -137,7 +137,10 @@ def sandbox_tools(sandbox: Optional["SandboxLike"] = None) -> List[Tool]:
     execute_code._runs_in_order = True
     write_file._runs_in_order = True
 
-    return [execute_code, write_file, read_file, list_files]
+    tools = [execute_code, write_file, read_file, list_files]
+    for sandbox_tool in tools:
+        sandbox_tool._sandbox = sandbox
+    return tools
 
 
 class _SandboxToolState:

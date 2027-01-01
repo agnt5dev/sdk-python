@@ -184,15 +184,16 @@ def _may_ask(tool: Any) -> bool:
 
 
 def _sandboxes(tool: Any) -> Set[int]:
-    """The sandboxes a call to ``tool`` brings, each closed when its agent ends."""
+    """The sandboxes a call to ``tool`` works in, besides its caller's: the one
+    the tool was made with, or those of the agents it runs and of their tools."""
 
-    if tool is None or tool.wrapped_agent is None:
+    if tool is None:
         return set()
-    return {
-        id(agent.sandbox)
-        for agent in _agents_under(tool.wrapped_agent)
-        if agent.sandbox is not None
-    }
+    boxes = [tool._sandbox]
+    if tool.wrapped_agent is not None:
+        for agent in _agents_under(tool.wrapped_agent):
+            boxes += [agent.sandbox, *(nested._sandbox for nested in agent.tools.values())]
+    return {id(box) for box in boxes if box is not None}
 
 
 def _can_overlap(call: Dict[str, Any], tool: Any, context: Any, ids: Counter) -> bool:
@@ -241,16 +242,27 @@ def group_tool_calls(
     groups: List[List[Tuple[int, Dict[str, Any]]]] = []
     # The sandboxes in use in the last group, or None if nothing may join it.
     in_use: Optional[Set[int]] = None
+    # Those its agents use. An agent can write in one, and closes its own when
+    # it ends. The tools that may join a group only read.
+    agents_use: Set[int] = set()
     for index, call in enumerate(calls):
         tool = tools.get(call["name"])
         sandboxes = _sandboxes(tool)
         together = _can_overlap(call, tool, context, ids)
-        if together and in_use is not None and not (in_use & sandboxes):
+        runs_agent = tool is not None and tool.wrapped_agent is not None
+        if (
+            together
+            and in_use is not None
+            and not (sandboxes & (in_use if runs_agent else agents_use))
+        ):
             groups[-1].append((index, call))
             in_use |= sandboxes
         else:
             groups.append([(index, call)])
-            in_use = sandboxes if together else None
+            in_use = set(sandboxes) if together else None
+            agents_use = set()
+        if runs_agent:
+            agents_use |= sandboxes
     return groups
 
 

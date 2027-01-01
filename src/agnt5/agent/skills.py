@@ -330,4 +330,5 @@ def make_load_skill_tool(skills: Dict[str, Skill], sandbox=None) -> "Tool":
     )
     # It writes these into the sandbox, where the calls after it may use them.
     tool._runs_in_order = any(_bundled_files(skill) for skill in skills.values())
+    tool._sandbox = sandbox
     return tool

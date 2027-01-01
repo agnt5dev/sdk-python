@@ -442,6 +442,10 @@ class Tool:
     # place instead: "write the file" then "run it" only works in that order.
     _runs_in_order: bool = False
 
+    # The sandbox the tool was made with, if it works in one of its own rather
+    # than in the calling agent's.
+    _sandbox: Optional[Any] = None
+
     def __init__(
         self,
         name: str,

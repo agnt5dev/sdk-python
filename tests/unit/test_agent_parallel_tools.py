@@ -11,6 +11,7 @@ from agnt5.activation import ActivationClient
 from agnt5.agent import AgentContext, handoff
 from agnt5.agent._tool_calls import group_tool_calls
 from agnt5.agent.events import ToolCallCompleted
+from agnt5.agent.skills import make_load_skill_tool
 from agnt5.exceptions import ConfigurationError
 from agnt5.lm import GenerateResponse, LanguageModel
 from agnt5.sandbox_tools import sandbox_tools
@@ -499,3 +500,42 @@ def test_a_limit_under_one_is_refused(limit):
 def test_a_limit_that_isnt_an_int_is_refused(limit):
     with pytest.raises(TypeError, match="max_parallel_tools must be an int"):
         Page().agent(limit)
+
+
+@pytest.mark.parametrize(
+    "build, expected",
+    [
+        # Reading doesn't disturb a sandbox, but the end of an agent closes it.
+        (
+            lambda box: [*sandbox_tools(box)[2:], _child("a", sandbox=box)],
+            [["sandbox_read_file", "sandbox_list_files"], ["ask_a"]],
+        ),
+        (
+            lambda box: [_child("a", sandbox=box), sandbox_tools(box)[2]],
+            [["ask_a"], ["sandbox_read_file"]],
+        ),
+        (
+            lambda box: [_child("a", sandbox=object()), sandbox_tools(box)[2]],
+            [["ask_a", "sandbox_read_file"]],
+        ),
+        # Each has a sandbox of its own, and tools that work in another.
+        (
+            lambda box: [_child(n, *sandbox_tools(box), sandbox=object()) for n in "ab"],
+            [["ask_a"], ["ask_b"]],
+        ),
+        (
+            lambda box: [
+                sandbox_tools(box)[2],
+                _child("a", _child("b", make_load_skill_tool({}, box)), sandbox=object()),
+            ],
+            [["sandbox_read_file"], ["ask_a"]],
+        ),
+    ],
+    ids=["read, then agent", "agent, then read", "another sandbox", "two agents", "nested skill"],
+)
+def test_tools_made_with_a_sandbox_share_it_with_child_agents(build, expected):
+    agent = _child("caller", *build(object()))
+    context = AgentContext(run_id="run", agent_name="caller")
+    calls = [{"id": name, "name": name, "arguments": "{}"} for name in agent.tools]
+    groups = group_tool_calls(calls, agent.tools, context)
+    assert [[call["name"] for _, call in group] for group in groups] == expected
