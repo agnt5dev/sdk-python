@@ -46,6 +46,8 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Union
 
 import httpx
 
+from ._state_adapter import StateLock
+
 # ============= Response Types =============
 
 
@@ -349,6 +351,8 @@ class Sandbox:
         self.auto_destroy = auto_destroy
         self._provider_sandbox: Optional[Any] = None
         self._provider_client: Optional[Any] = None
+        # An agent's tools run together, and several can find it not started.
+        self._provider_lock = StateLock()
         self._provider_options = {
             "template": template,
             "timeout_secs": timeout_secs,
@@ -385,7 +389,13 @@ class Sandbox:
         return self
 
     async def close(self) -> None:
-        """Close the HTTP client."""
+        """Close the HTTP client, and destroy a sandbox that a provider made."""
+        async with self._provider_lock:
+            await self._close_provider_sandbox()
+        if self._client is not None:
+            await self._client.aclose()
+
+    async def _close_provider_sandbox(self) -> None:
         if self._provider_sandbox is not None:
             sandbox_id = getattr(self._provider_sandbox, "sandbox_id", self.sandbox_id)
             if self.auto_destroy and self._provider_client is not None and sandbox_id:
@@ -401,15 +411,18 @@ class Sandbox:
             self._provider_sandbox = None
             self._provider_client = None
             self.sandbox_id = ""
-        if self._client is not None:
-            await self._client.aclose()
 
     async def _ensure_provider_sandbox(self) -> Optional[Any]:
         if self.provider is None:
             return None
         if self._provider_sandbox is not None:
             return self._provider_sandbox
+        async with self._provider_lock:
+            if self._provider_sandbox is None:
+                await self._create_provider_sandbox()
+            return self._provider_sandbox
 
+    async def _create_provider_sandbox(self) -> None:
         from .sandbox_providers import CreateSandboxOptions, load_providers_from_env
 
         providers = load_providers_from_env()
@@ -430,7 +443,6 @@ class Sandbox:
         self._provider_sandbox = await self._provider_client.create(opts)
         self.provider = provider_name
         self.sandbox_id = getattr(self._provider_sandbox, "sandbox_id", self.sandbox_id)
-        return self._provider_sandbox
 
     # ============= Tier 1: Core Operations =============
 

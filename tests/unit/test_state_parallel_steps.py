@@ -12,11 +12,14 @@ from datetime import datetime
 
 import pytest
 
-from agnt5 import step
+from agnt5 import Agent, step, tool
 from agnt5.exceptions import StateLoadError
+from agnt5.lm import GenerateResponse
 
+from .test_agent_parallel_tools import reply_with
 from .test_state_after_lost_worker import (
     Runtime,
+    Scripted,
     after_sleep,
     base,  # noqa: F401 - a fixture
     dies_once,
@@ -827,3 +830,36 @@ async def test_a_large_value_that_is_lost_stays_lost_beside_other_steps(base, jo
     runtime = SlowRuntime({"other": 0.01})
     await lose_worker(runtime, base, handler)
     assert output(await dispatch(runtime, base, handler), journal) == "lost"
+
+
+@pytest.mark.parametrize("how", ["question", "sleep", "lost worker"])
+async def test_tools_that_a_reply_runs_together_are_steps_side_by_side(base, journal, how):  # noqa: F811
+    replies = [
+        reply_with(("1", "search", {"query": "a"}), ("2", "search", {"query": "b"})),
+        GenerateResponse(text="done"),
+    ]
+    model = Scripted(*replies, *replies)  # Asked again on the next worker.
+
+    async def handler(ctx, moves):
+        await ctx.step("make", lambda: ctx.state.set("found", ["first"]), key="make")
+
+        @tool
+        async def search(tool_ctx, query: str) -> str:
+            """Search."""
+            await asyncio.sleep(0.01)
+            ctx.state.get("found").append(query)
+            return query
+
+        agent = Agent(
+            name="finder",
+            model=model,
+            instructions="Find.",
+            tools=[search],
+        )
+        await agent.run("Find", context=ctx)
+        await moves()
+        return sorted(ctx.state.get("found"))
+
+    # Nothing saved what they changed before the worker was lost.
+    wanted = ["first"] if how == "lost worker" else ["a", "b", "first"]
+    assert await moved(base, journal, handler, how) == wanted

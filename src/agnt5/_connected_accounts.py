@@ -19,6 +19,7 @@ from urllib.parse import quote, unquote
 
 import httpx
 
+from ._threads import run_in_thread
 from .exceptions import (
     BrokerRefusedError,
     BrokerTimeoutError,
@@ -321,7 +322,7 @@ async def run_plain_handler(func: Callable[..., Any], *args: Any, **kwargs: Any)
         running_tool.set(None)
         return func(*args, **kwargs)
 
-    return await asyncio.to_thread(call)
+    return await run_in_thread(call)
 
 
 def client_for(label: str, run_id: str) -> "BrokerClient":

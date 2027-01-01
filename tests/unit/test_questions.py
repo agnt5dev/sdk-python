@@ -905,3 +905,139 @@ async def test_an_old_serverless_run_goes_on(workflow, pause_index, asked):
     result = await run.finish()
     assert result == {"A": "one", "B": "two"}
     assert run.asked == asked
+
+
+class Turns(LanguageModel):
+    """Gives these calls, a list a turn, then ends with a text."""
+
+    def __init__(self, *turns, text="ok"):
+        self.turns, self.text = turns, text
+
+    async def generate(self, request):
+        messages = request.messages
+        latest = max(n for n, message in enumerate(messages) if message.content == "go")
+        results = sum(message.tool_call_id is not None for message in messages[latest:])
+        for turn, calls in enumerate(self.turns):
+            if not results:
+                return GenerateResponse(
+                    text="",
+                    tool_calls=[
+                        {"id": f"{turn}-{n}", "name": name, "arguments": json.dumps(arguments)}
+                        for n, (name, arguments) in enumerate(calls)
+                    ],
+                )
+            results -= len(calls)
+        return GenerateResponse(text=self.text)
+
+    async def stream(self, request):
+        raise NotImplementedError
+        yield  # pragma: no cover
+
+
+async def test_a_step_can_ask_after_its_agent_ran_a_child_alone_and_then_two_together():
+    call = ("ask_helper", {"message": "go"})
+
+    @tool(name="noop")
+    async def noop(ctx) -> str:
+        """Do nothing."""
+        return ""
+
+    async def workflow(context):
+        async def body():
+            helper = Agent(name="helper", model=Turns(), instructions="Help.", tools=[noop])
+            lead = Agent(
+                name="lead", model=Turns([call], [call, call]), instructions="Ask.", tools=[helper]
+            )
+            result = await lead.run("go", context=context)
+            assert result.output == "ok" and len(result.tool_calls) == 3
+            return await context.wait_for_user("A")
+
+        return await context.step("work", body)
+
+    assert await Run(workflow).finish() == "one"
+
+
+async def ask_elsewhere(context, question):
+    return await context.wait_for_user(question)
+
+
+def asking_together(ran, *questions, name="check"):
+    """A workflow whose agent calls one tool for each question in one reply."""
+
+    async def workflow(context):
+        @tool(name="check")
+        async def check(ctx, question: str) -> str:
+            """Look something up, then ask about it."""
+            ran.append(question)
+            return await context.wait_for_user(question)
+
+        @tool(name="check_elsewhere")
+        async def check_elsewhere(ctx, question: str) -> str:
+            """Look something up, then have a function ask about it."""
+            ran.append(question)
+            return await ask_elsewhere(context, question)
+
+        calls = [(name, {"question": question}) for question in questions]
+        tools = [check, check_elsewhere]
+        lead = Agent(name="lead", model=Turns(calls), instructions="Ask.", tools=tools)
+        await lead.run("go", context=context)
+        return "done"
+
+    return workflow
+
+
+async def test_tools_of_one_reply_that_ask_dont_ask_at_once():
+    ran = []
+    run = Run(asking_together(ran, "A", "B", "C"))
+    assert await run.finish() == "done"
+    assert run.asked == ["A", "B", "C"]
+    # Each runs up to its question, and again with the answer.
+    assert ran == ["A", "A", "B", "B", "C", "C"]
+
+
+async def test_a_tool_known_to_ask_only_once_it_has_asks_at_once_only_the_first_time():
+    ran = []
+    run = Run(asking_together(ran, "A", "B", "C", name="check_elsewhere"))
+    assert await run.finish() == "done"
+    assert run.asked == ["A", "B", "C"]
+    assert ran[:3] == ["A", "B", "C"], "nothing in its own code says that it asks"
+    assert ran[3:] == ["A", "B", "B", "C", "C"]
+
+
+async def test_child_agents_of_one_reply_whose_tools_ask_dont_ask_at_once():
+    ran = []
+
+    async def workflow(context):
+        def child(question):
+            @tool(name="check")
+            async def check(ctx) -> str:
+                """Look something up, then ask about it."""
+                ran.append(question)
+                return await context.wait_for_user(question)
+
+            return Agent(
+                name=f"child_{question}",
+                model=Turns([("check", {})]),
+                instructions="Ask.",
+                tools=[check],
+            )
+
+        calls = [(f"ask_child_{question}", {"message": "go"}) for question in "AB"]
+        lead = Agent(name="lead", model=Turns(calls), instructions="Ask.", tools=[*map(child, "AB")])
+        await lead.run("go", context=context)
+        return "done"
+
+    run = Run(workflow)
+    assert await run.finish() == "done"
+    assert run.asked == ["A", "B"]
+    assert ran == ["A", "A", "B", "B"]
+
+
+async def test_an_old_run_makes_the_calls_of_one_reply_one_at_a_time():
+    """Its answers are matched by position, which calls run together can change."""
+    ran = []
+    workflow = asking_together(ran, "A", "B")
+    run = Run(workflow)
+    run.saved_by_an_earlier_version("one")
+    assert await run.finish() == "done"
+    assert run.asked == ["B"]
