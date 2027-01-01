@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.21.0] - 2027-01-01
+
 ### Changed
 
 - **Model call spans no longer carry prompts, answers and tool definitions unless you opt in.** The spans keep the model, token counts, cost, duration and number of tools. Run events are unchanged, so Studio shows the same prompts and answers. To keep the content in your own traces, set `AGNT5_LLM_CAPTURE_CONTENT=true` or `AGNT5_CAPTURE_CONTENT_MODE=redacted` or `full`. Credential fields are then redacted and `Worker(span_payload_redactor=...)` runs, as on the other spans. `AGNT5_CAPTURE=off` now turns this content off too.

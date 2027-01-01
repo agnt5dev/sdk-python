@@ -104,7 +104,7 @@ dependencies = [
 
 [[package]]
 name = "agnt5-sdk-python"
-version = "0.20.1"
+version = "0.21.0"
 dependencies = [
  "agnt5-sdk-core",
  "anyhow",
