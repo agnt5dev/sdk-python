@@ -234,12 +234,17 @@ async def run_durable_sleep(
         return
 
     client = context._activation_client
+    step_state = context._workflow_entity._step_state
+    if step_state is not None:
+        step_state.waits()
     with client.track(context.run_id):
         decision = await client.begin(request)
         if decision.kind is ActivationDecisionKind.REPLAY:
             output = decision.replay_output
             decide(not noted and (not output or deserialize(output) != _NAMED_PAUSE_OUTPUT))
             _record_timer(context, timer_key, input_value, recorded_by_runtime=True)
+            if step_state is not None:
+                step_state.waited()
             return
         if decision.kind is not ActivationDecisionKind.EXECUTE:
             from .activation import _decision_error
@@ -258,6 +263,8 @@ async def run_durable_sleep(
                 usage=ActivationUsage(latency_ms=delay_ms),
             )
             _record_timer(context, timer_key, input_value, recorded_by_runtime=True)
+            if step_state is not None:
+                step_state.waited()
             return
 
     entity = context._workflow_entity

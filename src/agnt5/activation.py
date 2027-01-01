@@ -1751,7 +1751,7 @@ class ActivationClient:
                 ):
                     # Before the result or the error is given: the code that
                     # gets it reads the state the step left.
-                    changes.replay(decision.replay_evidence)
+                    changes.replay(decision.replay_evidence, decision.accepted_journal_offset)
                 if decision.kind is ActivationDecisionKind.REPLAY:
                     if decision.replay_output is None:
                         raise ActivationError(
@@ -1835,9 +1835,8 @@ class ActivationClient:
                         and failure.retryable
                         and receipt.status.upper() == "RETRY_READY"
                     ):
-                        with changes.waiting() if changes is not None else nullcontext():
-                            if retry_delay is not None:
-                                await retry_delay(decision.attempt)
+                        if retry_delay is not None:
+                            await retry_delay(decision.attempt)
                         continue
                     raise user_error
 
@@ -2181,10 +2180,8 @@ class ActivationClient:
                     ):
                         # The next attempt writes attempt + 1.
                         step_writes.record_retry(expected_id, attempt)
-                        waiting = spec.changes.waiting() if spec.changes else nullcontext()
-                        with waiting:
-                            if spec.retry_delay is not None:
-                                await spec.retry_delay(attempt)
+                        if spec.retry_delay is not None:
+                            await spec.retry_delay(attempt)
                         return _Retry()
                     raise outcome.error
                 completed = ActivationCompletionReceipt(

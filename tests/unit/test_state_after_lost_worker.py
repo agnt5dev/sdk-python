@@ -69,6 +69,13 @@ class Runtime:
         self.attempts = {}
         self.executed = []
         self._keys = {}
+        # Where the journal has each step's outcome.
+        self.ended_at = {}
+        self._written = 0
+
+    def append(self):
+        self._written += 1
+        return self._written
 
     async def begin(self, request):
         key = request.stable_key
@@ -83,7 +90,7 @@ class Runtime:
                 kind=ActivationDecisionKind.REPLAY,
                 activation_id=aid,
                 attempt=self.attempts[key],
-                accepted_journal_offset=1,
+                accepted_journal_offset=self.ended_at[key],
                 replay_output=output,
                 **returned,
             )
@@ -93,7 +100,7 @@ class Runtime:
                 kind=ActivationDecisionKind.UNKNOWN_OUTCOME,
                 activation_id=aid,
                 attempt=self.attempts[key],
-                accepted_journal_offset=1,
+                accepted_journal_offset=self.ended_at[key],
                 message=failure["error_code"],
                 error_code=failure["error_code"],
                 error_data=failure["error_data"],
@@ -105,7 +112,7 @@ class Runtime:
             kind=ActivationDecisionKind.EXECUTE,
             activation_id=aid,
             attempt=self.attempts[key],
-            accepted_journal_offset=1,
+            accepted_journal_offset=self.append(),
             fence_token=b"fence",
         )
 
@@ -120,20 +127,23 @@ class Runtime:
         key = self._keys[request["activation_id"]]
         self.completed[key] = (request["output"], request["evidence"])
         self.sent.extend(request["evidence"])
+        self.ended_at[key] = self.append()
         return ActivationCompletionReceipt(
             activation_id=request["activation_id"],
             attempt=request["attempt"],
-            accepted_journal_offset=2,
+            accepted_journal_offset=self.ended_at[key],
         )
 
     async def fail(self, **request):
         self.sent.extend(request["evidence"])
+        offset = self.append()
         if not request["retryable"]:
-            self.failed[self._keys[request["activation_id"]]] = request
+            key = self._keys[request["activation_id"]]
+            self.failed[key], self.ended_at[key] = request, offset
         return ActivationFailureReceipt(
             activation_id=request["activation_id"],
             attempt=request["attempt"],
-            accepted_journal_offset=2,
+            accepted_journal_offset=offset,
             status="RETRY_READY" if request["retryable"] else "FAILED",
         )
 
@@ -310,33 +320,55 @@ async def test_a_worker_lost_after_a_pause_keeps_what_changed_since(base, journa
     assert output(await dispatch(runtime, resumed, handler), journal) == ["paid", None]
 
 
-async def test_steps_side_by_side_leave_the_value_that_was_set_last(base, journal):
+async def test_what_steps_side_by_side_set_is_gone_with_their_worker(base, journal, caplog):
+    """State comes back for steps that run one at a time. A warning says which step it was."""
     ship = dies_once()
+    seen = []
 
     async def handler(ctx):
         second_set = asyncio.Event()
 
         async def first():
             ctx.state.set("winner", "first")
-            # Sets its value first and finishes last.
             await second_set.wait()
-            await asyncio.sleep(0.01)
 
         async def second():
             await asyncio.sleep(0)
             ctx.state.set("winner", "second")
             second_set.set()
 
+        await ctx.step("before", lambda: ctx.state.set("before", True))
         await ctx.parallel(
             ctx.step("first", first, key="first"), ctx.step("second", second, key="second")
         )
-        before = ctx.state.get("winner")
+        seen.append([ctx.state.get("winner"), ctx.state.get("before")])
         await ctx.step("ship", ship)
-        return [before, ctx.state.get("winner")]
+        return seen
 
     runtime = Runtime()
     await lose_worker(runtime, base, handler)
-    assert output(await dispatch(runtime, base, handler), journal) == ["second", "second"]
+    [warning] = [r.getMessage() for r in caplog.records if "isn't recorded" in r.getMessage()]
+    assert "first" in warning or "second" in warning
+    assert "winner" not in warning, "a key is the user's data"
+    # Nor the change before them, which would be half of what the run had.
+    left = [["second", True], [None, None]]
+    assert output(await dispatch(runtime, base, handler), journal) == left
+
+
+async def test_what_steps_side_by_side_set_stays_after_a_pause(base, journal):
+    async def handler(ctx):
+        async def vote(name):
+            await asyncio.sleep(0)
+            ctx.state.set("votes", [*ctx.state.get("votes", []), name])
+
+        await asyncio.gather(*(ctx.step(name, vote, name, key=name) for name in "ab"))
+        await ctx.wait_for_user("Go on?")
+        return sorted(ctx.state.get("votes"))
+
+    runtime = Runtime()
+    paused = await dispatch(runtime, base, handler)
+    finished, _ = await resume(runtime, base, paused, handler)
+    assert output(finished, journal) == ["a", "b"]
 
 
 # These two hold today. A fix must not break them.
@@ -446,6 +478,9 @@ def branch_that_pauses_first(ship_dies, change, start=None):
             ctx.state.set("k", start)
 
         async def a():
+            if order == "b first":
+                # B's step runs alone, so its change is recorded.
+                await asyncio.sleep(0.05)
             await ctx.step("a", ship_dies(ctx), key="a")
             await ctx.wait_for_user("Go on?")
 
@@ -479,7 +514,7 @@ async def run_branches(runtime, base, handler, order="a first"):
     # The pause knows nothing of B's change.
     [change] = [entry["at"] for item in runtime.completed_evidence("b") for entry in ats(item)]
     through = json.loads(paused.metadata["workflow_state_through"])
-    assert through["at"] > change and "lost" not in through and "too_large" not in through
+    assert list(through) == ["at"] and through["at"] > change
     handler.order = order
     return paused, await resume(runtime, base, paused, handler)
 
@@ -502,13 +537,14 @@ def a_that_dies_once(key=None, value="from a"):
     return make
 
 
-async def test_a_large_value_the_pause_never_had_is_not_read_as_none(base, journal):
+async def test_known_limit_a_large_value_the_pause_never_had_is_missing(base, journal):
+    """It counts as saved, and deleted before that. Without recorded changes it is missing too."""
     handler = branch_that_pauses_first(a_that_dies_once(), lambda ctx: ctx.state.set("doc", LARGE))
     handler.read = lambda ctx: ctx.state.get("doc")
     paused, (finished, _) = await run_branches(Runtime(), base, handler)
 
     assert "doc" not in json.loads(paused.metadata["workflow_state"])
-    assert failure(finished, journal) == ("StateLoadError", False)
+    assert output(finished, journal) is None
 
 
 async def test_a_large_value_the_pause_has_is_read_from_it(base, journal):
@@ -570,10 +606,7 @@ async def test_thousands_of_large_changes_still_pause(base, journal):
 
     runtime = Runtime()
     paused = await dispatch(runtime, base, handler)
-    through = paused.metadata["workflow_state_through"]
-    assert len(json.loads(through)["too_large"]) == 3000
-    # 17 bytes for each: 51 KB beside a record limit of 1 MiB.
-    assert len(through) < 3000 * 18 + 100
+    assert list(json.loads(paused.metadata["workflow_state_through"])) == ["at"]
     finished, _ = await resume(runtime, base, paused, handler)
     assert output(finished, journal) == len(LARGE)
 
@@ -1006,7 +1039,7 @@ async def test_a_sleep_keeps_what_it_saved_and_what_changes_after_it(base, journ
     runtime = Runtime()
     slept = await dispatch(runtime, base, handler)
     saved = json.loads(slept.worker_suspension.continuation)
-    assert len(saved["workflow_state_through"]["too_large"]) == 1
+    assert list(saved["workflow_state_through"]) == ["at"]
     resumed = after_sleep(base, slept, "sleep:wait")
     await lose_worker(runtime, resumed, handler)
     assert output(await dispatch(runtime, resumed, handler), journal) == [len(LARGE), "paid"]
@@ -1289,6 +1322,7 @@ async def test_steps_recorded_with_one_write_bring_their_changes(base, journal):
             recorded = write.completed
             assert recorded is not None and write.failed is None
             self.completed[request.stable_key] = (recorded.output, recorded.evidence)
+            self.ended_at[request.stable_key] = self.append()
             self.attempts[request.stable_key] = write.attempt
             return ActivationWriteResult(
                 outcome=ActivationWriteOutcome.WRITTEN,
@@ -1351,41 +1385,3 @@ async def test_a_step_the_runtime_had_recorded_keeps_that_records_changes(base, 
 
     fresh = {**base, "activation_writes_v1": "true", "activations_recorded": "none"}
     assert output(await dispatch(Decided(), fresh, handler), journal) == ["first", "first"]
-
-
-async def test_a_kept_value_is_the_same_on_a_third_worker(base, journal):
-    """Step B finished on a worker whose clock was ahead of the next one's."""
-    ship = dies_once()
-
-    class Slow(Runtime):
-        """Takes a moment to say what B recorded."""
-
-        async def begin(self, request):
-            decision = await super().begin(request)
-            if request.stable_key.endswith("b") and decision.replay_output is not None:
-                await asyncio.sleep(0.05)
-            return decision
-
-    async def handler(ctx):
-        async def a():
-            await asyncio.sleep(0.02)
-            ctx.state.set("k", "from a")
-            # Still running when the runtime says what B recorded.
-            await asyncio.sleep(0.1)
-
-        await asyncio.gather(
-            ctx.step("a", a, key="a"), ctx.step("b", lambda: ctx.state.set("k", "from b"), key="b")
-        )
-        second = ctx.state.get("k")
-        await ctx.step("ship", ship)
-        return [second, ctx.state.get("k")]
-
-    runtime = Slow()
-    ahead = b'{"cleared_at":null,"changes":[{"key":"k","at":%d,"value":"from b"}]}' % 2**52
-    runtime.completed["step:b:b"] = (
-        serialize(None),
-        (ActivationEvidence.inline("workflow_state_changes_v1", ahead),),
-    )
-    runtime.attempts["step:b:b"] = 1
-    await lose_worker(runtime, base, handler)
-    assert output(await dispatch(runtime, base, handler), journal) == ["from a", "from a"]

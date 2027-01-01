@@ -20,10 +20,6 @@ class PausedError(Exception):
 
 
 class HeldRun(Run):
-    def __init__(self, recovery):
-        self.recovery = recovery
-        super().__init__()
-
     def lose_worker(self):
         super().lose_worker()
         if not self.recovery:
@@ -35,6 +31,10 @@ class HeldRun(Run):
         else:
             self.saved = {"workflow_state": self.as_json()}
             self.lose_worker()
+
+    def waits(self):
+        if self.recovery:
+            super().waits()
 
     def as_json(self):
         import json
@@ -219,6 +219,7 @@ class Player:
             elif act[0] == "pause":
                 if self.pauses and act[1] not in self.answered:
                     self.answered.add(act[1])
+                    self.run.within(step, self.run.waits)
                     raise PausedError
             elif act[0] == "join":
                 for by, late in self.left_running:
@@ -309,8 +310,6 @@ def check_held_run(seed, limit=None):
 
 
 def check_program(program, seed, fails, losses, limit=None):
-    beside, late = program.beside, program.late
-
     def played(recovery, fails=fails, losses=losses, pauses=True):
         player = Player(program, HeldRun(recovery), seed, fails=fails, losses=losses, pauses=pauses)
         run = player.play()
@@ -331,26 +330,17 @@ def check_program(program, seed, fails, losses, limit=None):
     whole = kept(played(False, 0, 0, pauses=False)[0].state._state)
     with_it, without = kept(on), kept(off)
     missing = [entry for entry in without if entry in whole and entry not in with_it]
-    if beside and fails and sets_in_steps(program.acts):
-        # A step that gives the key a new value when it's tried again, and gets
-        # to a step inside it that had finished, goes back to what that one left.
-        missing = []
-    if late:
-        # Nothing says where the items of a value are that late work changed. So
-        # an item that the workflow holds isn't in the state any more.
-        missing = [entry for entry in missing if len(entry) < 3]
     assert not missing, "lost what it keeps without recorded changes"
     if not fails:
-        # A step that is tried again adds its entries again, in any case. And
-        # what the workflow edits after such late work can come back twice.
-        # So does one that asks a question, which starts again after the answer.
+        # A step that is tried again adds its entries again, in any case. So
+        # does one that asks a question, which starts again after the answer.
         again = added_again(program.acts)
         twice = [
             entry
             for entry, times in with_it.items()
             if times > 1 and without[entry] == 1 and entry[1] not in again
         ]
-        assert not twice or late, "added twice"
+        assert not twice, "added twice"
     return on, off
 
 
@@ -373,14 +363,6 @@ def added_again(acts, *, asks=False):
         elif asks and act[0] in ("add", "set"):
             found.add(act[2]["id"])
     return found
-
-
-def sets_in_steps(acts):
-    for act in acts:
-        inside = act[1] if act[0] == "beside" else act[2] if act[0] == "step" else ()
-        if any(one[0] in ("anew", "set") for one in inside) or sets_in_steps(inside):
-            return True
-    return False
 
 
 @pytest.mark.parametrize("seed", range(400))

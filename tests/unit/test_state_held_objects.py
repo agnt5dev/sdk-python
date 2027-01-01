@@ -333,7 +333,10 @@ async def test_a_large_text_that_a_step_set_takes_what_is_added_once(base, journ
     assert await after_answer(base, journal, handler) == 1
 
 
-async def test_a_list_that_late_work_edited_stays_held(base, journal):  # noqa: F811
+async def test_a_step_that_left_work_running_changes_no_list_that_is_set_again(base, journal):  # noqa: F811
+    """What that work did is in no record, so the step's own record isn't used either. The
+    workflow's value stays, as it does without recorded changes."""
+
     async def handler(ctx):
         notes = []
         ctx.state.set("notes", notes)
@@ -354,7 +357,8 @@ async def test_a_list_that_late_work_edited_stays_held(base, journal):  # noqa: 
         notes.append("answered")
         return ctx.state.get("notes")
 
-    assert await after_answer(base, journal, handler) == ["started", "checked", "answered"]
+    assert await after_answer(base, journal, handler) == ["answered"]
+    assert await after_answer(without_recovery(base), journal, handler) == ["answered"]
 
 
 async def test_a_copy_of_what_steps_side_by_side_edited_keeps_their_edits(base, journal):  # noqa: F811
@@ -467,8 +471,8 @@ async def test_the_saved_list_stays_held_with_what_no_step_recorded(base, journa
     assert await after_answer(base, journal, handler) == wanted
 
 
-async def test_a_list_set_again_takes_a_late_edit_in_place(base, journal):  # noqa: F811
-    """The outermost dict stays the one that the workflow holds."""
+async def test_nor_a_list_inside_a_dict_that_is_set_again(base, journal):  # noqa: F811
+    """The dict stays the one that the workflow holds."""
 
     async def handler(ctx):
         log = {"entries": []}
@@ -491,8 +495,9 @@ async def test_a_list_set_again_takes_a_late_edit_in_place(base, journal):  # no
         assert ctx.state.get("log") is log
         return log
 
-    wanted = {"entries": ["started", "checked"], "approved": True}
+    wanted = {"entries": [], "approved": True}
     assert await after_answer(base, journal, handler) == wanted
+    assert await after_answer(without_recovery(base), journal, handler) == wanted
 
 
 class Account:

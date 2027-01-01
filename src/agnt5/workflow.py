@@ -1740,6 +1740,8 @@ class WorkflowContext(Context):
 
             return _decode_user_response(response, input_type)
 
+        if self._workflow_entity._step_state is not None:
+            self._workflow_entity._step_state.waits()
         # Pausing releases the run lease and a person may take days to answer,
         # so let other steps finish first: under a released lease they never can.
         # This comes before the checkpoint below, so it holds what they changed,

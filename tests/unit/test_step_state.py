@@ -1,7 +1,7 @@
 """How recorded step changes become state again, without a run around them."""
 
 import json
-from itertools import permutations
+from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -61,12 +61,17 @@ def start():
         stop_using_log(token)
 
 
+# Where the journal has the outcomes of the steps that are skipped, one after the other.
+offsets = count(1)
+
+
 def reach(record, asked=lambda: None, name=""):
     payload = record if isinstance(record, bytes) else json.dumps(record).encode()
     changes = changes_of_step("run-1", name)
-    changes.asking()
-    asked()
-    changes.replay([ActivationEvidence.inline(STEP_CHANGES, payload)])
+    with changes.all_tries():
+        changes.asking()
+        asked()
+        changes.replay([ActivationEvidence.inline(STEP_CHANGES, payload)], next(offsets))
 
 
 def recorded(changes, room_used=0):
@@ -91,7 +96,7 @@ def check(entity, case):
 def test_shared_case(start, case):
     entity = start(case.get("saved"))
     running = case.get("running", ())
-    steps = {name: changes_of_step("run-1") for name in ("beside", "other", "around")}
+    steps = {name: changes_of_step("run-1") for name in ("beside", "around")}
     trying = {
         name: step.running()
         for name, step in steps.items()
@@ -117,11 +122,6 @@ def test_shared_case(start, case):
         trying.pop(name).__exit__(None, None, None)
         _running_step.set(outer)
 
-    def while_asked():
-        make("asking")
-        if case.get("other_finished"):
-            end("other")
-
     for step in trying.values():
         step.__enter__()
         # They run at once: none is inside another.
@@ -131,24 +131,14 @@ def test_shared_case(start, case):
     for number, record in enumerate(case["records"]):
         reach(
             record,
-            asked=while_asked if number == 0 else lambda: None,
-            name=case["steps"][number] if "steps" in case else "",
+            asked=lambda first=number == 0: make("asking") if first else None,
         )
     _running_step.set(None)
-    ran = [name for name in ("beside", "other") if name in trying or case.get(f"{name}_finished")]
     for name in list(trying):
         end(name)
     check(entity, case)
     if "through" in case:
         assert entity._step_state.through() == case["through"]
-    if case.get("next_worker"):
-        own = [record for name in ran for record in recorded(steps[name])]
-        assert len(own) == len(ran)
-        for records in permutations([*case["records"], *own]):
-            entity = start(case.get("saved"))
-            for record in records:
-                reach(record)
-            check(entity, case)
 
 
 def containers(value):
@@ -239,8 +229,9 @@ def test_shared_edit(start, case):
     check_held(case["after"], entity.state.get("rows"), was)
 
 
-def test_a_finished_inner_steps_value_stays_when_a_clear_before_it_is_kept(start):
-    """The step around it still runs, and records the inner step's value too."""
+@pytest.mark.parametrize("order", ["skipped first", "skipped last"])
+def test_what_a_step_that_still_runs_did_while_the_runtime_was_asked_stays(start, order):
+    """Another step that is only skipped was open beside it, so it isn't recorded."""
     record = {"cleared_at": None, "changes": [{"key": "k", "at": 1 << 52, "value": "recorded"}]}
     entity = start()
     outer = changes_of_step("run-1")
@@ -259,11 +250,11 @@ def test_a_finished_inner_steps_value_stays_when_a_clear_before_it_is_kept(start
         _running_step.set(outer)
     assert entity.state.to_dict() == {"a": "inner"}
     [own] = recorded(outer)
-    for records in permutations([record, own]):
-        entity = start()
-        for each in records:
-            reach(each)
-        assert entity.state.to_dict() == {"a": "inner"}
+    assert own == {"not_recorded": True, "at": own["at"]}
+    entity = start()
+    for each in [record, own] if order == "skipped first" else [own, record]:
+        reach(each)
+    assert entity.state.to_dict() == {}
 
 
 def test_a_steps_last_change_to_each_key_is_recorded(start):
@@ -444,8 +435,8 @@ def test_edits_of_the_dict_that_to_dict_gives_are_changes(start):
     assert found == {"a": 2, "b": [1, 2], "new": 3, "gone": "deleted"}
 
 
-def test_an_edit_side_by_side_is_only_in_the_record_of_the_step_that_set_the_value(start):
-    """B edits A's list. Workflow code could have made that edit as well."""
+def test_steps_side_by_side_say_that_their_changes_arent_recorded(start):
+    """Also the one that only edits the other's list. Workflow code could have done that."""
     entity = start()
     a, b = changes_of_step("run-1"), changes_of_step("run-1")
     with a.running():
@@ -455,9 +446,9 @@ def test_an_edit_side_by_side_is_only_in_the_record_of_the_step_that_set_the_val
         with b.running():
             entity.state.get("rows").append("b")
         rows.append("a")
-    [from_a] = recorded(a)[0]["changes"]
-    assert from_a["value"] == ["b", "a"]
-    assert recorded(b) == []
+    for step in (a, b):
+        [record] = recorded(step)
+        assert record == {"not_recorded": True, "at": record["at"]}
 
 
 def test_a_failed_try_stays_in_the_record(start):
@@ -540,8 +531,7 @@ def test_the_largest_values_are_left_out_first(start):
         "big": True,
         "bigger": False,
     }
-    at = record["changes"][2]["at"]
-    assert entity._step_state.through()["too_large"] == [at]
+    assert entity._step_state.through() == {"at": record["changes"][2]["at"]}
 
 
 def test_other_evidence_counts_toward_the_limit(start):
@@ -585,10 +575,7 @@ def test_too_many_keys_leave_only_when_it_was(start):
             entity.state.delete(f"key-{number}")
     [record] = recorded(changes)
     assert list(record) == ["all_too_large_at"]
-    assert entity._step_state.through() == {
-        "at": record["all_too_large_at"],
-        "too_large": [record["all_too_large_at"]],
-    }
+    assert entity._step_state.through() == {"at": record["all_too_large_at"]}
 
 
 def test_the_step_that_ran_here_keeps_a_value_too_large_to_record(start):

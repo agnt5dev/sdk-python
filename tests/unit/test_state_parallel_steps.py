@@ -288,11 +288,13 @@ async def test_a_step_that_sets_a_copy_beside_others_undoes_nothing(  # noqa: F8
 
 
 @pytest.mark.parametrize("answers", ANSWERS)
-async def test_what_a_step_sets_beside_others_comes_back_if_no_list_was_there(  # noqa: F811
+async def test_what_a_step_sets_beside_others_replaces_nothing_the_workflow_sets(  # noqa: F811
     base,  # noqa: F811
     journal,  # noqa: F811
     answers,
 ):
+    """No record says it. Only the key that the workflow doesn't set again has it, from the pause."""
+
     async def handler(ctx, moves):
         ctx.state.set("unread", "old")
         ctx.state.set("status", "new")
@@ -311,9 +313,10 @@ async def test_what_a_step_sets_beside_others_comes_back_if_no_list_was_there(  
         await moves()
         return [ctx.state.get(key) for key in ("unread", "found", "status", "plan")]
 
-    wanted = [["of the step"], ["first"], "checked", "old"]
-    assert await moved(base, journal, handler, "lost worker", answers) == wanted
-    assert await moved(base, journal, handler, "question", answers) == wanted
+    for how, found in (("question", ["first"]), ("lost worker", None)):
+        wanted = ["old", found, "new", ["old"]]
+        assert await moved(base, journal, handler, how, answers) == wanted
+        assert await moved(without_recovery(base), journal, handler, how, answers) == wanted
 
 
 async def test_a_step_around_steps_side_by_side_keeps_what_they_edited(base, journal):  # noqa: F811
@@ -502,7 +505,9 @@ async def test_a_value_built_from_the_saved_one_keeps_what_that_has(  # noqa: F8
     answers,
     how,
 ):
-    """The workflow fills in defaults at its start, on each worker."""
+    """The workflow fills in defaults at its start, on each worker. Without a pause
+    that saved the edits side by side, it goes on with only those, as it does without
+    recorded changes."""
 
     async def handler(ctx, moves):
         ctx.state.set("doc", {"items": [], **(ctx.state.get("doc") or {})})
@@ -531,28 +536,23 @@ async def test_a_value_built_from_the_saved_one_keeps_what_that_has(  # noqa: F8
         await moves()
         return sorted(ctx.state.get("doc")["items"])
 
-    if how == "lost worker":
-        if first != "sets what is large":
-            # Nothing saved the later edits, and without recorded changes not the first either.
-            assert await moved(base, journal, handler, how, answers) == ["first"]
-        return
-    assert await moved(without_recovery(base), journal, handler, how, answers) == [
-        "a",
-        "b",
-        "first",
-    ]
-    assert await moved(base, journal, handler, how, answers) == ["a", "b", "first"]
+    wanted = [] if how == "lost worker" else ["a", "b", "first"]
+    assert await moved(without_recovery(base), journal, handler, how, answers) == wanted
+    assert await moved(base, journal, handler, how, answers) == wanted
 
 
 @pytest.mark.parametrize("answers", ANSWERS)
 @pytest.mark.parametrize("clears", ["itself", "in a step", "in a step, then is tried again"])
+@pytest.mark.parametrize("beside", [False, True])
 async def test_what_a_step_sets_after_a_clear_is_recorded_with_it(  # noqa: F811
     base,  # noqa: F811
     journal,  # noqa: F811
+    beside,
     clears,
     answers,
 ):
-    """The record has the clear, so without the value the key would be gone."""
+    """The record has the clear, so without the value the key would be gone. Beside
+    another step it has neither."""
     tries = []
 
     async def handler(ctx, moves):
@@ -575,14 +575,15 @@ async def test_what_a_step_sets_after_a_clear_is_recorded_with_it(  # noqa: F811
             await asyncio.sleep(0.03)
             return "done"
 
-        await asyncio.gather(
-            ctx.step(replaces),
-            ctx.step("other", other, key="other"),
-        )
+        steps = [ctx.step(replaces)]
+        if beside:
+            steps.append(ctx.step("other", other, key="other"))
+        await asyncio.gather(*steps)
         await moves()
         return ctx.state.get("rows")
 
-    assert await moved(base, journal, handler, "lost worker", answers) == ["second"]
+    wanted = ["old"] if beside else ["second"]
+    assert await moved(base, journal, handler, "lost worker", answers) == wanted
 
 
 @pytest.mark.parametrize("how", ["question", "sleep"])
@@ -728,8 +729,8 @@ async def test_a_step_changes_a_dict_of_the_whole_state_that_was_handed_out_befo
 
     wanted = 2 if act == "set" else None
     if how == "lost worker":
-        # Side by side, no record says which code changed it, and nothing saved it.
-        wanted = value if beside else wanted
+        # Side by side, no record says what changed, and nothing saved it.
+        wanted = None if beside else wanted
     else:
         assert await moved(without_recovery(base), journal, handler, how) == wanted
     assert await moved(base, journal, handler, how) == wanted
@@ -858,8 +859,9 @@ async def test_tools_that_a_reply_runs_together_are_steps_side_by_side(base, jou
         )
         await agent.run("Find", context=ctx)
         await moves()
-        return sorted(ctx.state.get("found"))
+        return sorted(ctx.state.get("found") or [])
 
-    # Nothing saved what they changed before the worker was lost.
-    wanted = ["first"] if how == "lost worker" else ["a", "b", "first"]
+    # Nothing saved what they changed before the worker was lost. What the step before them did
+    # goes with it, as it does without recorded changes.
+    wanted = [] if how == "lost worker" else ["a", "b", "first"]
     assert await moved(base, journal, handler, how) == wanted

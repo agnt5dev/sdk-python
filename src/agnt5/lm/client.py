@@ -834,22 +834,22 @@ class LMClient(LanguageModel):
         if changes is not None:
             changes.begins()
 
-        def settled() -> None:
+        def settled(ended_at: int = 0) -> None:
             frame.close()
             if changes is not None:
-                changes.ends()
+                changes.ends(ended_at)
 
         try:
             if changes is not None:
                 changes.asking()
             decision = await activation_client.begin(activation_request)
             if changes is not None and decision.kind is ActivationDecisionKind.UNKNOWN_OUTCOME:
-                changes.replay(decision.replay_evidence)
+                changes.replay(decision.replay_evidence, decision.accepted_journal_offset)
         except BaseException:
             settled()
             raise
         if decision.kind is not ActivationDecisionKind.EXECUTE:
-            settled()
+            settled(decision.accepted_journal_offset)
         if decision.kind is ActivationDecisionKind.REPLAY:
             if decision.replay_output is None:
                 from ..exceptions import ActivationError, ActivationErrorCode
@@ -901,7 +901,7 @@ class LMClient(LanguageModel):
                 # content was read. The code that reads the stream has just run
                 # again, and what it changed came before them.
                 changes.asking()
-                changes.replay(decision.replay_evidence)
+                changes.replay(decision.replay_evidence, decision.accepted_journal_offset)
             yield completed_event
             return
         if decision.kind is not ActivationDecisionKind.EXECUTE:

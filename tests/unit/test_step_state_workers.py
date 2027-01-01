@@ -7,7 +7,6 @@ the finished steps, so it has to read the same values from those.
 
 import json
 import random
-from itertools import permutations
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -27,7 +26,7 @@ from agnt5.workflow import WorkflowEntity, WorkflowState
 LOST = "lost"
 
 SHARED = json.loads((Path(__file__).parent.parent / "fixtures" / "step_state_v1.json").read_text())
-SCRIPTS, RUNS = SHARED["scripts"], SHARED["runs"]
+RUNS = SHARED["runs"]
 
 
 @pytest.fixture(autouse=True)
@@ -47,10 +46,16 @@ def clock(monkeypatch):
 class Run:
     """A run's records, and the worker that it is on now."""
 
-    def __init__(self):
+    def __init__(self, recovery=True):
+        #: Without it, the run does what it does on a runtime that hands nothing back.
+        self.recovery = recovery
         self.records = {}
+        # Where the runtime wrote each outcome, one after the other.
+        self.ended_at = {}
         self.inside = {}
         self.saved = {}
+        #: Whether any worker got to a step that changed the state, but didn't record how.
+        self.reached_markers = False
         self.lose_worker()
 
     def lose_worker(self):
@@ -63,6 +68,15 @@ class Run:
         )
         self.running = {}
         self.ended = {}
+        #: Whether this worker did.
+        self.reached_marker = False
+
+    def waits(self):
+        """A question or sleep is open from here on."""
+        self.entity._step_state.waits()
+
+    def waited(self):
+        self.entity._step_state.waited()
 
     def pause(self):
         """Save the state, as a question does. The next worker starts with it."""
@@ -117,8 +131,6 @@ class Run:
 
     def try_again(self, step):
         self.end_try(step)
-        with self.running[step][0].waiting():
-            pass
         self.begin_try(step)
 
     def finish(self, step, returned=True):
@@ -128,6 +140,7 @@ class Run:
         self.records[step] = [
             item.payload for item in changes.recorded_with(()) if item.evidence_type == STEP_CHANGES
         ]
+        self.ended_at[step] = len(self.ended_at) + 1
         if returned:
             changes.ends()
 
@@ -136,10 +149,23 @@ class Run:
         if step not in self.running:
             self.call(step, inside)
         changes, _ = self.running.pop(step)
-        changes.replay(
-            ActivationEvidence.inline(STEP_CHANGES, record) for record in self.records[step]
-        )
+        if self.recovery:
+            changes.replay(
+                [ActivationEvidence.inline(STEP_CHANGES, record) for record in self.records[step]],
+                self.ended_at.get(step, 0),
+            )
+        if self.has_marker(step):
+            self.reached_marker = self.reached_markers = True
         changes.ends()
+
+    def has_marker(self, step):
+        """Whether ``step`` recorded only that it changed the state, after what the last pause
+        saved."""
+        through = json.loads(self.saved.get(THROUGH, "{}"))
+        return any(
+            record.get("not_recorded") and record["at"] > through.get("not_recorded_at", 0)
+            for record in map(json.loads, self.records[step])
+        )
 
     def next_worker(self, order):
         """What the run reads after another worker skipped its steps."""
@@ -159,29 +185,6 @@ class Run:
             if change["at"] > max(cleared, latest.get(change["key"], change)["at"] - 1):
                 latest[change["key"]] = change
         return {key: c["value"] for key, c in latest.items() if not c.get("deleted")}
-
-
-@pytest.mark.parametrize("script", SCRIPTS, ids=[script["name"] for script in SCRIPTS])
-def test_shared_script(script):
-    run = Run()
-    for act in script["acts"]:
-        step = act.get("step")
-        if act["do"] == "set":
-            run.within(step, lambda act=act: run.state.set(act["key"], act["value"]))
-        elif act["do"] == "clear":
-            run.within(step, lambda: run.state.clear())
-        elif act["do"] in ("start", "reach"):
-            getattr(run, act["do"])(step, act.get("inside"))
-        elif act["do"] == "lose_worker":
-            run.lose_worker()
-        else:
-            {"finish": run.finish, "try_again": run.try_again}[act["do"]](step)
-    assert not run.running
-    assert run.state.to_dict() == script["values"]
-    assert run.by_the_records() == script["values"]
-    for order in permutations(run.finished()):
-        run.next_worker(order)
-        assert run.state.to_dict() == script["values"]
 
 
 def spelled_out(value, held=None):
@@ -211,13 +214,18 @@ def test_shared_run(case):
         run.lose_worker()
     for step, record in case.get("records", {}).items():
         run.records[step] = [json.dumps(record).encode()]
+        run.ended_at[step] = len(run.ended_at) + 1
         run.inside[step] = None
     held = {}
     for act in case["acts"]:
-        do, step = act["do"], act.get("step")
+        do, step, key = act["do"], act.get("step"), act.get("key")
         if do == "set":
             value = held[act["held"]] if "held" in act else spelled_out(act["value"], held)
             run.within(step, lambda act=act, value=value: run.state.set(act["key"], value))
+        elif do in ("clear", "delete"):
+            run.within(step, run.state.clear if do == "clear" else lambda: run.state.delete(key))
+        elif do == "expect":
+            assert run.read(key) == act["value"]
         elif do == "get":
             value = run.within(step, lambda act=act: run.state.get(act["key"]))
             for part in act.get("path", ()):
@@ -234,9 +242,7 @@ def test_shared_run(case):
         elif do == "pause":
             run.pause()
             through = json.loads(run.saved[THROUGH])
-            assert sorted(through.get("late", {})) == sorted(act["late"])
-            if "unless_set" in act:
-                assert sorted(through.get("late_unless_set", {})) == sorted(act["unless_set"])
+            assert ("not_recorded_at" in through) == act.get("not_recorded", False)
             held = {}
         elif do == "lose_worker":
             run.saved = {}
@@ -244,10 +250,14 @@ def test_shared_run(case):
             held = {}
         elif do in ("call", "start", "reach"):
             getattr(run, do)(step, act.get("inside"))
+        elif do in ("wait", "waited"):
+            run.within(step, run.waits if do == "wait" else run.waited)
         elif do == "finish":
             run.finish(step)
+            records = [json.loads(record) for record in run.records[step]]
+            not_recorded = any(record.get("not_recorded") for record in records)
+            assert not_recorded == act.get("not_recorded", False)
             if "changes" in act:
-                records = [json.loads(record) for record in run.records[step]]
                 changes = [change for record in records for change in record["changes"]]
                 for change in changes:
                     del change["at"]
@@ -344,22 +354,30 @@ def all_run_once(steps, state):
     return state
 
 
-def check_random_run(seed, limit=None):
+def check_random_run(seed, *, beside=None, limit=None):
     """``limit`` is how much a step can record. None is more than any here."""
     rng = random.Random(seed)
     names = iter(range(1_000_000))
-    beside = rng.randint(1, 3)
+    beside = beside or rng.randint(2, 3)
     # Steps beside each other that share no key have one right answer too.
     share = beside == 1 or rng.random() < 0.7
     keys = [["a", "b", "c"] if share else [f"{n}a", f"{n}b"] for n in range(beside)]
     steps = [random_step(rng, names, keys[n], depth=2, clears=share) for n in range(beside)]
-    run = Run()
     # After a pause, a value that was too large reads as what the state saved
     # there holds, which can be a later one. So those runs only lose workers.
     fails, losses = rng.choice([0, 0.3, 0.5]), rng.randint(0, 3)
-    play(run, steps, rng, fails=fails, losses=losses, pauses=limit is None)
+    pauses = limit is None and rng.random() < 0.7
+    schedule = rng.random()
+
+    def played_to_its_end(recovery):
+        run = Run(recovery)
+        play(run, steps, random.Random(schedule), fails=fails, losses=losses, pauses=pauses)
+        return run
+
     every_key = sorted({key for some in keys for key in some})
-    left = {key: run.read(key) for key in every_key}
+
+    def reads(run):
+        return {key: run.read(key) for key in every_key}
 
     def same(read, wanted):
         """A value that was too large may be lost, but it's never another one."""
@@ -368,27 +386,97 @@ def check_random_run(seed, limit=None):
             for key in every_key
         )
 
-    if beside == 1 or not share:
-        assert same(left, all_run_once(steps, {})), "not what the steps set"
+    run = played_to_its_end(recovery=True)
+    left = reads(run)
+    if beside == 1:
+        assert not any(run.has_marker(step) for step in run.records), "it ran alone"
+    without = reads(played_to_its_end(recovery=False))
+    right = all_run_once(steps, {})
+    if run.reached_marker and not pauses:
+        assert same(left, without), "it has half of the changes"
+    elif not share and (run.reached_markers or "not_recorded_at" in run.saved.get(THROUGH, "")):
+        for key in every_key:
+            one_of = (right.get(key, "nothing"), without[key], *([LOST] if limit else []))
+            assert left[key] in one_of, "neither"
+    elif beside == 1 or not share:
+        assert same(left, right), "not what the steps set"
+
     order = run.finished()
     rng.shuffle(order)
-    if limit is None:
+    if any(run.has_marker(step) for step in order):
+        left = json.loads(run.saved.get("workflow_state", "{}"))
+    elif limit is None and "not_recorded_at" not in run.saved.get(THROUGH, ""):
         by_the_records = {key: run.by_the_records().get(key, "nothing") for key in every_key}
         assert by_the_records == left, "the records say otherwise"
     run.next_worker(order)
-    assert same({key: run.read(key) for key in every_key}, left), "the next worker reads otherwise"
+    assert same(reads(run), left), "the next worker reads otherwise"
 
 
 @pytest.mark.parametrize("seed", range(300))
-def test_the_next_worker_reads_what_this_one_left(seed):
+def test_the_next_worker_reads_what_steps_that_ran_alone_left(seed):
+    check_random_run(seed, beside=1)
+
+
+@pytest.mark.parametrize("seed", range(300))
+def test_the_next_worker_reads_all_or_nothing_of_what_steps_side_by_side_left(seed):
+    """Nothing is what the last pause saved."""
     check_random_run(seed)
 
 
+@pytest.mark.parametrize("beside", [1, None], ids=["alone", "side by side"])
 @pytest.mark.parametrize("seed", range(300))
-def test_a_value_that_was_too_large_is_never_another_one(monkeypatch, seed):
+def test_a_value_that_was_too_large_is_never_another_one(monkeypatch, seed, beside):
     limit = [120, 300, 700][seed % 3]
     monkeypatch.setattr(_step_state, "_EVIDENCE_LIMIT", limit)
-    check_random_run(seed, limit)
+    check_random_run(seed, beside=beside, limit=limit)
+
+
+def test_steps_around_which_another_is_tried_again_stay_unrecorded_until_it_ends():
+    """What they changed is in no record yet when a pause saves the state."""
+    run = Run()
+    run.start("around")
+    run.start("first", "around")
+    run.start("second", "around")
+    run.within("first", lambda: run.state.set("votes", 1))
+    run.within("second", lambda: run.state.set("votes", 2))
+    run.finish("first")
+    run.finish("second")
+    run.try_again("around")
+    run.pause()
+    assert "not_recorded_at" in json.loads(run.saved[THROUGH])
+
+
+@pytest.mark.parametrize("unknown", ["first", "second"])
+def test_a_key_that_other_code_changed_stays_when_the_order_of_the_steps_is_unknown(unknown):
+    """A runtime can leave out where it wrote how a step ended."""
+    run = Run()
+    for step, value in (("first", 1), ("second", 2)):
+        run.start(step)
+        run.within(step, lambda value=value: run.state.set("count", value))
+        run.within(step, lambda step=step: run.state.set(step, "done"))
+        run.finish(step)
+    del run.ended_at[unknown]
+    run.lose_worker()
+    run.state.set("count", 0)
+    run.reach("first")
+    assert run.read("count") == 1, "nothing ended before it, so the change can only be older"
+    run.state.set("count", 10)
+    run.reach("second")
+    assert run.read("count") == 10
+    assert run.read("second") == "done"
+
+
+def test_a_key_that_other_code_changed_is_replaced_when_the_order_is_known():
+    run = Run()
+    for step, value in (("first", 1), ("second", 2)):
+        run.start(step)
+        run.within(step, lambda value=value: run.state.set("count", value))
+        run.finish(step)
+    run.lose_worker()
+    run.reach("first")
+    run.state.set("count", 10)
+    run.reach("second")
+    assert run.read("count") == 2
 
 
 @pytest.mark.parametrize(

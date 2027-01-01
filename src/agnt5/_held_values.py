@@ -166,6 +166,12 @@ class Before:
             cant_compare(error)
             return True
 
+    def put_back(self) -> None:
+        """Make every container hold again what it did."""
+        for _, found, inside in self._was.values():
+            if inside is not None and not _has(found, inside):
+                _put_back(found, inside)
+
     def _had_container(self, path: Path) -> bool:
         """Whether there was one at ``path``. True when that isn't known."""
         value = self.value
