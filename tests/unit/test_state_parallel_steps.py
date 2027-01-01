@@ -13,6 +13,7 @@ from datetime import datetime
 import pytest
 
 from agnt5 import step
+from agnt5.exceptions import StateLoadError
 
 from .test_state_after_lost_worker import (
     Runtime,
@@ -609,3 +610,220 @@ async def test_a_copy_stays_saved_when_a_step_that_edited_the_old_list_ends_late
     wanted = ["first", "a", "b"]
     assert await moved(without_recovery(base), journal, handler, how, answers) == wanted
     assert await moved(base, journal, handler, how, answers) == wanted
+
+
+@pytest.mark.parametrize("answers", ANSWERS)
+@pytest.mark.parametrize("lost", [False, True], ids=["answered", "answered, then lost"])
+@pytest.mark.parametrize("other", ["ends", "still runs"])
+@pytest.mark.parametrize("change", ["edit", "copy", "edit, and the one that asks copies"])
+async def test_a_question_inside_a_step_keeps_what_steps_beside_it_changed(  # noqa: F811
+    base,  # noqa: F811
+    journal,  # noqa: F811
+    change,
+    other,
+    lost,
+    answers,
+):
+    """The pause is saved while the step that asks is still open."""
+    ship = dies_once() if lost else lambda: None
+
+    async def handler(ctx):
+        await ctx.step("make", lambda: ctx.state.set("rows", ["first"]), key="make")
+
+        async def changes():
+            await asyncio.sleep(0.005)
+            if change == "copy":
+                ctx.state.set("rows", [*ctx.state.get("rows"), "a"])
+            else:
+                ctx.state.get("rows").append("a")
+
+        async def asks():
+            await asyncio.sleep(0.03)
+            if "copies" in change:
+                ctx.state.set("rows", [*ctx.state.get("rows"), "b"])
+            await ctx.wait_for_user("Go?")
+
+        async def waits():
+            await asyncio.sleep(0.06 if other == "still runs" else 0.001)
+
+        await asyncio.gather(
+            ctx.step("fetch-a", changes, key="fetch-a"),
+            ctx.step("fetch-b", asks, key="fetch-b"),
+            ctx.step("fetch-c", waits, key="fetch-c"),
+        )
+        await ctx.step("ship", ship, key="ship")
+        return ctx.state.get("rows")
+
+    async def played(metadata):
+        runtime = SlowRuntime(ANSWERS[answers])
+        journal.clear()
+        paused = await dispatch(runtime, metadata, handler)
+        resumed = {**metadata, **paused.metadata, "user_response": "yes"}
+        if lost:
+            await lose_worker(runtime, resumed, handler)
+        return output(await dispatch(runtime, resumed, handler), journal)
+
+    # The step that asked runs again from its start, so it adds its own again,
+    # which nothing saved before the worker was lost.
+    own = ["b"] * (1 if lost else 2) if "copies" in change else []
+    if not lost:
+        assert await played(without_recovery(base)) == ["first", "a", *own]
+    assert await played(base) == ["first", "a", *own]
+
+
+@pytest.mark.parametrize("how", ["question", "sleep"])
+async def test_an_edit_stays_when_the_workflow_copied_it_while_steps_ran(base, journal, how):  # noqa: F811
+    async def handler(ctx, moves):
+        await ctx.step("make", lambda: ctx.state.set("rows", ["first"]), key="make")
+
+        async def one(name, seconds):
+            async def add():
+                await asyncio.sleep(seconds)
+                if name == "a":
+                    ctx.state.get("rows").append(name)
+
+            await ctx.step(name, add, key=name)
+            ctx.state.set("rows", [*ctx.state.get("rows"), f"{name} done"])
+
+        await asyncio.gather(one("a", 0.01), one("b", 0.03))
+        await moves()
+        return ctx.state.get("rows")
+
+    assert "a" in (await moved(without_recovery(base), journal, handler, how))
+    assert "a" in (await moved(base, journal, handler, how))
+
+
+@pytest.mark.parametrize("value", [1, ["x"]], ids=["number", "list"])
+@pytest.mark.parametrize("how", ["question", "sleep", "lost worker"])
+@pytest.mark.parametrize("act", ["set", "delete"])
+@pytest.mark.parametrize("beside", [False, True])
+async def test_a_step_changes_a_dict_of_the_whole_state_that_was_handed_out_before(  # noqa: F811
+    base,  # noqa: F811
+    journal,  # noqa: F811
+    beside,
+    act,
+    how,
+    value,
+):
+    async def handler(ctx, moves):
+        whole = ctx.state.to_dict()
+        await ctx.step("one", lambda: ctx.state.set("n", value), key="one")
+
+        async def two():
+            if act == "set":
+                whole["n"] = 2
+            else:
+                del whole["n"]
+            await asyncio.sleep(0.005)
+
+        steps = [ctx.step("two", two, key="two")]
+        if beside:
+            steps.append(ctx.step("other", lambda: asyncio.sleep(0.01), key="other"))
+        await asyncio.gather(*steps)
+        await moves()
+        return ctx.state.get("n")
+
+    wanted = 2 if act == "set" else None
+    if how == "lost worker":
+        # Side by side, no record says which code changed it, and nothing saved it.
+        wanted = value if beside else wanted
+    else:
+        assert await moved(without_recovery(base), journal, handler, how) == wanted
+    assert await moved(base, journal, handler, how) == wanted
+
+
+@pytest.mark.parametrize("how", ["question", "sleep", "lost worker"])
+async def test_what_the_workflow_counts_in_such_a_dict_beside_steps_isnt_counted_twice(  # noqa: F811
+    base,  # noqa: F811
+    journal,  # noqa: F811
+    how,
+):
+    async def handler(ctx, moves):
+        ctx.state.set("done", 0)
+        whole = ctx.state.to_dict()
+
+        async def one(name, seconds):
+            await ctx.step(name, lambda: asyncio.sleep(seconds), key=name)
+            whole["done"] += 1
+
+        await asyncio.gather(one("a", 0.01), one("b", 0.02), one("c", 0.03))
+        await moves()
+        return ctx.state.get("done")
+
+    assert await moved(base, journal, handler, how) == 3
+
+
+class SlowToRecord(Runtime):
+    """It takes a while to answer that it has a step's record."""
+
+    async def complete(self, **request):
+        await asyncio.sleep(0.04)
+        return await super().complete(**request)
+
+
+@pytest.mark.parametrize("how", ["question", "sleep"])
+@pytest.mark.parametrize("seconds", [0, 0.01, 0.06], ids=["at once", "before the answer", "after"])
+@pytest.mark.parametrize("act", ["set", "edit"])
+async def test_late_work_that_ends_while_the_record_is_on_its_way_stays(  # noqa: F811
+    base,  # noqa: F811
+    journal,  # noqa: F811
+    act,
+    seconds,
+    how,
+):
+    async def handler(ctx):
+        left = []
+
+        async def late():
+            await asyncio.sleep(seconds)
+            if act == "set":
+                ctx.state.set("log", ["checked"])
+            else:
+                ctx.state.get("log").append("checked")
+
+        async def streams():
+            ctx.state.set("log", ["streaming"])
+            left.append(asyncio.create_task(late()))
+
+        await ctx.step("streams", streams, key="streams")
+        if left:
+            await left[0]
+        if how == "sleep":
+            await ctx.sleep(1, name="wait")
+        else:
+            await ctx.wait_for_user("Go?")
+        return ctx.state.get("log")
+
+    runtime = SlowToRecord()
+    paused = await dispatch(runtime, base, handler)
+    if how == "sleep":
+        finished = await dispatch(runtime, after_sleep(base, paused, "sleep:wait"), handler)
+    else:
+        finished, _ = await resume(runtime, base, paused, handler)
+    wanted = ["checked"] if act == "set" else ["streaming", "checked"]
+    assert output(finished, journal) == wanted
+
+
+async def test_a_large_value_that_is_lost_stays_lost_beside_other_steps(base, journal):  # noqa: F811
+    """Reading it has to fail, and not find nothing."""
+    ship = dies_once()
+
+    async def handler(ctx):
+        ctx.state.set("doc", {"text": "x" * 70_000, "rows": []})
+
+        async def edits():
+            await asyncio.sleep(0.03)  # So that the step inside runs alone.
+            await ctx.step("inner", lambda: ctx.state.get("doc")["rows"].append("a"), key="inner")
+            await ctx.step("ship", ship, key="ship")
+
+        await asyncio.gather(
+            ctx.step("other", lambda: None, key="other"), ctx.step("edits", edits, key="edits")
+        )
+        try:
+            return ctx.state.get("doc")
+        except StateLoadError:
+            return "lost"
+
+    runtime = SlowRuntime({"other": 0.01})
+    await lose_worker(runtime, base, handler)
+    assert output(await dispatch(runtime, base, handler), journal) == "lost"

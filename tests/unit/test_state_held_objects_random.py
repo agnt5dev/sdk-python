@@ -135,8 +135,13 @@ class Program:
             return ("step", f"s{next(self.numbers)}", list(acts))
         acts = []
         for _ in range(self.rng.randint(1, 4)):
-            if depth and self.rng.random() < 0.35:
+            kind = self.rng.random()
+            if depth and kind < 0.35:
                 acts.append(self.step(depth - 1))
+            elif depth and self.beside and kind < 0.45:
+                acts.append(("beside", [self.step(depth - 1) for _ in range(2)]))
+            elif kind > 0.93:
+                acts.append(("pause", next(self.numbers)))
             else:
                 acts.append(self.edit(in_step=True))
         return ("step", f"s{next(self.numbers)}", acts)
@@ -151,10 +156,10 @@ def items_of(value):
 
 
 class Player:
-    def __init__(self, program, run, seed, *, fails, losses):
+    def __init__(self, program, run, seed, *, fails, losses, pauses=True):
         self.program, self.run = program, run
         self.rng = random.Random(seed)
-        self.fails, self.losses = fails, losses
+        self.fails, self.losses, self.pauses = fails, losses, pauses
         self.answered = set()
         self.tries = Counter()
 
@@ -186,11 +191,21 @@ class Player:
                 branches = [self.step(one, step, held) for one in act[1]]
                 for branch in branches:
                     next(branch)  # All are called before any of them goes on.
+                asked = None
                 while branches:
                     branch = self.rng.choice(branches)
-                    if next(branch, "ended") == "ended":
+                    try:
+                        ended = next(branch, "ended") == "ended"
+                    except PausedError as error:
+                        # The others still run, or go on to their end first.
+                        if self.rng.random() < 0.5:
+                            raise
+                        asked, ended = error, True
+                    if ended:
                         branches.remove(branch)
                     yield
+                if asked:
+                    raise asked
             elif act[0] == "each":
                 left = [(self.step(one, step, held), entry) for one, entry in act[2]]
                 for branch, _ in left:
@@ -202,7 +217,7 @@ class Player:
                         self.run.within(step, lambda e=entry: self.act(("add", act[1], e, 1), held))
                     yield
             elif act[0] == "pause":
-                if act[1] not in self.answered:
+                if self.pauses and act[1] not in self.answered:
                     self.answered.add(act[1])
                     raise PausedError
             elif act[0] == "join":
@@ -295,26 +310,25 @@ def check_held_run(seed, limit=None):
 
 def check_program(program, seed, fails, losses, limit=None):
     beside, late = program.beside, program.late
-    pauses = any(act[0] == "pause" for act in program.acts)
 
-    def played(recovery, fails=fails, losses=losses):
-        run = HeldRun(recovery)
-        return Player(program, run, seed, fails=fails, losses=losses).play()
+    def played(recovery, fails=fails, losses=losses, pauses=True):
+        player = Player(program, HeldRun(recovery), seed, fails=fails, losses=losses, pauses=pauses)
+        run = player.play()
+        return run, bool(player.answered)
 
-    off = played(False).state._state
+    run, paused = played(False)
+    off = run.state._state
     try:
-        run = played(True)
+        run, _ = played(True)
         run.state.to_dict()
     except StateLoadError:
         assert limit is not None and (losses or fails), "a value was lost for no reason"
         return
     on = run.state._state
-    if not fails and not losses and not pauses:
+    if not fails and not losses and not paused:
         assert on == off, "recording alone changed the state"
         return
-    acts, program.acts = program.acts, [act for act in program.acts if act[0] != "pause"]
-    whole = kept(played(False, 0, 0).state._state)
-    program.acts = acts
+    whole = kept(played(False, 0, 0, pauses=False)[0].state._state)
     with_it, without = kept(on), kept(off)
     missing = [entry for entry in without if entry in whole and entry not in with_it]
     if beside and fails and sets_in_steps(program.acts):
@@ -329,9 +343,36 @@ def check_program(program, seed, fails, losses, limit=None):
     if not fails:
         # A step that is tried again adds its entries again, in any case. And
         # what the workflow edits after such late work can come back twice.
-        twice = [entry for entry, times in with_it.items() if times > 1 and without[entry] == 1]
+        # So does one that asks a question, which starts again after the answer.
+        again = added_again(program.acts)
+        twice = [
+            entry
+            for entry, times in with_it.items()
+            if times > 1 and without[entry] == 1 and entry[1] not in again
+        ]
         assert not twice or late, "added twice"
     return on, off
+
+
+def added_again(acts, *, asks=False):
+    """The entries that steps add which are open at a pause inside one of them."""
+    found = set()
+    for act in acts:
+        if act[0] == "step":
+            inside = asks or "'pause'" in repr(act[2])
+            found |= added_again(act[2], asks=inside)
+        elif act[0] == "beside":
+            inside = asks or "'pause'" in repr(act[1])
+            found |= added_again(act[1], asks=inside)
+        elif act[0] == "each":
+            inside = asks or "'pause'" in repr(act[2])
+            found |= added_again([step for step, _ in act[2]], asks=inside)
+            if inside:
+                # The workflow's own, which it adds again too.
+                found |= {entry["id"] for _, entry in act[2]}
+        elif asks and act[0] in ("add", "set"):
+            found.add(act[2]["id"])
+    return found
 
 
 def sets_in_steps(acts):
