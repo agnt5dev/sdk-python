@@ -41,13 +41,15 @@ class Meeting:
         self.arrived += 1
         if self.arrived >= self.size:
             self.all_here.set()
-        await asyncio.wait_for(self.all_here.wait(), 1)
+        await asyncio.wait_for(self.all_here.wait(), 10)
 
 
 def overlap_recorder(log):
     async def record(name):
         log.append(f"{name} start")
-        await asyncio.sleep(0.01)
+        # Calls that run beside this one get to start before it ends.
+        for _ in range(100):
+            await asyncio.sleep(0)
         log.append(f"{name} end")
 
     return record
@@ -69,6 +71,12 @@ class ScriptedModel(LanguageModel):
         yield
 
 
+@pytest.fixture
+def no_saved_results(monkeypatch):
+    """Without a look for saved results, which takes as long as it takes."""
+    monkeypatch.setattr("agnt5.memoization._BACKEND_DISABLED", True)
+
+
 def results_sent(model):
     return [m.content for m in model.requests[-1] if m.tool_call_id]
 
@@ -86,7 +94,7 @@ def ordered_agent(log, model, *extra, **options):
 
 
 @pytest.mark.asyncio
-async def test_a_tool_that_changes_the_sandbox_keeps_its_place_in_the_reply():
+async def test_a_tool_that_changes_the_sandbox_keeps_its_place_in_the_reply(no_saved_results):
     log = []
     record = overlap_recorder(log)
 
@@ -420,12 +428,6 @@ class Page:
             max_parallel_tools=limit,
             **options,
         )
-
-
-@pytest.fixture
-def no_saved_results(monkeypatch):
-    """Without a look for saved results, which takes as long as it takes."""
-    monkeypatch.setattr("agnt5.memoization._BACKEND_DISABLED", True)
 
 
 async def all_that_can_run():

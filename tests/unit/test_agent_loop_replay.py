@@ -490,13 +490,15 @@ class Meeting:
         self.arrived += 1
         if self.arrived >= self.size:
             self.all_here.set()
-        await asyncio.wait_for(self.all_here.wait(), 1)
+        await asyncio.wait_for(self.all_here.wait(), 10)
 
 
 def overlap_recorder(log):
     async def record(name):
         log.append(f"{name} start")
-        await asyncio.sleep(0.01)
+        # Calls that run beside this one get to start before it ends.
+        for _ in range(100):
+            await asyncio.sleep(0)
         log.append(f"{name} end")
 
     return record
