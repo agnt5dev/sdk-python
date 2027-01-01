@@ -39,9 +39,9 @@ dependencies = [
 
 [[package]]
 name = "agnt5-sdk-core"
-version = "0.7.5"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db0b5f8c5c045621f491a12f91379e3b57ca9b6fe38480fca29fd29210b6f603"
+checksum = "baa31af7ec5cc94628d857c21e07f286e99e6ced5218f8e3114fd7c44ccd1a65"
 dependencies = [
  "agnt5-eval-scorers",
  "anyhow",
@@ -86,6 +86,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-tungstenite",
+ "tonic 0.13.1",
  "tonic 0.14.6",
  "tonic-prost",
  "tonic-prost-build",

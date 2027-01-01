@@ -128,10 +128,10 @@ class SpanPayloadPolicy:
             and content_capture_mode() != "metadata-only"
         )
 
-    def capture(self, value: Any) -> tuple[str, bool] | None:
+    def redact(self, value: Any) -> str | None:
+        """The JSON text of what may be recorded of ``value``, of any length."""
         if not self.enabled():
             return None
-        limit = _span_byte_limit()
         try:
             copied = _copy_payload(value)
             if self._redactor is not None:
@@ -143,15 +143,25 @@ class SpanPayloadPolicy:
                 if copied is None:
                     return None
                 copied = _copy_payload(copied)
-            data = json.dumps(copied, ensure_ascii=False, allow_nan=False).encode("utf-8")
-            if len(data) <= limit:
-                return data.decode("utf-8"), False
-            marker = b"...[truncated]"[:limit]
-            preview = data[: limit - len(marker)].decode("utf-8", errors="ignore")
-            return preview + marker.decode("ascii"), True
+            return json.dumps(copied, ensure_ascii=False, allow_nan=False)
         except Exception:
             # Capture errors must not leak exception text or affect execution.
             return None
+
+    def capture(self, value: Any) -> tuple[str, bool] | None:
+        limit = _span_byte_limit()
+        text = self.redact(value)
+        if text is None:
+            return None
+        try:
+            data = text.encode("utf-8")
+        except UnicodeEncodeError:
+            return None
+        if len(data) <= limit:
+            return text, False
+        marker = b"...[truncated]"[:limit]
+        preview = data[: limit - len(marker)].decode("utf-8", errors="ignore")
+        return preview + marker.decode("ascii"), True
 
     def attributes(self, direction: str, value: Any) -> dict[str, str]:
         captured = self.capture(value)
@@ -161,3 +171,14 @@ class SpanPayloadPolicy:
 def span_payload_policy(context: Any) -> SpanPayloadPolicy:
     """The policy a run's context carries, or the default one."""
     return getattr(context, "_span_payload_policy", None) or SpanPayloadPolicy()
+
+
+def model_span_redactor() -> Callable[[str], str | None]:
+    """What rewrites the prompt, answer and tool definitions in a model call's span.
+
+    The native layer calls this as each model call starts, so the call gets the
+    redaction of the run that makes it.
+    """
+    from .context import get_current_context
+
+    return span_payload_policy(get_current_context()).redact

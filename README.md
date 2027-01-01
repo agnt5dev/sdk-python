@@ -277,9 +277,22 @@ the payload without logging its contents. Nested workflows, agents and tools
 inherit this policy.
 Hooks must be fast and must not log sensitive values.
 
+Model call spans follow the same settings. Opted in, they record the system
+prompt, messages, answer and tool definitions as `gen_ai.*` attributes, after the
+same credential redaction and hook. The hook gets each of them as a list. A
+streamed call's span has no answer.
+
 `AGNT5_CAPTURE=off` disables these span payloads even with an explicit mode.
 `AGNT5_SPAN_ATTRIBUTE_VALUE_MAX_BYTES` caps each UTF-8 attribute, including its
 truncation marker (default 8192). Zero, negative, or invalid limits omit capture.
+In a model call span each message is cut at 10,000 bytes instead, and the answer
+isn't cut.
+
+Two limits hold for all of these spans. A list keeps its first 128 items, so a
+model call with more messages than that records the oldest ones. And a text that
+starts with `[`, `{` or `"` but isn't JSON, such as `[INST] hello`, is recorded as
+`[unparseable payload omitted]`, because its credentials can't be told apart.
+
 Invalid content modes also omit capture. The legacy
 `AGNT5_LLM_CAPTURE_CONTENT=true/on/1/yes` still opts in when no explicit mode is
 set; `false/off/0/no` disables it. Python third-party integrations now also
@@ -288,8 +301,7 @@ on their former default must opt in explicitly.
 
 This policy does not change handler arguments, results, durable checkpoints,
 replay bytes, chat reply credentials, user-authored logs, or exception attributes.
-It does not govern model call spans, which still record prompts and answers
-unless you set `AGNT5_LLM_CAPTURE_CONTENT=false`, or other SDKs.
+It does not govern other SDKs.
 Removing credentials from gateway-produced run input needs a separate producer
 and secret-resolution contract; redacting spans does not remove stored run input.
 

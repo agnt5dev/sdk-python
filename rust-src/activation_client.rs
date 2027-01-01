@@ -418,6 +418,7 @@ fn decision_to_python(decision: ActivationDecision) -> PyResult<PyActivationDeci
         ActivationDecision::UnknownOutcome {
             activation_id,
             receipt,
+            ..
         } => {
             // A refusal such as `run_cost_cap` carries its numbers here, so
             // Python can raise an error that names them. A failure the work
@@ -1307,6 +1308,7 @@ mod tests {
                 }),
                 accepted_journal_offset: 9,
             },
+            evidence: Vec::new(),
         };
 
         let converted = decision_to_python(decision).expect("UNKNOWN_OUTCOME decision");
@@ -1325,6 +1327,7 @@ mod tests {
                 error_data: None,
                 accepted_journal_offset: 9,
             },
+            evidence: Vec::new(),
         };
 
         let converted = decision_to_python(decision).expect("UNKNOWN_OUTCOME decision");
@@ -1431,6 +1434,7 @@ mod tests {
                 }),
                 accepted_journal_offset: 9,
             },
+            evidence: Vec::new(),
         })
         .expect("UNKNOWN_OUTCOME decision");
         assert_eq!(decision.kind, "UNKNOWN_OUTCOME");
