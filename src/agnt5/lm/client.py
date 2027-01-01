@@ -1037,6 +1037,8 @@ class LMClient(LanguageModel):
                 try:
                     # The callback can change the workflow's state, and doesn't
                     # run again once the call is recorded.
+                    if changes is not None:
+                        changes.follows_its_reader()
                     with changes.running() if changes is not None else nullcontext():
                         terminal_response = _keep_billed_usage(
                             await hook.after(terminal_response), billed_usage

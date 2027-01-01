@@ -646,3 +646,67 @@ def test_a_step_tried_again_finds_what_it_does_without_recovery(seed):
     ]
     without_recovery = run_tried_program(program, tries, recovery=False)
     assert run_tried_program(program, tries) >= without_recovery & run_tried_program(program, [])
+
+
+def run_beside_workflow_code(parts, recovery=True):
+    """Parts of a workflow, one after the other. In "beside", workflow code adds its entry between
+    a step's call and the step's own code. A "sleep" pauses the run, and the next worker starts at
+    the top."""
+    run = Run(recovery)
+
+    def add(step, how, key, name):
+        value = run.within(step, lambda: run.state.get(key))
+        if how == "edit" and value is not None:
+            value[name] = 1
+        else:
+            run.within(step, lambda: run.state.set(key, {**(value or {}), name: 1}))
+
+    def go(slept):
+        for n, (kind, key, *hows) in enumerate(parts):
+            name = f"s{n}"
+            if kind == "sleep":
+                if n > slept:
+                    run.waits()
+                    run.pause()
+                    return n
+                continue
+            if kind == "code":
+                add(None, hows[0], key, f"w{n}")
+                continue
+            run.state.get(key)
+            run.call(name)
+            if kind == "beside":
+                add(None, hows[1], key, f"w{n}")
+            if name in run.records:
+                run.reach(name)
+                continue
+            run.start(name)
+            if kind == "new":
+                run.within(name, lambda key=key: run.state.set(key, {}))
+            else:
+                add(name, hows[0], key, name)
+            run.finish(name)
+        return None
+
+    slept = -1
+    while slept is not None:
+        slept = go(slept)
+    return {(key, name) for key, value in run.state._state.items() for name in value}
+
+
+@pytest.mark.parametrize("seed", range(300))
+def test_what_workflow_code_changes_before_a_called_step_runs_stays_after_a_pause(seed):
+    """And so does what the step changed: the run has all that it has without recovery."""
+    rng = random.Random(seed)
+    parts = [
+        (
+            rng.choice(["new", "code", "step", "beside", "beside", "sleep"]),
+            rng.choice("pq"),
+            rng.choice(["edit", "copy"]),
+            rng.choice(["edit", "copy"]),
+        )
+        for _ in range(rng.randint(2, 6))
+    ]
+    once = run_beside_workflow_code([part for part in parts if part[0] != "sleep"])
+    without_recovery = run_beside_workflow_code(parts, recovery=False)
+    assert run_beside_workflow_code(parts) >= without_recovery & once

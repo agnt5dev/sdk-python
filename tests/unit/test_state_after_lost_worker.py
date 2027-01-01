@@ -371,6 +371,33 @@ async def test_what_steps_side_by_side_set_stays_after_a_pause(base, journal):
     assert output(finished, journal) == ["a", "b"]
 
 
+async def test_what_the_workflow_edits_before_a_called_steps_code_stays_after_a_pause(
+    base, journal
+):
+    async def handler(ctx):
+        await ctx.step("setup", lambda: ctx.state.set("doc", {}))
+        doc = ctx.state.get("doc")
+
+        async def note():
+            doc["noted"] = True
+
+        charge = ctx.step("charge", lambda: ctx.state.get("doc").update(charged=True))
+        await asyncio.gather(charge, note())
+        await ctx.wait_for_user("Go on?")
+        return ctx.state.get("doc")
+
+    class Answers(Runtime):
+        async def begin(self, request):
+            # The other branch goes on until the runtime answers.
+            await asyncio.sleep(0)
+            return await super().begin(request)
+
+    runtime = Answers()
+    paused = await dispatch(runtime, base, handler)
+    finished, _ = await resume(runtime, base, paused, handler)
+    assert output(finished, journal) == {"noted": True, "charged": True}
+
+
 # These two hold today. A fix must not break them.
 
 
@@ -1479,7 +1506,9 @@ async def test_without_recovery_a_child_agents_kept_result_is_used(
     assert checkpoints
     runtime.completed = {key: kept for key, kept in runtime.completed.items() if "child" not in key}
     assert output(await dispatch(runtime, base, handler), journal) is None
-    assert not [key for key in runtime.executed if runtime.executed.count(key) > 1 and "child:" in key]
+    assert not [
+        key for key in runtime.executed if runtime.executed.count(key) > 1 and "child:" in key
+    ]
 
 
 @pytest.mark.parametrize("beside", ["model", "child", "tool"])

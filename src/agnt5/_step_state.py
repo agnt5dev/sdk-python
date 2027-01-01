@@ -28,6 +28,8 @@ Known limits:
   that edit there when the run gets to a marker.
 - What workflow code edits while the one step that uses the same value runs is
   there twice on another worker: the step recorded it, and the code runs again.
+  After a pause one of the two changes can be missing. Only what that code
+  changes before the step's own code starts is noticed.
 - Workflow code that copies every level of a saved value, or a value with only
   text and numbers in it, and sets that again after a pause can lose what was
   changed later than the last recorded change. See ``_is_made_of_the_saved``.
@@ -359,6 +361,9 @@ class StepStateLog:
         # when that can't be told, and what the last one left.
         self._own: dict[Any, Before | None] = {}
         self._left: dict[Any, Before] = {}
+        # The same, once a recorded change gave the key another object, as the
+        # first one was then. Code that holds it can go on to edit it.
+        self._own_then: dict[Any, Before] = {}
         # What was recorded by then isn't brought back: a later change is in no
         # record, and half of what the run had can be worse than nothing.
         self._not_before = self._saved.not_recorded_at
@@ -617,10 +622,12 @@ class StepStateLog:
         self._all_lost = self._all_lost and self._saved.all_lost
         for key in list(self._own):
             own, as_recorded = self._own.pop(key), self._as_recorded(key)
+            own_then = self._own_then.pop(key, None)
             self._left.pop(key, None)
             if own is None or not as_recorded:
                 continue
-            own.put_back()
+            if own_then is None or own_then.unchanged():
+                own.put_back()
             if own.value is _UNKNOWN:
                 self._put(key, _UNKNOWN)
                 continue
@@ -713,8 +720,12 @@ class StepStateLog:
         self._held.setdefault(key, before)
 
     def _compared(self) -> list[dict[Any, Before]]:
-        """All that is compared with the state once a step's code ends."""
-        return [self._called[step] for step in self._running]
+        """All that is compared with the state once a step's code starts or ends."""
+        return [
+            held
+            for step, held in self._called.items()
+            if step in self._running or not step._started
+        ]
 
     def _as_now(self, key: Any, value: Any) -> Before:
         known = self._held.get(key)
@@ -730,6 +741,9 @@ class StepStateLog:
     def _starts(self, step: StepChanges) -> None:
         """The code of ``step`` starts."""
         held = self._called[step]
+        if not step._started:
+            step._note_changed_first(held)
+            held.clear()
         for key in list(self._held):
             if json_kind(self._values.get(key)) is not None:
                 held[key] = self._as_now(key, self._values[key])
@@ -850,6 +864,9 @@ class StepStateLog:
         try:
             return self._apply_changed(key, change, held)
         finally:
+            own = self._own[key]
+            if own is not None and own.value is held is not self._values.get(key):
+                self._own_then[key] = _before(held)
             self._left[key] = _before(self._values.get(key, _MISSING))
 
     def _apply_changed(self, key: Any, change: _Change, held: Any) -> bool:
@@ -1105,6 +1122,11 @@ class StepChanges:
         self._whole: dict[Any, Any] | None = None
         # Whether the run had changes in no record when it was called.
         self._after_gap = False
+        # When it was called, whether its code ran since, and the keys that the
+        # code around it changed in between.
+        self._called_at: int | None = None
+        self._started = False
+        self._changed_first: set[Any] = set()
         # How many of the run's unrecorded changes its record has, once its last try ended.
         self._records_around = 0
         self._asked_at = 0
@@ -1130,6 +1152,13 @@ class StepChanges:
                 if json_kind(value) is not None:
                     log._as_now(key, value)
             self._asked_at = log._seq
+            if self._called_at is None:
+                self._called_at = log._seq
+
+    def follows_its_reader(self) -> None:
+        """Its code starts once other code has read its stream, on every worker. So
+        what that code changed since the call comes before it everywhere."""
+        self._called_at = None
 
     def begins(self) -> None:
         """It is called."""
@@ -1186,6 +1215,31 @@ class StepChanges:
             self._first[key] = known
         elif seen:
             self._first[key] = self._log._as_now(key, value)
+
+    def _note_changed_first(self, before: dict[Any, Before]) -> None:
+        """Its code starts. Note what the code around it changed since the call.
+
+        Another worker makes that change after the call too, and then leaves the
+        key alone. So if the step changes the same key, its record couldn't bring
+        that back, and it counts as not alone. ``before`` has the lists and dicts
+        that were handed out since the call."""
+        self._started = True
+        log, called_at = self._log, self._called_at
+        if called_at is None:
+            return
+        around = self._enclosing()
+        for key in {*log._set_seq, *log._held}:
+            value = log._values.get(key, _MISSING)
+            if key in log._held and json_kind(value) is not None:
+                log._as_now(key, value)
+            by = log._last_set_by(key)
+            was = before.get(key)
+            if (
+                (log._set_seq.get(key, 0) > called_at and (by is None or by.step in around))
+                or log._edit_seq.get(key, 0) > called_at
+                or (was is not None and was.value is value and not was.unchanged())
+            ):
+                self._changed_first.add(key)
 
     def _may_only_edit(self, key: Any) -> bool:
         return not self._replaced_all and key not in self._replaced
@@ -1615,9 +1669,9 @@ class StepChanges:
                 self._first.setdefault(key, held_before)
 
     def _overtaken(self) -> bool:
-        """Whether code that runs again changed a key after the step did. It is
-        then not clear that it does so again after the step: a skipped step
-        takes no time."""
+        """Whether code that runs again changed a key after the step did, or
+        between its call and its start. It is then not clear that it does so
+        again after the step, or before it: a skipped step takes no time."""
         log = self._log
         enclosing = self._enclosing()
 
@@ -1628,6 +1682,10 @@ class StepChanges:
             return by is None or by.step in enclosing
 
         every = self._latest.every
+        if self._changed_first and (
+            every or not self._changed_first.isdisjoint(self._latest.by_key)
+        ):
+            return True
         return any(after(key, change.seq) for key, change in self._latest.by_key.items()) or (
             every is not None and any(after(key, every.seq) for key in [*log._set_seq, None])
         )

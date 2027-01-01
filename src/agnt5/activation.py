@@ -1731,6 +1731,8 @@ class ActivationClient:
             while True:
                 if ran is None and pending is None and self._writes_apply(step_writes, request):
                     assert step_writes is not None
+                    if changes is not None:
+                        changes.asking()
                     written = await self._run_written(request, spec, step_writes)
                     if isinstance(written, _Finished):
                         return written.result, written.receipt

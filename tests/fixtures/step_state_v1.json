@@ -2575,6 +2575,92 @@
         {"do": "reach", "step": "outer"}
       ],
       "values": {"rows": ["r1"], "doc": {"c": 1}}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "the workflow edits an object between a step's call and its code, and the step edits it too, before a pause",
+      "acts": [
+        {"do": "start", "step": "setup"},
+        {"do": "set", "key": "doc", "value": {}, "step": "setup"},
+        {"do": "finish", "step": "setup"},
+        {"do": "get", "key": "doc", "as": "doc"},
+        {"do": "call", "step": "c"},
+        {"do": "put", "in": "doc", "at": "x", "value": 1},
+        {"do": "start", "step": "c"},
+        {"do": "get", "key": "doc", "as": "same", "step": "c"},
+        {"do": "put", "in": "same", "at": "c", "value": 1},
+        {"do": "finish", "step": "c", "not_recorded": true},
+        {"do": "wait"},
+        {"do": "pause", "not_recorded": true},
+        {"do": "reach", "step": "setup"},
+        {"do": "get", "key": "doc", "as": "doc"},
+        {"do": "call", "step": "c"},
+        {"do": "put", "in": "doc", "at": "x", "value": 1},
+        {"do": "reach", "step": "c"}
+      ],
+      "values": {"doc": {"x": 1, "c": 1}}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "the same without a step before them, and the step sets a copy",
+      "acts": [
+        {"do": "call", "step": "c"},
+        {"do": "set", "key": "doc", "value": {"x": 1}},
+        {"do": "start", "step": "c"},
+        {"do": "set", "key": "doc", "value": {"x": 1, "c": 1}, "step": "c"},
+        {"do": "finish", "step": "c", "not_recorded": true},
+        {"do": "wait"},
+        {"do": "pause", "not_recorded": true},
+        {"do": "call", "step": "c"},
+        {"do": "get", "key": "doc", "as": "doc"},
+        {"do": "put", "in": "doc", "at": "x", "value": 1},
+        {"do": "reach", "step": "c"}
+      ],
+      "values": {"doc": {"x": 1, "c": 1}}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "the workflow edits the object it set before a recorded change gave the key another one, and a marker keeps that edit",
+      "acts": [
+        {"do": "set", "key": "doc", "value": {"results": []}},
+        {"do": "get", "key": "doc", "as": "first"},
+        {"do": "start", "step": "load"},
+        {"do": "set", "key": "doc", "value": {"results": [], "loaded": true}, "step": "load"},
+        {"do": "finish", "step": "load"},
+        {"do": "put", "in": "first", "at": "t", "value": 1},
+        {"do": "get", "key": "doc", "as": "results", "path": ["results"]},
+        {"do": "start", "step": "s1"},
+        {"do": "start", "step": "s2"},
+        {"do": "finish", "step": "s1"},
+        {"do": "append", "in": "results", "value": "s1"},
+        {"do": "finish", "step": "s2", "not_recorded": true},
+        {"do": "append", "in": "results", "value": "s2"},
+        {"do": "lose_worker"},
+        {"do": "set", "key": "doc", "value": {"results": []}},
+        {"do": "get", "key": "doc", "as": "first"},
+        {"do": "reach", "step": "load"},
+        {"do": "put", "in": "first", "at": "t", "value": 1},
+        {"do": "get", "key": "doc", "as": "results", "path": ["results"]},
+        {"do": "reach", "step": "s1"},
+        {"do": "reach", "step": "s2"},
+        {"do": "append", "in": "results", "value": "s1"},
+        {"do": "append", "in": "results", "value": "s2"}
+      ],
+      "values": {"doc": {"results": ["s1", "s2"], "t": 1}}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "the workflow adds a step's result to a list beside a sleep, and does that once more after it",
+      "acts": [
+        {"do": "set", "key": "rows", "value": []},
+        {"do": "wait"},
+        {"do": "start", "step": "a"},
+        {"do": "finish", "step": "a"},
+        {"do": "get", "key": "rows", "as": "rows"},
+        {"do": "append", "in": "rows", "value": "a"},
+        {"do": "pause"},
+        {"do": "set", "key": "rows", "value": []},
+        {"do": "reach", "step": "a"},
+        {"do": "get", "key": "rows", "as": "rows"},
+        {"do": "append", "in": "rows", "value": "a"}
+      ],
+      "values": {"rows": ["a"]}, "absent": [], "unreadable": []
     }
   ]
 }
