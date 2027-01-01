@@ -604,6 +604,10 @@ class _InstanceSession:
                 continue
             with self._lock:
                 in_flight = list(self._in_flight)
+                # A call in another thread can have put its reads back just now.
+                put_back = bool(self._pending)
+            if put_back:
+                continue
             if not in_flight:
                 return
             # Another task's keep or change holds reads; a failed one puts
