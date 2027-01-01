@@ -1,6 +1,7 @@
 """How recorded step changes become state again, without a run around them."""
 
 import json
+from copy import deepcopy
 from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
@@ -334,11 +335,11 @@ def test_edits_of_the_whole_dict_come_back(start, edit, left):
 
 
 @pytest.mark.parametrize("edit", ["replaced", "removed", "edited"])
-def test_the_whole_dict_can_be_edited_before_a_step_brings_its_saved_value_back(start, edit):
+def test_what_the_whole_dict_was_edited_to_stays_after_a_pause(start, edit):
     entity = start(
         {
             "state": {"doc": "text", "rows": [1]},
-            "through": {"at": 13, "too_large": [10, 11, 12, 13]},
+            "through": {"at": 13, "last": {"doc": 12, "rows": 13}},
         }
     )
     whole = entity.state.to_dict()
@@ -353,8 +354,9 @@ def test_the_whole_dict_can_be_edited_before_a_step_brings_its_saved_value_back(
             whole.clear()
         else:
             whole["rows"].append(2)
+        edited = deepcopy(whole)
         reach(record)
-        assert entity.state.to_dict() == {"doc": "text", "rows": [1]}
+        assert entity.state.to_dict() == edited
 
 
 def test_reading_the_whole_dict_twice_records_nothing(start):
@@ -479,7 +481,7 @@ def test_an_outer_step_records_what_a_skipped_inner_one_changed(start):
 
 def test_an_outer_step_records_that_a_large_value_was_deleted_before_the_pause(start):
     """The saved state says that the key is gone, so its value isn't lost."""
-    saved = {"state": {}, "through": {"at": 100, "too_large": [50]}}
+    saved = {"state": {}, "through": {"at": 100, "last": {"doc": 50}}}
     entity = start(saved)
     outer = changes_of_step("run-1")
     with outer.running():
@@ -531,7 +533,8 @@ def test_the_largest_values_are_left_out_first(start):
         "big": True,
         "bigger": False,
     }
-    assert entity._step_state.through() == {"at": record["changes"][2]["at"]}
+    at = {change["key"]: change["at"] for change in record["changes"]}
+    assert entity._step_state.through() == {"at": at["bigger"], "last": at}
 
 
 def test_other_evidence_counts_toward_the_limit(start):
@@ -555,6 +558,42 @@ def test_a_record_always_fits(start, size):
     json.loads(sent[0].payload)
 
 
+@pytest.mark.parametrize("note", ["short", "x" * 70_000])
+def test_an_edit_says_what_the_step_found_in_the_items_that_it_changed(start, note):
+    """Also when the value itself is too large. An item that it left alone isn't among them."""
+
+    def edit(rows, change):
+        entity = start()
+        entity.state.set("rows", rows)
+        changes = changes_of_step("run-1")
+        with changes.running():
+            change(entity.state.get("rows"))
+        [record] = recorded(changes)
+        return record["changes"][0]
+
+    first = edit([{"id": 1}, note], lambda rows: rows[0].update(seen=1))
+    same = edit([{"id": 1}, note], lambda rows: rows[0].update(seen=2))
+    other = edit([{"id": 2}, note], lambda rows: rows[0].update(seen=1))
+    assert ("too_large" in first) == (len(note) > 65_536)
+    assert len(first["before"]) == 16
+    assert first["before"] == same["before"] != other["before"]
+    assert "before" not in edit([{"id": 1}, note], lambda rows: rows.append("new"))
+
+
+def test_an_edit_of_an_item_isnt_used_after_a_pause_without_what_it_was(start):
+    """Then it isn't known whether the step found the same item."""
+    record = {"key": "rows", "at": 5, "value": [{"id": 1, "seen": 1}]}
+    record["edited"] = [[[], []], [[0], [0]]]
+    entity = start({"state": {"rows": record["value"]}, "through": {"at": 5, "last": {"rows": 5}}})
+    rows = [{"id": 1}]
+    [item] = rows
+    entity.state.set("rows", rows)
+    reach({"cleared_at": None, "changes": [record]})
+    assert entity.state.get("rows") is rows
+    assert rows == [{"id": 1, "seen": 1}]
+    assert rows[0] is not item
+
+
 def test_a_value_that_isnt_json_is_marked_as_too_large(start):
     entity = start()
     changes = changes_of_step("run-1")
@@ -575,7 +614,9 @@ def test_too_many_keys_leave_only_when_it_was(start):
             entity.state.delete(f"key-{number}")
     [record] = recorded(changes)
     assert list(record) == ["all_too_large_at"]
-    assert entity._step_state.through() == {"at": record["all_too_large_at"]}
+    through = entity._step_state.through()
+    assert through["at"] == record["all_too_large_at"]
+    assert len(through["last"]) == 2000
 
 
 def test_the_step_that_ran_here_keeps_a_value_too_large_to_record(start):

@@ -8,11 +8,11 @@
     "through: what the next pause saves beside the state. Missing where it holds the worker's clock.",
     "edits: a step that edits a value in place, and only that. before is the value of the key rows when the step first reads it, and after what it leaves. In after, {\"$was\": path} is the very list or object that before has at path, with $now as its contents if they changed. In before, {\"$was\": path} is the one at path again, in a second place. Everything else in after is new. edited is what the record says beside the value, in any order: [path now, path before], with null for a new one where before had another one. A next worker sets the key to its own copy of before and reaches the record. Then the key holds after, with each {\"$was\": path} the very list or object that its copy had at path, and every new one none of them.",
     "runs: a run told act by act, on workers whose clocks agree. At the end the keys hold values, those in absent are not set, and reading those in unreadable raises StateLoadError. through is what a pause then saves beside the state. records holds the records of steps that finished before the first act, by step, and saved is the pause the run goes on from. A step named in an act is one that runs, and without one the act is the workflow's own code. A set or get in a step that has finished is by work that the step left running.",
-    "The acts on steps: call is a step's call, where its code only runs from its start because the runtime's answer takes a while. start runs its code, and calls it first if no act did. try_again ends a try that failed and starts the next. finish ends it: changes is what it records, without each at, and with true for a sha256, and not_recorded says that it records a marker instead. Without that it records none. reach skips a step that finished before and applies its record, and calls it first if no act did. inside names the step around it. The runtime writes the outcomes one after the other, in the order of finish, after those of records.",
-    "The acts on the run: wait opens a question or a sleep, which step says is inside a step, and waited ends it without a pause. pause saves the state and goes on from it on a new worker, where nothing is held. Its not_recorded says that the saved workflow_state_through has a not_recorded_at, and without that it has none. lose_worker starts a new worker, which has only the records and no saved state.",
+    "The acts on steps: call is a step's call, where its code only runs from its start because the runtime's answer takes a while. start runs its code, and calls it first if no act did. try_again ends a try that failed and starts the next. finish ends it: changes is what it records, without each at, and not_recorded says that it records a marker instead. Without that it records none. reach skips a step that finished before and applies its record, and calls it first if no act did. inside names the step around it. The runtime writes the outcomes one after the other, in the order of finish, after those of records.",
+    "The acts on the run: wait opens a question or a sleep, which step says is inside a step, and waited ends it without a pause. pause saves the state and goes on from it on a new worker, where nothing is held. Its last names, for each key in the last of the saved workflow_state_through, the step whose record has that at for the key, and without it that has no last. lose_worker starts a new worker, which has only the records and no saved state.",
     "The acts on values: set, delete and clear change the state, and set gives a key a value, or the very object that held names. get reads a key and keeps the list or object it finds at path, or the value itself, under the name in as. put, append, insert and remove change the one that in names, in place. An edit while a step runs is one that its code makes. expect says what a key reads as at that point.",
     "A value to set can have {\"$held\": name} in it, which is the very list or object under that name. {\"$copy\": name, \"and\": items} is a new list with the very items of the one under that name, and then those of and.",
-    "A record that doesn't fit is made shorter in rounds. In each round every change, the largest first by its bytes and the earliest at first among equals, takes its next shorter form, until the record fits. A change whose next form isn't shorter uses its turn too, and stays as it is. The forms are the value with edited, the value with the short edited for an edit in place and the value alone for a set, sha256 with edited, sha256 with the short edited for an edit in place and sha256 alone for a set, and too_large alone. A change without edited has only the value, sha256 and too_large alone. The short edited is [[[], []], null].",
+    "A record that doesn't fit is made shorter in rounds. In each round every change, the largest first by its bytes and the earliest at first among equals, takes its next shorter form, until the record fits. A change whose next form isn't shorter uses its turn too, and stays as it is. The forms are the value with edited, the value with the short edited for an edit in place and the value alone for a set, too_large with edited, too_large with the short edited for an edit in place, and too_large alone. A change without edited has only the value and too_large alone. The short edited is [[[], []], null]. A change with the whole edited also has before, a digest of what the containers in it held when the step first saw them. Each SDK has its own digest, so the changes here leave it out.",
     "{\"$text\": n} stands for a text of n times the letter x, which doesn't fit in a record. {\"$rows\": [from, to]} stands for a list of {\"id\": n} for each number from the one to the other."
   ],
   "cases": [
@@ -20,7 +20,7 @@
       "name": "a step's changes come back",
       "records": [{"cleared_at": null, "changes": [{"key": "order", "at": 10, "value": "paid"}, {"key": "hold", "at": 11, "deleted": true}]}],
       "values": {"order": "paid"}, "absent": ["hold"], "unreadable": [],
-      "through": {"at": 11}
+      "through": {"at": 11, "last": {"hold": 11, "order": 10}}
     },
     {
       "name": "nothing changed yet",
@@ -32,44 +32,44 @@
       "name": "the later change wins when it is reached last",
       "records": [{"cleared_at": null, "changes": [{"key": "k", "at": 10, "value": "early"}]}, {"cleared_at": null, "changes": [{"key": "k", "at": 20, "value": "late"}]}],
       "values": {"k": "late"}, "absent": [], "unreadable": [],
-      "through": {"at": 20}
+      "through": {"at": 20, "last": {"k": 20}}
     },
     {
       "name": "the later change wins when it is reached first",
       "records": [{"cleared_at": null, "changes": [{"key": "k", "at": 20, "value": "late"}]}, {"cleared_at": null, "changes": [{"key": "k", "at": 10, "value": "early"}]}],
       "values": {"k": "late"}, "absent": [], "unreadable": [],
-      "through": {"at": 20}
+      "through": {"at": 20, "last": {"k": 20}}
     },
     {
       "name": "a later delete wins when it is reached first",
       "records": [{"cleared_at": null, "changes": [{"key": "k", "at": 20, "deleted": true}]}, {"cleared_at": null, "changes": [{"key": "k", "at": 10, "value": "early"}]}],
       "values": {}, "absent": ["k"], "unreadable": [],
-      "through": {"at": 20}
+      "through": {"at": 20, "last": {"k": 20}}
     },
     {
       "name": "a clear removes what was set before it and keeps what was set after",
       "records": [{"cleared_at": null, "changes": [{"key": "before", "at": 10, "value": 1}, {"key": "after", "at": 30, "value": 2}]}, {"cleared_at": 20, "changes": [{"key": "own", "at": 21, "value": 3}]}],
       "values": {"after": 2, "own": 3}, "absent": ["before"], "unreadable": [],
-      "through": {"at": 30}
+      "through": {"at": 30, "last": {"after": 30, "before": 20, "own": 21}}
     },
     {
       "name": "a clear that is reached first still removes an earlier change",
       "records": [{"cleared_at": 20, "changes": []}, {"cleared_at": null, "changes": [{"key": "before", "at": 10, "value": 1}, {"key": "after", "at": 30, "value": 2}]}],
       "values": {"after": 2}, "absent": ["before"], "unreadable": [],
-      "through": {"at": 30}
+      "through": {"at": 30, "last": {"after": 30}}
     },
     {
       "name": "a clear removes saved values",
       "saved": {"state": {"a": 1, "b": 2}, "through": {"at": 5}},
       "records": [{"cleared_at": 20, "changes": [{"key": "b", "at": 21, "value": 3}]}],
       "values": {"b": 3}, "absent": ["a"], "unreadable": [],
-      "through": {"at": 21}
+      "through": {"at": 21, "last": {"a": 20, "b": 21}}
     },
     {
       "name": "a too large value without a pause can't be read",
       "records": [{"cleared_at": null, "changes": [{"key": "doc", "at": 10, "too_large": true}, {"key": "n", "at": 11, "value": 1}]}],
       "values": {"n": 1}, "absent": ["other"], "unreadable": ["doc"],
-      "through": {"at": 11, "lost": ["doc"]}
+      "through": {"at": 11, "last": {"doc": 10, "n": 11}, "lost": ["doc"]}
     },
     {
       "name": "a too large value that the saved state includes is read from it",
@@ -100,11 +100,15 @@
       "through": {"at": 20}
     },
     {
-      "name": "a too large value in a state that an older SDK saved can't be read",
-      "saved": {"state": {"doc": "which one?"}},
-      "records": [{"cleared_at": null, "changes": [{"key": "doc", "at": 10, "too_large": true}]}],
-      "values": {}, "absent": [], "unreadable": ["doc"],
-      "through": {"at": 10, "lost": ["doc"]}
+      "name": "a state that an older SDK saved gets no recorded change, whatever it is",
+      "saved": {"state": {"doc": "which one?", "rows": [1, 2]}},
+      "records": [
+        {"cleared_at": null, "changes": [{"key": "doc", "at": 10, "too_large": true}, {"key": "rows", "at": 11, "value": [1]}, {"key": "gone", "at": 12, "value": 1}]},
+        {"cleared_at": 13, "changes": []},
+        {"all_too_large_at": 14},
+        {"not_recorded": true, "at": 15}
+      ],
+      "values": {"doc": "which one?", "rows": [1, 2]}, "absent": ["gone"], "unreadable": []
     },
     {
       "name": "a lost value stays lost after a pause",
@@ -118,14 +122,14 @@
       "saved": {"state": {}, "through": {"at": 11, "lost": ["doc", "notes"]}},
       "records": [{"cleared_at": null, "changes": [{"key": "doc", "at": 20, "value": "new"}, {"key": "notes", "at": 21, "deleted": true}]}],
       "values": {"doc": "new"}, "absent": ["notes"], "unreadable": [],
-      "through": {"at": 21}
+      "through": {"at": 21, "last": {"doc": 20, "notes": 21}}
     },
     {
       "name": "a record without any keys makes every key unreadable but the later ones",
       "saved": {"state": {"a": 1, "b": 2}, "through": {"at": 5}},
       "records": [{"cleared_at": null, "changes": [{"key": "b", "at": 30, "value": 3}, {"key": "gone", "at": 31, "deleted": true}]}, {"all_too_large_at": 20}],
       "values": {"b": 3}, "absent": ["gone"], "unreadable": ["a", "anything"],
-      "through": {"at": 31, "all_lost": true, "not_lost": ["gone"]}
+      "through": {"at": 31, "last": {"a": 20, "b": 30, "gone": 31}, "all_lost": true, "not_lost": ["gone"]}
     },
     {
       "name": "a record without any keys uses the saved state that includes it",
@@ -139,7 +143,7 @@
       "saved": {"state": {"b": 3}, "through": {"at": 31, "all_lost": true, "not_lost": ["gone"]}},
       "records": [{"cleared_at": null, "changes": [{"key": "a", "at": 40, "deleted": true}]}],
       "values": {"b": 3}, "absent": ["gone", "a"], "unreadable": ["anything"],
-      "through": {"at": 40, "all_lost": true, "not_lost": ["a", "gone"]}
+      "through": {"at": 40, "last": {"a": 40}, "all_lost": true, "not_lost": ["a", "gone"]}
     },
     {
       "name": "a clear makes every lost key readable again",
@@ -247,24 +251,24 @@
     },
     {
       "name": "a marker that the saved state includes takes nothing back",
-      "saved": {"state": {"n": 1}, "through": {"at": 35, "not_recorded_at": 35}},
+      "saved": {"state": {"n": 1}, "through": {"at": 35}},
       "records": [{"cleared_at": null, "changes": [{"key": "k", "at": 40, "value": "late"}]}, {"not_recorded": true, "at": 30}],
       "values": {"k": "late", "n": 1}, "absent": [], "unreadable": [],
-      "through": {"at": 40, "not_recorded_at": 35}
+      "through": {"at": 40, "last": {"k": 40}}
     },
     {
-      "name": "what was recorded before the saved state's not_recorded_at isn't applied, whatever it is",
-      "saved": {"state": {"k": "saved", "d": 1}, "through": {"at": 20, "not_recorded_at": 20}},
+      "name": "what was recorded before the pause gives way to the saved state, whatever it is",
+      "saved": {"state": {"k": "saved", "d": 1}, "through": {"at": 20}},
       "records": [{"cleared_at": null, "changes": [{"key": "k", "at": 10, "value": "old"}]}, {"cleared_at": 12, "changes": []}, {"cleared_at": null, "changes": [{"key": "d", "at": 13, "deleted": true}, {"key": "big", "at": 14, "too_large": true}]}, {"all_too_large_at": 15}],
       "values": {"k": "saved", "d": 1}, "absent": ["big"], "unreadable": [],
-      "through": {"at": 20, "not_recorded_at": 20}
+      "through": {"at": 20}
     },
     {
-      "name": "what was recorded between not_recorded_at and a later pause is applied, as without a marker",
-      "saved": {"state": {"k": "saved", "s": "shipped"}, "through": {"at": 40, "not_recorded_at": 20}},
+      "name": "the same when the pause says which change was the last to each key",
+      "saved": {"state": {"k": "saved", "s": "shipped"}, "through": {"at": 40, "last": {"k": 10, "s": 35}}},
       "records": [{"cleared_at": null, "changes": [{"key": "k", "at": 10, "value": "old"}]}, {"cleared_at": null, "changes": [{"key": "s", "at": 30, "value": "paid"}]}],
-      "values": {"k": "saved", "s": "paid"}, "absent": [], "unreadable": [],
-      "through": {"at": 40, "not_recorded_at": 20}
+      "values": {"k": "saved", "s": "shipped"}, "absent": [], "unreadable": [],
+      "through": {"at": 40, "last": {"k": 10, "s": 35}}
     }
   ],
   "edits": [
@@ -449,6 +453,26 @@
         {"do": "get", "key": "log", "path": ["items"], "as": "items", "step": "fetch"},
         {"do": "append", "in": "items", "value": "fetched"},
         {"do": "finish", "step": "fetch", "changes": [{"key": "log", "value": {"items": ["fetched"]}, "edited": [[[], []], [["items"], ["items"]]]}]},
+        {"do": "pause", "last": {"log": "fetch"}},
+        {"do": "set", "key": "log", "value": {"items": []}},
+        {"do": "get", "key": "log", "as": "log"},
+        {"do": "get", "key": "log", "path": ["items"], "as": "items"},
+        {"do": "reach", "step": "fetch"},
+        {"do": "put", "in": "log", "at": "approved", "value": true},
+        {"do": "append", "in": "items", "value": "more"}
+      ],
+      "values": {"log": {"items": ["fetched", "more"], "approved": true}}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "the same when the workflow had edited the object too, which then gets only what the workflow adds again",
+      "acts": [
+        {"do": "set", "key": "log", "value": {"items": []}},
+        {"do": "get", "key": "log", "as": "log"},
+        {"do": "start", "step": "fetch"},
+        {"do": "get", "key": "log", "as": "same", "step": "fetch"},
+        {"do": "get", "key": "log", "path": ["items"], "as": "items", "step": "fetch"},
+        {"do": "append", "in": "items", "value": "fetched"},
+        {"do": "finish", "step": "fetch", "changes": [{"key": "log", "value": {"items": ["fetched"]}, "edited": [[[], []], [["items"], ["items"]]]}]},
         {"do": "put", "in": "log", "at": "approved", "value": true},
         {"do": "pause"},
         {"do": "set", "key": "log", "value": {"items": []}},
@@ -458,7 +482,7 @@
         {"do": "put", "in": "log", "at": "approved", "value": true},
         {"do": "append", "in": "items", "value": "more"}
       ],
-      "values": {"log": {"items": ["fetched", "more"], "approved": true}}, "absent": [], "unreadable": []
+      "values": {"log": {"items": ["more"], "approved": true}}, "absent": [], "unreadable": []
     },
     {
       "name": "a value that a finished step set replaces the one the workflow holds",
@@ -513,7 +537,7 @@
         {"do": "set", "key": "status", "value": "streaming", "step": "ask"},
         {"do": "finish", "step": "ask"},
         {"do": "set", "key": "status", "value": "checked", "step": "ask"},
-        {"do": "pause", "not_recorded": true},
+        {"do": "pause"},
         {"do": "reach", "step": "ask"}
       ],
       "values": {"status": "checked"}, "absent": [], "unreadable": []
@@ -526,7 +550,7 @@
         {"do": "set", "key": "status", "value": "streaming", "step": "ask"},
         {"do": "finish", "step": "ask"},
         {"do": "set", "key": "status", "value": "checked", "step": "ask"},
-        {"do": "pause", "not_recorded": true},
+        {"do": "pause"},
         {"do": "set", "key": "status", "value": "new"},
         {"do": "reach", "step": "ask"}
       ],
@@ -548,7 +572,7 @@
         {"do": "append", "in": "same", "value": "b"},
         {"do": "finish", "step": "tell", "not_recorded": true},
         {"do": "append", "in": "lines", "value": "c"},
-        {"do": "pause", "not_recorded": true},
+        {"do": "pause"},
         {"do": "set", "key": "lines", "value": []},
         {"do": "get", "key": "lines", "as": "lines"},
         {"do": "reach", "step": "ask"},
@@ -567,7 +591,7 @@
         {"do": "finish", "step": "ask"},
         {"do": "get", "key": "lines", "as": "late", "step": "ask"},
         {"do": "append", "in": "late", "value": "late"},
-        {"do": "pause", "not_recorded": true},
+        {"do": "pause"},
         {"do": "set", "key": "lines", "value": []},
         {"do": "reach", "step": "ask"}
       ],
@@ -575,7 +599,7 @@
     },
     {
       "name": "a large value that was deleted before the pause is recorded as deleted",
-      "saved": {"state": {}, "through": {"at": 60}},
+      "saved": {"state": {}, "through": {"at": 60, "last": {"k": 50}}},
       "records": {"inner": {"cleared_at": null, "changes": [{"key": "k", "at": 50, "too_large": true}]}},
       "acts": [
         {"do": "start", "step": "outer"},
@@ -592,8 +616,8 @@
         {"do": "start", "step": "ask"},
         {"do": "get", "key": "history", "as": "ask", "step": "ask"},
         {"do": "append", "in": "ask", "value": "a"},
-        {"do": "finish", "step": "ask", "changes": [{"key": "history", "too_large": true, "edited": [[[], []]], "sha256": true}]},
-        {"do": "pause"},
+        {"do": "finish", "step": "ask", "changes": [{"key": "history", "too_large": true, "edited": [[[], []]]}]},
+        {"do": "pause", "last": {"history": "ask"}},
         {"do": "get", "key": "history", "as": "history"},
         {"do": "reach", "step": "ask"},
         {"do": "append", "in": "history", "value": "b"}
@@ -607,8 +631,8 @@
         {"do": "start", "step": "ask"},
         {"do": "get", "key": "history", "as": "ask", "step": "ask"},
         {"do": "append", "in": "ask", "value": "a"},
-        {"do": "finish", "step": "ask", "changes": [{"key": "history", "too_large": true, "edited": [[[], []]], "sha256": true}]},
-        {"do": "pause"},
+        {"do": "finish", "step": "ask", "changes": [{"key": "history", "too_large": true, "edited": [[[], []]]}]},
+        {"do": "pause", "last": {"history": "ask"}},
         {"do": "set", "key": "history", "value": [{"$text": 70000}]},
         {"do": "get", "key": "history", "as": "history"},
         {"do": "reach", "step": "ask"},
@@ -625,8 +649,8 @@
         {"do": "get", "key": "history", "as": "same", "step": "ask"},
         {"do": "remove", "in": "same", "at": 0},
         {"do": "append", "in": "same", "value": {"$text": 70000}},
-        {"do": "finish", "step": "ask", "changes": [{"key": "history", "too_large": true, "edited": [[[], []], [[0], [1]]], "sha256": true}]},
-        {"do": "pause"},
+        {"do": "finish", "step": "ask", "changes": [{"key": "history", "too_large": true, "edited": [[[], []], [[0], [1]]]}]},
+        {"do": "pause", "last": {"history": "ask"}},
         {"do": "set", "key": "history", "value": [{"$text": 70000}, {"id": "a"}]},
         {"do": "get", "key": "history", "path": [1], "as": "item"},
         {"do": "reach", "step": "ask"},
@@ -642,7 +666,7 @@
         {"do": "start", "step": "ask"},
         {"do": "get", "key": "history", "as": "ask", "step": "ask"},
         {"do": "append", "in": "ask", "value": "a"},
-        {"do": "finish", "step": "ask", "changes": [{"key": "history", "too_large": true, "edited": [[[], []]], "sha256": true}]},
+        {"do": "finish", "step": "ask", "changes": [{"key": "history", "too_large": true, "edited": [[[], []]]}]},
         {"do": "append", "in": "history", "value": "b"},
         {"do": "pause"},
         {"do": "set", "key": "history", "value": [{"$text": 70000}]},
@@ -660,13 +684,13 @@
         {"do": "start", "step": "ask"},
         {"do": "get", "key": "history", "as": "ask", "step": "ask"},
         {"do": "append", "in": "ask", "value": "a"},
-        {"do": "finish", "step": "ask", "changes": [{"key": "history", "too_large": true, "edited": [[[], []]], "sha256": true}]},
+        {"do": "finish", "step": "ask", "changes": [{"key": "history", "too_large": true, "edited": [[[], []]]}]},
         {"do": "append", "in": "history", "value": "b"},
         {"do": "start", "step": "tell"},
         {"do": "get", "key": "history", "as": "tell", "step": "tell"},
         {"do": "append", "in": "tell", "value": "c"},
-        {"do": "finish", "step": "tell", "changes": [{"key": "history", "too_large": true, "edited": [[[], []]], "sha256": true}]},
-        {"do": "pause"},
+        {"do": "finish", "step": "tell", "changes": [{"key": "history", "too_large": true, "edited": [[[], []]]}]},
+        {"do": "pause", "last": {"history": "tell"}},
         {"do": "set", "key": "history", "value": [{"$text": 70000}]},
         {"do": "get", "key": "history", "as": "history"},
         {"do": "reach", "step": "ask"},
@@ -689,7 +713,7 @@
         {"do": "start", "step": "ask"},
         {"do": "get", "key": "history", "as": "ask", "step": "ask"},
         {"do": "append", "in": "ask", "value": {"$text": 70000}},
-        {"do": "finish", "step": "ask", "changes": [{"key": "history", "too_large": true, "edited": [[[], []]], "sha256": true}]},
+        {"do": "finish", "step": "ask", "changes": [{"key": "history", "too_large": true, "edited": [[[], []]]}]},
         {"do": "get", "key": "history", "as": "history"},
         {"do": "append", "in": "history", "value": "b"},
         {"do": "pause"},
@@ -708,7 +732,7 @@
         {"do": "start", "step": "ask"},
         {"do": "get", "key": "history", "as": "ask", "step": "ask"},
         {"do": "append", "in": "ask", "value": "a"},
-        {"do": "finish", "step": "ask", "changes": [{"key": "history", "too_large": true, "edited": [[[], []]], "sha256": true}]},
+        {"do": "finish", "step": "ask", "changes": [{"key": "history", "too_large": true, "edited": [[[], []]]}]},
         {"do": "lose_worker"},
         {"do": "set", "key": "history", "value": [{"$text": 70000}]},
         {"do": "reach", "step": "ask"}
@@ -722,8 +746,8 @@
         {"do": "start", "step": "trim"},
         {"do": "get", "key": "rows", "as": "same", "step": "trim"},
         {"do": "remove", "in": "same", "at": 0},
-        {"do": "finish", "step": "trim", "changes": [{"key": "rows", "too_large": true, "edited": [[[], []], null], "sha256": true}]},
-        {"do": "pause"},
+        {"do": "finish", "step": "trim", "changes": [{"key": "rows", "too_large": true, "edited": [[[], []], null]}]},
+        {"do": "pause", "last": {"rows": "trim"}},
         {"do": "set", "key": "rows", "value": {"$rows": [1, 6000]}},
         {"do": "get", "key": "rows", "as": "rows"},
         {"do": "get", "key": "rows", "path": [1], "as": "second"},
@@ -742,7 +766,7 @@
         {"do": "put", "in": "log", "at": "status", "value": "ok"},
         {"do": "set", "key": "log", "held": "log", "step": "fetch"},
         {"do": "finish", "step": "fetch", "changes": [{"key": "log", "value": {"items": [], "status": "ok"}, "edited": [[[], []]]}]},
-        {"do": "pause"},
+        {"do": "pause", "last": {"log": "fetch"}},
         {"do": "set", "key": "log", "value": {"items": []}},
         {"do": "get", "key": "log", "as": "log"},
         {"do": "reach", "step": "fetch"},
@@ -778,7 +802,7 @@
         {"do": "put", "in": "log", "at": "status", "value": "ok"},
         {"do": "set", "key": "log", "held": "log", "step": "fetch"},
         {"do": "finish", "step": "fetch", "changes": [{"key": "log", "value": {"new": true, "status": "ok"}}]},
-        {"do": "pause"},
+        {"do": "pause", "last": {"log": "fetch"}},
         {"do": "set", "key": "log", "value": {"items": []}},
         {"do": "get", "key": "log", "as": "log"},
         {"do": "reach", "step": "fetch"},
@@ -795,7 +819,7 @@
         {"do": "get", "key": "rows", "as": "same", "step": "add"},
         {"do": "insert", "in": "same", "at": 0, "value": {"id": "new"}},
         {"do": "finish", "step": "add", "changes": [{"key": "rows", "value": [{"id": "new"}, {"id": "old"}], "edited": [[[], []], [[0], null], [[1], [0]]]}]},
-        {"do": "pause"},
+        {"do": "pause", "last": {"rows": "add"}},
         {"do": "get", "key": "rows", "path": [1], "as": "old"},
         {"do": "reach", "step": "add"},
         {"do": "put", "in": "old", "at": "approved", "value": true}
@@ -810,7 +834,7 @@
         {"do": "get", "key": "rows", "as": "same", "step": "add"},
         {"do": "insert", "in": "same", "at": 0, "value": {"id": "new"}},
         {"do": "finish", "step": "add", "changes": [{"key": "rows", "value": [{"id": "new"}, {"id": "old"}], "edited": [[[], []], [[0], null], [[1], [0]]]}]},
-        {"do": "pause"},
+        {"do": "pause", "last": {"rows": "add"}},
         {"do": "get", "key": "rows", "path": [0], "as": "new"},
         {"do": "reach", "step": "add"},
         {"do": "put", "in": "new", "at": "approved", "value": true}
@@ -901,7 +925,7 @@
         {"do": "get", "key": "rows", "as": "same", "step": "trim"},
         {"do": "remove", "in": "same", "at": 1},
         {"do": "finish", "step": "trim", "changes": [{"key": "rows", "value": [{"id": "new"}, {"id": "old"}, {"id": "a"}], "edited": [[[], []], [[1], [2]], [[2], [3]]]}]},
-        {"do": "pause"},
+        {"do": "pause", "last": {"rows": "trim"}},
         {"do": "set", "key": "rows", "value": [{"$text": 70000}, {"id": "old"}]},
         {"do": "get", "key": "rows", "as": "rows"},
         {"do": "get", "key": "rows", "path": [1], "as": "old"},
@@ -922,7 +946,7 @@
         {"do": "get", "key": "log", "path": ["items"], "as": "items", "step": "mark"},
         {"do": "set", "key": "log", "value": {"items": {"$held": "items"}, "status": "ok"}, "step": "mark"},
         {"do": "finish", "step": "mark", "changes": [{"key": "log", "value": {"items": [], "status": "ok"}, "edited": [[["items"], ["items"]]]}]},
-        {"do": "pause"},
+        {"do": "pause", "last": {"log": "mark"}},
         {"do": "set", "key": "log", "value": {"items": []}},
         {"do": "get", "key": "log", "as": "log"},
         {"do": "get", "key": "log", "path": ["items"], "as": "items"},
@@ -958,7 +982,7 @@
         {"do": "get", "key": "log", "as": "log", "step": "mark"},
         {"do": "set", "key": "log", "value": {"items": [], "n": 1}, "step": "mark"},
         {"do": "finish", "step": "mark", "changes": [{"key": "log", "value": {"items": [], "n": 1}}]},
-        {"do": "pause"},
+        {"do": "pause", "last": {"log": "mark"}},
         {"do": "set", "key": "log", "value": {"items": [], "n": 0}},
         {"do": "get", "key": "log", "path": ["items"], "as": "items"},
         {"do": "reach", "step": "mark"},
@@ -975,7 +999,7 @@
         {"do": "get", "key": "rows", "path": [1], "as": "b", "step": "add"},
         {"do": "set", "key": "rows", "value": [{"$held": "b"}, {"$held": "a"}, {"id": "z"}], "step": "add"},
         {"do": "finish", "step": "add", "changes": [{"key": "rows", "value": [{"id": "b"}, {"id": "a"}, {"id": "z"}], "edited": [[[0], [1]], [[1], [0]]]}]},
-        {"do": "pause"},
+        {"do": "pause", "last": {"rows": "add"}},
         {"do": "set", "key": "rows", "value": [{"id": "a"}, {"id": "b"}]},
         {"do": "get", "key": "rows", "as": "rows"},
         {"do": "get", "key": "rows", "path": [0], "as": "a"},
@@ -1028,7 +1052,7 @@
         {"do": "start", "step": "two"},
         {"do": "append", "in": "history", "value": "two"},
         {"do": "finish", "step": "two", "changes": [{"key": "history", "value": ["one", "two"], "edited": [[[], []]]}]},
-        {"do": "pause"},
+        {"do": "pause", "last": {"history": "two"}},
         {"do": "get", "key": "history", "as": "history"},
         {"do": "reach", "step": "one"},
         {"do": "reach", "step": "two"},
@@ -1047,7 +1071,7 @@
         {"do": "finish", "step": "inner", "changes": [{"key": "history", "value": ["inner"], "edited": [[[], []]]}]},
         {"do": "append", "in": "history", "value": "outer"},
         {"do": "finish", "step": "outer", "changes": [{"key": "history", "value": ["inner", "outer"], "edited": [[[], []]]}]},
-        {"do": "pause"},
+        {"do": "pause", "last": {"history": "outer"}},
         {"do": "get", "key": "history", "as": "history"},
         {"do": "reach", "step": "outer"},
         {"do": "append", "in": "history", "value": "more"}
@@ -1065,7 +1089,7 @@
         {"do": "append", "in": "history", "value": "two"},
         {"do": "finish", "step": "one", "not_recorded": true},
         {"do": "finish", "step": "two", "not_recorded": true},
-        {"do": "pause", "not_recorded": true},
+        {"do": "pause"},
         {"do": "set", "key": "history", "value": []},
         {"do": "get", "key": "history", "as": "history"},
         {"do": "reach", "step": "one"},
@@ -1087,13 +1111,13 @@
         {"do": "finish", "step": "one", "not_recorded": true},
         {"do": "append", "in": "history", "value": "two"},
         {"do": "finish", "step": "two", "not_recorded": true},
-        {"do": "pause", "not_recorded": true},
+        {"do": "pause"},
         {"do": "reach", "step": "make"},
         {"do": "get", "key": "history", "as": "history"},
         {"do": "reach", "step": "one"},
         {"do": "reach", "step": "two"},
         {"do": "append", "in": "history", "value": "three"},
-        {"do": "pause", "not_recorded": true},
+        {"do": "pause"},
         {"do": "reach", "step": "make"}
       ],
       "values": {"history": ["one", "two", "three"]}, "absent": [], "unreadable": []
@@ -1112,7 +1136,7 @@
         {"do": "append", "in": "results", "value": 2},
         {"do": "finish", "step": "three", "not_recorded": true},
         {"do": "append", "in": "results", "value": 3},
-        {"do": "pause", "not_recorded": true},
+        {"do": "pause"},
         {"do": "set", "key": "results", "value": []},
         {"do": "get", "key": "results", "as": "results"},
         {"do": "reach", "step": "two"},
@@ -1137,7 +1161,7 @@
         {"do": "append", "in": "results", "value": 1},
         {"do": "finish", "step": "two", "not_recorded": true},
         {"do": "append", "in": "results", "value": 2},
-        {"do": "pause", "not_recorded": true},
+        {"do": "pause"},
         {"do": "set", "key": "results", "value": []},
         {"do": "get", "key": "results", "as": "results"},
         {"do": "reach", "step": "two"},
@@ -1160,7 +1184,7 @@
         {"do": "start", "step": "three"},
         {"do": "append", "in": "history", "value": "three"},
         {"do": "finish", "step": "three", "not_recorded": true},
-        {"do": "pause", "not_recorded": true},
+        {"do": "pause"},
         {"do": "set", "key": "history", "value": []},
         {"do": "get", "key": "history", "as": "history"},
         {"do": "reach", "step": "one"},
@@ -1183,7 +1207,7 @@
         {"do": "append", "in": "history", "value": "two"},
         {"do": "finish", "step": "two", "not_recorded": true},
         {"do": "finish", "step": "outer", "changes": [{"key": "history", "value": ["one", "two"], "edited": [[[], []]]}]},
-        {"do": "pause"},
+        {"do": "pause", "last": {"history": "outer"}},
         {"do": "set", "key": "history", "value": []},
         {"do": "get", "key": "history", "as": "history"},
         {"do": "reach", "step": "outer"},
@@ -1198,7 +1222,7 @@
         {"do": "start", "step": "ask"},
         {"do": "get", "key": "history", "as": "same", "step": "ask"},
         {"do": "set", "key": "history", "value": [{"$text": 70000}, "a"], "step": "ask"},
-        {"do": "finish", "step": "ask", "changes": [{"key": "history", "too_large": true, "sha256": true}]},
+        {"do": "finish", "step": "ask", "changes": [{"key": "history", "too_large": true}]},
         {"do": "get", "key": "history", "as": "history"},
         {"do": "append", "in": "history", "value": "b"},
         {"do": "pause"},
@@ -1217,7 +1241,7 @@
         {"do": "get", "key": "history", "as": "same", "step": "ask"},
         {"do": "set", "key": "history", "value": [{"$text": 70000}, "a"], "step": "ask"},
         {"do": "finish", "step": "ask"},
-        {"do": "pause"},
+        {"do": "pause", "last": {"history": "ask"}},
         {"do": "set", "key": "history", "value": [{"$text": 70000}]},
         {"do": "reach", "step": "ask"},
         {"do": "get", "key": "history", "as": "history"},
@@ -1232,8 +1256,8 @@
         {"do": "start", "step": "ask"},
         {"do": "get", "key": "history", "path": [1], "as": "item", "step": "ask"},
         {"do": "set", "key": "history", "value": [{"$held": "item"}, {"$text": 70000}], "step": "ask"},
-        {"do": "finish", "step": "ask", "changes": [{"key": "history", "too_large": true, "edited": [[[0], [1]]], "sha256": true}]},
-        {"do": "pause"},
+        {"do": "finish", "step": "ask", "changes": [{"key": "history", "too_large": true, "edited": [[[0], [1]]]}]},
+        {"do": "pause", "last": {"history": "ask"}},
         {"do": "set", "key": "history", "value": [{"$text": 70000}, {"id": "a"}]},
         {"do": "get", "key": "history", "path": [1], "as": "item"},
         {"do": "reach", "step": "ask"},
@@ -1264,7 +1288,7 @@
         {"do": "set", "key": "doc", "value": "new"},
         {"do": "start", "step": "write"},
         {"do": "set", "key": "doc", "value": {"$text": 70000}, "step": "write"},
-        {"do": "finish", "step": "write", "changes": [{"key": "doc", "too_large": true, "sha256": true}]},
+        {"do": "finish", "step": "write", "changes": [{"key": "doc", "too_large": true}]},
         {"do": "set", "key": "doc", "value": "changed"},
         {"do": "pause"},
         {"do": "set", "key": "doc", "value": "new"},
@@ -1273,7 +1297,7 @@
       "values": {"doc": "new"}, "absent": [], "unreadable": []
     },
     {
-      "name": "a large list where the workflow set a text again comes from the saved state",
+      "name": "a large list that the workflow edited later stays the text that the workflow set again",
       "acts": [
         {"do": "set", "key": "doc", "value": "new"},
         {"do": "start", "step": "write"},
@@ -1285,7 +1309,7 @@
         {"do": "set", "key": "doc", "value": "new"},
         {"do": "reach", "step": "write"}
       ],
-      "values": {"doc": [{"$text": 70000}, "b"]}, "absent": [], "unreadable": []
+      "values": {"doc": "new"}, "absent": [], "unreadable": []
     },
     {
       "name": "steps side by side only read an object that the workflow adds to",
@@ -1300,7 +1324,7 @@
         {"do": "append", "in": "results", "value": "a1"},
         {"do": "finish", "step": "b", "not_recorded": true},
         {"do": "append", "in": "results", "value": "b1"},
-        {"do": "pause", "not_recorded": true},
+        {"do": "pause"},
         {"do": "set", "key": "job", "value": {"results": []}},
         {"do": "get", "key": "job", "as": "results", "path": ["results"]},
         {"do": "reach", "step": "b"},
@@ -1324,7 +1348,7 @@
         {"do": "finish", "step": "a", "not_recorded": true},
         {"do": "put", "in": "results", "at": "a", "value": 1},
         {"do": "finish", "step": "b", "not_recorded": true},
-        {"do": "pause", "not_recorded": true},
+        {"do": "pause"},
         {"do": "reach", "step": "make"},
         {"do": "reach", "step": "a"},
         {"do": "reach", "step": "b"}
@@ -1363,7 +1387,7 @@
         {"do": "get", "key": "log", "as": "a", "step": "a"},
         {"do": "append", "in": "a", "value": "a"},
         {"do": "finish", "step": "a", "not_recorded": true},
-        {"do": "pause", "not_recorded": true},
+        {"do": "pause"},
         {"do": "set", "key": "log", "value": []},
         {"do": "get", "key": "log", "as": "log"},
         {"do": "reach", "step": "b"},
@@ -1384,7 +1408,7 @@
         {"do": "start", "step": "beside"},
         {"do": "finish", "step": "beside", "changes": []},
         {"do": "finish", "step": "outer", "not_recorded": true},
-        {"do": "pause", "not_recorded": true},
+        {"do": "pause", "last": {"log": "inner"}},
         {"do": "reach", "step": "outer"},
         {"do": "reach", "step": "beside"}
       ],
@@ -1522,7 +1546,7 @@
         {"do": "append", "in": "b", "value": "b"},
         {"do": "finish", "step": "a", "not_recorded": true},
         {"do": "finish", "step": "b", "not_recorded": true},
-        {"do": "pause", "not_recorded": true},
+        {"do": "pause"},
         {"do": "get", "key": "doc", "as": "items", "path": ["items"]},
         {"do": "set", "key": "doc", "value": {"notes": [], "items": {"$held": "items"}}},
         {"do": "reach", "step": "first"},
@@ -1546,7 +1570,7 @@
         {"do": "append", "in": "b", "value": "b"},
         {"do": "finish", "step": "a", "not_recorded": true},
         {"do": "finish", "step": "b", "not_recorded": true},
-        {"do": "pause", "not_recorded": true},
+        {"do": "pause"},
         {"do": "get", "key": "doc", "as": "items", "path": ["items"]},
         {"do": "set", "key": "doc", "value": {"notes": [], "items": {"$held": "items"}}},
         {"do": "reach", "step": "first"},
@@ -1739,7 +1763,7 @@
         {"do": "wait"},
         {"do": "set", "key": "approved", "value": false, "step": "prepare"},
         {"do": "finish", "step": "prepare", "not_recorded": true},
-        {"do": "pause", "not_recorded": true},
+        {"do": "pause"},
         {"do": "reach", "step": "prepare"},
         {"do": "set", "key": "approved", "value": true}
       ],
@@ -1752,7 +1776,7 @@
         {"do": "wait"},
         {"do": "set", "key": "approved", "value": false, "step": "prepare"},
         {"do": "finish", "step": "prepare", "not_recorded": true},
-        {"do": "pause", "not_recorded": true},
+        {"do": "pause"},
         {"do": "set", "key": "approved", "value": true},
         {"do": "reach", "step": "prepare"}
       ],
@@ -1765,11 +1789,11 @@
         {"do": "wait"},
         {"do": "set", "key": "approved", "value": false, "step": "prepare"},
         {"do": "finish", "step": "prepare", "not_recorded": true},
-        {"do": "pause", "not_recorded": true},
+        {"do": "pause"},
         {"do": "set", "key": "approved", "value": true},
         {"do": "reach", "step": "prepare"},
         {"do": "wait"},
-        {"do": "pause", "not_recorded": true},
+        {"do": "pause"},
         {"do": "set", "key": "approved", "value": true},
         {"do": "reach", "step": "prepare"},
         {"do": "expect", "key": "approved", "value": true}
@@ -1819,7 +1843,7 @@
         {"do": "set", "key": "approved", "value": false, "step": "prepare"},
         {"do": "finish", "step": "prepare"},
         {"do": "wait"},
-        {"do": "pause"},
+        {"do": "pause", "last": {"approved": "prepare"}},
         {"do": "set", "key": "approved", "value": true},
         {"do": "reach", "step": "prepare"}
       ],
@@ -1856,7 +1880,7 @@
         {"do": "finish", "step": "check"},
         {"do": "set", "key": "approved", "value": true},
         {"do": "wait"},
-        {"do": "pause", "not_recorded": true},
+        {"do": "pause"},
         {"do": "reach", "step": "check"},
         {"do": "set", "key": "approved", "value": true},
         {"do": "reach", "step": "load"},
@@ -1881,7 +1905,7 @@
         {"do": "finish", "step": "b", "not_recorded": true},
         {"do": "finish", "step": "c", "not_recorded": true},
         {"do": "wait"},
-        {"do": "pause", "not_recorded": true},
+        {"do": "pause"},
         {"do": "set", "key": "tags", "value": ["a", "b", "c"]},
         {"do": "reach", "step": "first"},
         {"do": "reach", "step": "b"},
@@ -1903,7 +1927,7 @@
         {"do": "finish", "step": "b", "not_recorded": true},
         {"do": "finish", "step": "c", "not_recorded": true},
         {"do": "wait"},
-        {"do": "pause", "not_recorded": true},
+        {"do": "pause"},
         {"do": "set", "key": "counts", "value": {"ok": 2, "bad": 1}},
         {"do": "reach", "step": "first"},
         {"do": "reach", "step": "b"},
@@ -2047,17 +2071,17 @@
         {"do": "finish", "step": "fraud", "not_recorded": true},
         {"do": "finish", "step": "credit"},
         {"do": "wait"},
-        {"do": "pause", "not_recorded": true},
+        {"do": "pause", "last": {"count": "one"}},
         {"do": "set", "key": "count", "value": 0},
         {"do": "set", "key": "objections", "value": []},
         {"do": "reach", "step": "one"},
         {"do": "reach", "step": "fraud"},
         {"do": "reach", "step": "credit"}
       ],
-      "values": {"count": 0, "objections": []}, "absent": [], "unreadable": []
+      "values": {"count": 1, "objections": []}, "absent": [], "unreadable": []
     },
     {
-      "name": "a step that runs alone after such a pause is recorded again, and the next pause still says since when",
+      "name": "a step that runs alone after such a pause is recorded again, and the next pause names it",
       "acts": [
         {"do": "start", "step": "a"},
         {"do": "start", "step": "b"},
@@ -2065,14 +2089,14 @@
         {"do": "finish", "step": "a", "not_recorded": true},
         {"do": "finish", "step": "b"},
         {"do": "wait"},
-        {"do": "pause", "not_recorded": true},
+        {"do": "pause"},
         {"do": "reach", "step": "a"},
         {"do": "reach", "step": "b"},
         {"do": "start", "step": "c"},
         {"do": "set", "key": "m", "value": 2, "step": "c"},
         {"do": "finish", "step": "c"},
         {"do": "wait"},
-        {"do": "pause", "not_recorded": true},
+        {"do": "pause", "last": {"m": "c"}},
         {"do": "set", "key": "m", "value": 0},
         {"do": "reach", "step": "a"},
         {"do": "reach", "step": "b"},
@@ -2081,7 +2105,7 @@
       "values": {"n": 1, "m": 2}, "absent": [], "unreadable": []
     },
     {
-      "name": "steps one at a time between two questions: the workflow reads what it read the first time",
+      "name": "steps one at a time before a question: the workflow reads what it set itself until the last of them",
       "acts": [
         {"do": "set", "key": "status", "value": "started"},
         {"do": "start", "step": "pay"},
@@ -2092,10 +2116,10 @@
         {"do": "set", "key": "status", "value": "shipped", "step": "ship"},
         {"do": "finish", "step": "ship"},
         {"do": "wait"},
-        {"do": "pause"},
+        {"do": "pause", "last": {"status": "ship"}},
         {"do": "set", "key": "status", "value": "started"},
         {"do": "reach", "step": "pay"},
-        {"do": "expect", "key": "status", "value": "paid"},
+        {"do": "expect", "key": "status", "value": "started"},
         {"do": "reach", "step": "ship"}
       ],
       "values": {"status": "shipped"}, "absent": [], "unreadable": []
@@ -2389,7 +2413,7 @@
         {"do": "set", "key": "approved", "value": true},
         {"do": "finish", "step": "prepare", "not_recorded": true},
         {"do": "wait"},
-        {"do": "pause", "not_recorded": true},
+        {"do": "pause"},
         {"do": "set", "key": "approved", "value": true},
         {"do": "reach", "step": "prepare"}
       ],
@@ -2403,7 +2427,7 @@
         {"do": "set", "key": "approved", "value": true},
         {"do": "finish", "step": "prepare", "not_recorded": true},
         {"do": "wait"},
-        {"do": "pause", "not_recorded": true},
+        {"do": "pause"},
         {"do": "set", "key": "approved", "value": true},
         {"do": "reach", "step": "prepare"}
       ],
@@ -2417,7 +2441,7 @@
         {"do": "clear"},
         {"do": "finish", "step": "prepare", "not_recorded": true},
         {"do": "wait"},
-        {"do": "pause", "not_recorded": true},
+        {"do": "pause"},
         {"do": "clear"},
         {"do": "reach", "step": "prepare"}
       ],
@@ -2457,7 +2481,7 @@
         {"do": "reach", "step": "c"},
         {"do": "append", "in": "notes", "value": "w"},
         {"do": "wait"},
-        {"do": "pause", "not_recorded": true}
+        {"do": "pause"}
       ],
       "values": {"doc": {"notes": ["n0", "w"]}}, "absent": [], "unreadable": []
     },
@@ -2590,7 +2614,7 @@
         {"do": "put", "in": "same", "at": "c", "value": 1},
         {"do": "finish", "step": "c", "not_recorded": true},
         {"do": "wait"},
-        {"do": "pause", "not_recorded": true},
+        {"do": "pause"},
         {"do": "reach", "step": "setup"},
         {"do": "get", "key": "doc", "as": "doc"},
         {"do": "call", "step": "c"},
@@ -2608,7 +2632,7 @@
         {"do": "set", "key": "doc", "value": {"x": 1, "c": 1}, "step": "c"},
         {"do": "finish", "step": "c", "not_recorded": true},
         {"do": "wait"},
-        {"do": "pause", "not_recorded": true},
+        {"do": "pause"},
         {"do": "call", "step": "c"},
         {"do": "get", "key": "doc", "as": "doc"},
         {"do": "put", "in": "doc", "at": "x", "value": 1},
@@ -2661,6 +2685,545 @@
         {"do": "append", "in": "rows", "value": "a"}
       ],
       "values": {"rows": ["a"]}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "a loop that goes on at a saved place keeps what the steps before that place left",
+      "acts": [
+        {"do": "start", "step": "init"},
+        {"do": "set", "key": "total", "value": 0, "step": "init"},
+        {"do": "finish", "step": "init", "changes": [{"key": "total", "value": 0}]},
+        {"do": "start", "step": "page 0"},
+        {"do": "set", "key": "total", "value": 10, "step": "page 0"},
+        {"do": "set", "key": "next", "value": 1, "step": "page 0"},
+        {"do": "finish", "step": "page 0", "changes": [{"key": "total", "value": 10}, {"key": "next", "value": 1}]},
+        {"do": "pause", "last": {"next": "page 0", "total": "page 0"}},
+        {"do": "reach", "step": "init"},
+        {"do": "start", "step": "page 1"},
+        {"do": "set", "key": "total", "value": 20, "step": "page 1"},
+        {"do": "set", "key": "next", "value": 2, "step": "page 1"},
+        {"do": "finish", "step": "page 1", "changes": [{"key": "total", "value": 20}, {"key": "next", "value": 2}]},
+        {"do": "pause", "last": {"next": "page 1", "total": "page 1"}},
+        {"do": "reach", "step": "init"},
+        {"do": "start", "step": "page 2"},
+        {"do": "set", "key": "total", "value": 30, "step": "page 2"},
+        {"do": "set", "key": "next", "value": 3, "step": "page 2"},
+        {"do": "finish", "step": "page 2", "changes": [{"key": "total", "value": 30}, {"key": "next", "value": 3}]},
+        {"do": "pause", "last": {"next": "page 2", "total": "page 2"}},
+        {"do": "reach", "step": "init"}
+      ],
+      "values": {"total": 30, "next": 3}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "the same with a list that each step adds to",
+      "acts": [
+        {"do": "start", "step": "init"},
+        {"do": "set", "key": "rows", "value": [], "step": "init"},
+        {"do": "finish", "step": "init", "changes": [{"key": "rows", "value": []}]},
+        {"do": "start", "step": "page 0"},
+        {"do": "get", "key": "rows", "as": "rows 0", "step": "page 0"},
+        {"do": "append", "in": "rows 0", "value": "r0"},
+        {"do": "set", "key": "next", "value": 1, "step": "page 0"},
+        {"do": "finish", "step": "page 0", "changes": [{"key": "next", "value": 1}, {"key": "rows", "value": ["r0"], "edited": [[[], []]]}]},
+        {"do": "pause", "last": {"next": "page 0", "rows": "page 0"}},
+        {"do": "reach", "step": "init"},
+        {"do": "start", "step": "page 1"},
+        {"do": "get", "key": "rows", "as": "rows 1", "step": "page 1"},
+        {"do": "append", "in": "rows 1", "value": "r1"},
+        {"do": "set", "key": "next", "value": 2, "step": "page 1"},
+        {"do": "finish", "step": "page 1", "changes": [{"key": "next", "value": 2}, {"key": "rows", "value": ["r0", "r1"], "edited": [[[], []]]}]},
+        {"do": "pause", "last": {"next": "page 1", "rows": "page 1"}},
+        {"do": "reach", "step": "init"},
+        {"do": "start", "step": "page 2"},
+        {"do": "get", "key": "rows", "as": "rows 2", "step": "page 2"},
+        {"do": "append", "in": "rows 2", "value": "r2"},
+        {"do": "set", "key": "next", "value": 3, "step": "page 2"},
+        {"do": "finish", "step": "page 2", "changes": [{"key": "next", "value": 3}, {"key": "rows", "value": ["r0", "r1", "r2"], "edited": [[[], []]]}]},
+        {"do": "pause", "last": {"next": "page 2", "rows": "page 2"}},
+        {"do": "reach", "step": "init"}
+      ],
+      "values": {"rows": ["r0", "r1", "r2"], "next": 3}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "the same with an object that each step edits in place",
+      "acts": [
+        {"do": "start", "step": "init"},
+        {"do": "set", "key": "job", "value": {"done": 0}, "step": "init"},
+        {"do": "finish", "step": "init", "changes": [{"key": "job", "value": {"done": 0}}]},
+        {"do": "start", "step": "page 0"},
+        {"do": "get", "key": "job", "as": "job 0", "step": "page 0"},
+        {"do": "put", "in": "job 0", "at": "done", "value": 1},
+        {"do": "set", "key": "next", "value": 1, "step": "page 0"},
+        {"do": "finish", "step": "page 0", "changes": [{"key": "next", "value": 1}, {"key": "job", "value": {"done": 1}, "edited": [[[], []]]}]},
+        {"do": "pause", "last": {"next": "page 0", "job": "page 0"}},
+        {"do": "reach", "step": "init"},
+        {"do": "start", "step": "page 1"},
+        {"do": "get", "key": "job", "as": "job 1", "step": "page 1"},
+        {"do": "put", "in": "job 1", "at": "done", "value": 2},
+        {"do": "set", "key": "next", "value": 2, "step": "page 1"},
+        {"do": "finish", "step": "page 1", "changes": [{"key": "next", "value": 2}, {"key": "job", "value": {"done": 2}, "edited": [[[], []]]}]},
+        {"do": "pause", "last": {"next": "page 1", "job": "page 1"}},
+        {"do": "reach", "step": "init"},
+        {"do": "start", "step": "page 2"},
+        {"do": "get", "key": "job", "as": "job 2", "step": "page 2"},
+        {"do": "put", "in": "job 2", "at": "done", "value": 3},
+        {"do": "set", "key": "next", "value": 3, "step": "page 2"},
+        {"do": "finish", "step": "page 2", "changes": [{"key": "next", "value": 3}, {"key": "job", "value": {"done": 3}, "edited": [[[], []]]}]},
+        {"do": "pause", "last": {"next": "page 2", "job": "page 2"}},
+        {"do": "reach", "step": "init"}
+      ],
+      "values": {"job": {"done": 3}, "next": 3}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "the workflow edits a loaded object once, and doesn't again after a pause",
+      "acts": [
+        {"do": "start", "step": "load"},
+        {"do": "set", "key": "order", "value": {"total": 100}, "step": "load"},
+        {"do": "finish", "step": "load", "changes": [{"key": "order", "value": {"total": 100}}]},
+        {"do": "get", "key": "order", "as": "order"},
+        {"do": "put", "in": "order", "at": "total", "value": 115},
+        {"do": "set", "key": "feeAdded", "value": true},
+        {"do": "pause"},
+        {"do": "reach", "step": "load"}
+      ],
+      "values": {"order": {"total": 115}, "feeAdded": true}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "the workflow sets a key after an answer, and doesn't again after the next pause",
+      "acts": [
+        {"do": "start", "step": "check"},
+        {"do": "set", "key": "decision", "value": "yes", "step": "check"},
+        {"do": "finish", "step": "check", "changes": [{"key": "decision", "value": "yes"}]},
+        {"do": "pause", "last": {"decision": "check"}},
+        {"do": "reach", "step": "check"},
+        {"do": "set", "key": "decision", "value": "no"},
+        {"do": "set", "key": "reviewed", "value": true},
+        {"do": "pause"},
+        {"do": "reach", "step": "check"}
+      ],
+      "values": {"decision": "no", "reviewed": true}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "the same when the workflow sets the key before the step each time: it gets its own value back, not the step's",
+      "acts": [
+        {"do": "set", "key": "decision", "value": "pending"},
+        {"do": "start", "step": "check"},
+        {"do": "set", "key": "decision", "value": "yes", "step": "check"},
+        {"do": "finish", "step": "check", "changes": [{"key": "decision", "value": "yes"}]},
+        {"do": "pause", "last": {"decision": "check"}},
+        {"do": "set", "key": "decision", "value": "pending"},
+        {"do": "reach", "step": "check"},
+        {"do": "expect", "key": "decision", "value": "yes"},
+        {"do": "set", "key": "decision", "value": "no"},
+        {"do": "set", "key": "reviewed", "value": true},
+        {"do": "pause"},
+        {"do": "set", "key": "decision", "value": "pending"},
+        {"do": "reach", "step": "check"}
+      ],
+      "values": {"decision": "pending", "reviewed": true}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "a step that runs only once sets what an earlier one set, and the run doesn't get to it again",
+      "acts": [
+        {"do": "start", "step": "load"},
+        {"do": "set", "key": "status", "value": "loaded", "step": "load"},
+        {"do": "finish", "step": "load", "changes": [{"key": "status", "value": "loaded"}]},
+        {"do": "start", "step": "notify"},
+        {"do": "set", "key": "status", "value": "notified", "step": "notify"},
+        {"do": "set", "key": "notified", "value": true, "step": "notify"},
+        {"do": "finish", "step": "notify", "changes": [{"key": "status", "value": "notified"}, {"key": "notified", "value": true}]},
+        {"do": "pause", "last": {"status": "notify", "notified": "notify"}},
+        {"do": "reach", "step": "load"}
+      ],
+      "values": {"status": "notified", "notified": true}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "the same when the workflow sets the key to what it read first",
+      "acts": [
+        {"do": "get", "key": "status", "as": "none"},
+        {"do": "set", "key": "status", "value": "new"},
+        {"do": "start", "step": "load"},
+        {"do": "set", "key": "status", "value": "loaded", "step": "load"},
+        {"do": "finish", "step": "load", "changes": [{"key": "status", "value": "loaded"}]},
+        {"do": "start", "step": "notify"},
+        {"do": "set", "key": "status", "value": "notified", "step": "notify"},
+        {"do": "set", "key": "notified", "value": true, "step": "notify"},
+        {"do": "finish", "step": "notify", "changes": [{"key": "status", "value": "notified"}, {"key": "notified", "value": true}]},
+        {"do": "pause", "last": {"status": "notify", "notified": "notify"}},
+        {"do": "get", "key": "status", "as": "status"},
+        {"do": "set", "key": "status", "value": "notified"},
+        {"do": "reach", "step": "load"}
+      ],
+      "values": {"status": "notified", "notified": true}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "the workflow sets a key to what it did before the pause, which a step had changed in between",
+      "acts": [
+        {"do": "set", "key": "status", "value": "idle"},
+        {"do": "start", "step": "run"},
+        {"do": "set", "key": "status", "value": "running", "step": "run"},
+        {"do": "finish", "step": "run", "changes": [{"key": "status", "value": "running"}]},
+        {"do": "set", "key": "status", "value": "idle"},
+        {"do": "set", "key": "done", "value": true},
+        {"do": "pause"},
+        {"do": "set", "key": "status", "value": "idle"},
+        {"do": "reach", "step": "run"}
+      ],
+      "values": {"status": "idle", "done": true}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "the workflow fills in defaults in an object of texts and numbers that it read, and a step edits it",
+      "acts": [
+        {"do": "get", "key": "c", "as": "none"},
+        {"do": "set", "key": "c", "value": {"ok": 0, "wf": 0}},
+        {"do": "start", "step": "check"},
+        {"do": "get", "key": "c", "as": "c", "step": "check"},
+        {"do": "put", "in": "c", "at": "ok", "value": 1},
+        {"do": "finish", "step": "check", "changes": [{"key": "c", "value": {"ok": 1, "wf": 0}, "edited": [[[], []]]}]},
+        {"do": "pause", "last": {"c": "check"}},
+        {"do": "get", "key": "c", "as": "saved"},
+        {"do": "set", "key": "c", "value": {"ok": 1, "wf": 0, "new": 0}},
+        {"do": "reach", "step": "check"}
+      ],
+      "values": {"c": {"ok": 1, "wf": 0, "new": 0}}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "the workflow sets a key again without reading it, and the step after it was the last to change it",
+      "acts": [
+        {"do": "set", "key": "status", "value": "started"},
+        {"do": "start", "step": "pay"},
+        {"do": "set", "key": "status", "value": "paid", "step": "pay"},
+        {"do": "finish", "step": "pay", "changes": [{"key": "status", "value": "paid"}]},
+        {"do": "pause", "last": {"status": "pay"}},
+        {"do": "set", "key": "status", "value": "started"},
+        {"do": "reach", "step": "pay"}
+      ],
+      "values": {"status": "paid"}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "the same once more after a pause where nothing changed the key",
+      "acts": [
+        {"do": "set", "key": "status", "value": "started"},
+        {"do": "start", "step": "pay"},
+        {"do": "set", "key": "status", "value": "paid", "step": "pay"},
+        {"do": "finish", "step": "pay", "changes": [{"key": "status", "value": "paid"}]},
+        {"do": "pause", "last": {"status": "pay"}},
+        {"do": "set", "key": "status", "value": "started"},
+        {"do": "reach", "step": "pay"},
+        {"do": "start", "step": "other"},
+        {"do": "set", "key": "n", "value": 1, "step": "other"},
+        {"do": "finish", "step": "other", "changes": [{"key": "n", "value": 1}]},
+        {"do": "pause", "last": {"status": "pay", "n": "other"}},
+        {"do": "reach", "step": "pay"},
+        {"do": "pause", "last": {"status": "pay", "n": "other"}},
+        {"do": "set", "key": "status", "value": "started"},
+        {"do": "reach", "step": "pay"},
+        {"do": "reach", "step": "other"}
+      ],
+      "values": {"status": "paid", "n": 1}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "the same with a key that the step deleted",
+      "acts": [
+        {"do": "set", "key": "hold", "value": true},
+        {"do": "start", "step": "ship"},
+        {"do": "delete", "key": "hold", "step": "ship"},
+        {"do": "finish", "step": "ship", "changes": [{"key": "hold", "deleted": true}]},
+        {"do": "pause", "last": {"hold": "ship"}},
+        {"do": "set", "key": "hold", "value": true},
+        {"do": "reach", "step": "ship"}
+      ],
+      "values": {}, "absent": ["hold"], "unreadable": []
+    },
+    {
+      "name": "the same with a key that the step cleared, and one that it didn't",
+      "acts": [
+        {"do": "set", "key": "hold", "value": true},
+        {"do": "start", "step": "reset"},
+        {"do": "clear", "step": "reset"},
+        {"do": "finish", "step": "reset", "changes": []},
+        {"do": "set", "key": "n", "value": 1},
+        {"do": "pause", "last": {"hold": "reset"}},
+        {"do": "set", "key": "hold", "value": true},
+        {"do": "set", "key": "n", "value": 0},
+        {"do": "reach", "step": "reset"}
+      ],
+      "values": {"n": 0}, "absent": ["hold"], "unreadable": []
+    },
+    {
+      "name": "a key that a step deleted and a later one set stays as it was saved, when the run gets to only the first",
+      "acts": [
+        {"do": "start", "step": "reset"},
+        {"do": "delete", "key": "draft", "step": "reset"},
+        {"do": "set", "key": "n", "value": 1, "step": "reset"},
+        {"do": "finish", "step": "reset", "changes": [{"key": "draft", "deleted": true}, {"key": "n", "value": 1}]},
+        {"do": "start", "step": "write"},
+        {"do": "set", "key": "draft", "value": "text", "step": "write"},
+        {"do": "finish", "step": "write", "changes": [{"key": "draft", "value": "text"}]},
+        {"do": "pause", "last": {"draft": "write", "n": "reset"}},
+        {"do": "reach", "step": "reset"}
+      ],
+      "values": {"draft": "text", "n": 1}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "a marker that the run gets to after a pause doesn't take the saved value from a key that got it back",
+      "saved": {"state": {"status": "paid"}, "through": {"at": 9, "last": {"status": 5}}},
+      "records": {
+        "pay": {"cleared_at": null, "changes": [{"key": "status", "value": "paid", "at": 5}]},
+        "one": {"cleared_at": null, "changes": [{"key": "status", "value": "sent", "at": 20}]},
+        "two": {"not_recorded": true, "at": 30}
+      },
+      "acts": [
+        {"do": "set", "key": "status", "value": "started"},
+        {"do": "reach", "step": "pay"},
+        {"do": "reach", "step": "one"},
+        {"do": "expect", "key": "status", "value": "sent"},
+        {"do": "reach", "step": "two"}
+      ],
+      "values": {"status": "paid"}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "a key whose value the saved state has lost stays lost, unless the workflow sets it again",
+      "saved": {"state": {}, "through": {"at": 9, "lost": ["doc", "notes"], "last": {"doc": 4}}},
+      "records": {
+        "first": {"cleared_at": null, "changes": [{"key": "doc", "value": "old", "at": 3}, {"key": "notes", "value": "old", "at": 3}]},
+        "large": {"cleared_at": null, "changes": [{"key": "doc", "at": 4, "too_large": true}]}
+      },
+      "acts": [
+        {"do": "set", "key": "notes", "value": "new"},
+        {"do": "reach", "step": "first"},
+        {"do": "reach", "step": "large"}
+      ],
+      "values": {"notes": "new"}, "absent": [], "unreadable": ["doc"]
+    },
+    {
+      "name": "a large change before the pause, where the workflow reads the key before it sets it again, and where it doesn't",
+      "acts": [
+        {"do": "set", "key": "a", "value": ""},
+        {"do": "set", "key": "b", "value": ""},
+        {"do": "start", "step": "write"},
+        {"do": "set", "key": "a", "value": {"$text": 40000}, "step": "write"},
+        {"do": "set", "key": "b", "value": {"$text": 40000}, "step": "write"},
+        {"do": "finish", "step": "write", "changes": [{"key": "a", "too_large": true}, {"key": "b", "value": {"$text": 40000}}]},
+        {"do": "pause", "last": {"a": "write", "b": "write"}},
+        {"do": "get", "key": "a", "as": "a"},
+        {"do": "set", "key": "a", "value": ""},
+        {"do": "set", "key": "b", "value": ""},
+        {"do": "reach", "step": "write"}
+      ],
+      "values": {"a": "", "b": {"$text": 40000}}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "a step that runs after an older SDK saved the state is recorded, and the next pause says what the state has",
+      "saved": {"state": {"rows": ["a"], "k": 0}},
+      "records": {
+        "old": {"cleared_at": null, "changes": [{"key": "rows", "value": [], "at": 5}]},
+        "late": {"cleared_at": null, "changes": [{"key": "k", "value": 9, "at": 6}]}
+      },
+      "acts": [
+        {"do": "set", "key": "k", "value": 5},
+        {"do": "reach", "step": "old"},
+        {"do": "reach", "step": "late"},
+        {"do": "expect", "key": "k", "value": 5},
+        {"do": "start", "step": "one"},
+        {"do": "set", "key": "k", "value": 1, "step": "one"},
+        {"do": "finish", "step": "one", "changes": [{"key": "k", "value": 1}]},
+        {"do": "pause", "last": {"k": "one"}},
+        {"do": "set", "key": "k", "value": 0},
+        {"do": "reach", "step": "old"},
+        {"do": "reach", "step": "late"},
+        {"do": "expect", "key": "k", "value": 0},
+        {"do": "reach", "step": "one"}
+      ],
+      "values": {"rows": ["a"], "k": 1}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "a pause after a step failed twice names the step in it that was the last to change the key",
+      "acts": [
+        {"do": "start", "step": "outer"},
+        {"do": "set", "key": "status", "value": "none", "step": "outer"},
+        {"do": "start", "step": "inner", "inside": "outer"},
+        {"do": "set", "key": "status", "value": "done", "step": "inner"},
+        {"do": "finish", "step": "inner", "changes": [{"key": "status", "value": "done"}]},
+        {"do": "try_again", "step": "outer"},
+        {"do": "set", "key": "status", "value": "none", "step": "outer"},
+        {"do": "reach", "step": "inner", "inside": "outer"},
+        {"do": "try_again", "step": "outer"},
+        {"do": "pause", "last": {"status": "inner"}},
+        {"do": "start", "step": "outer"},
+        {"do": "set", "key": "status", "value": "none", "step": "outer"},
+        {"do": "reach", "step": "inner", "inside": "outer"},
+        {"do": "expect", "key": "status", "value": "done"},
+        {"do": "finish", "step": "outer", "changes": [{"key": "status", "value": "done"}]}
+      ],
+      "values": {"status": "done"}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "an item that the workflow took stays the one in the list, where two steps added to the list before a pause",
+      "acts": [
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "start", "step": "a"},
+        {"do": "get", "key": "rows", "as": "rows", "step": "a"},
+        {"do": "append", "in": "rows", "value": "a", "step": "a"},
+        {"do": "finish", "step": "a", "changes": [{"key": "rows", "value": [{"id": 1}, "a"], "edited": [[[], []]]}]},
+        {"do": "start", "step": "b"},
+        {"do": "get", "key": "rows", "as": "rows", "step": "b"},
+        {"do": "append", "in": "rows", "value": "b", "step": "b"},
+        {"do": "finish", "step": "b", "changes": [{"key": "rows", "value": [{"id": 1}, "a", "b"], "edited": [[[], []]]}]},
+        {"do": "pause", "last": {"rows": "b"}},
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "reach", "step": "a"},
+        {"do": "reach", "step": "b"},
+        {"do": "put", "in": "item", "at": "done", "value": true}
+      ],
+      "values": {"rows": [{"id": 1, "done": true}, "a", "b"]}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "the same where a step edited the item",
+      "acts": [
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "start", "step": "b"},
+        {"do": "get", "key": "rows", "as": "rows", "step": "b"},
+        {"do": "get", "key": "rows", "path": [0], "as": "first", "step": "b"},
+        {"do": "put", "in": "first", "at": "seen", "value": true, "step": "b"},
+        {"do": "finish", "step": "b", "changes": [{"key": "rows", "value": [{"id": 1, "seen": true}], "edited": [[[], []], [[0], [0]]]}]},
+        {"do": "pause", "last": {"rows": "b"}},
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "reach", "step": "b"},
+        {"do": "put", "in": "item", "at": "done", "value": true}
+      ],
+      "values": {"rows": [{"id": 1, "seen": true, "done": true}]}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "known limit: an item that the workflow took isn't the one in the list after a pause, where an earlier step put one before it. Its edit is missing, and never in the other one",
+      "acts": [
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "start", "step": "a"},
+        {"do": "get", "key": "rows", "as": "rows", "step": "a"},
+        {"do": "insert", "in": "rows", "at": 0, "value": {"id": 0}, "step": "a"},
+        {"do": "finish", "step": "a", "changes": [{"key": "rows", "value": [{"id": 0}, {"id": 1}], "edited": [[[], []], [[0], null], [[1], [0]]]}]},
+        {"do": "start", "step": "b"},
+        {"do": "get", "key": "rows", "as": "rows", "step": "b"},
+        {"do": "append", "in": "rows", "value": "b", "step": "b"},
+        {"do": "finish", "step": "b", "changes": [{"key": "rows", "value": [{"id": 0}, {"id": 1}, "b"], "edited": [[[], []]]}]},
+        {"do": "pause", "last": {"rows": "b"}},
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "reach", "step": "a"},
+        {"do": "reach", "step": "b"},
+        {"do": "put", "in": "item", "at": "done", "value": true}
+      ],
+      "values": {"rows": [{"id": 0}, {"id": 1}, "b"]}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "known limit: the same where the workflow put it there, and doesn't again after the pause",
+      "acts": [
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "get", "key": "rows", "as": "rows"},
+        {"do": "insert", "in": "rows", "at": 0, "value": {"id": 0}},
+        {"do": "set", "key": "moved", "value": true},
+        {"do": "start", "step": "b"},
+        {"do": "get", "key": "rows", "as": "rows", "step": "b"},
+        {"do": "append", "in": "rows", "value": "b", "step": "b"},
+        {"do": "finish", "step": "b", "changes": [{"key": "rows", "value": [{"id": 0}, {"id": 1}, "b"], "edited": [[[], []]]}]},
+        {"do": "pause", "last": {"rows": "b"}},
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "reach", "step": "b"},
+        {"do": "put", "in": "item", "at": "done", "value": true}
+      ],
+      "values": {"rows": [{"id": 0}, {"id": 1}, "b"], "moved": true}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "known limit: the same where two steps each put an item first",
+      "acts": [
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "start", "step": "a"},
+        {"do": "get", "key": "rows", "as": "rows", "step": "a"},
+        {"do": "insert", "in": "rows", "at": 0, "value": {"id": 0}, "step": "a"},
+        {"do": "finish", "step": "a", "changes": [{"key": "rows", "value": [{"id": 0}, {"id": 1}], "edited": [[[], []], [[0], null], [[1], [0]]]}]},
+        {"do": "start", "step": "b"},
+        {"do": "get", "key": "rows", "as": "rows", "step": "b"},
+        {"do": "insert", "in": "rows", "at": 0, "value": {"id": 9}, "step": "b"},
+        {"do": "finish", "step": "b", "changes": [{"key": "rows", "value": [{"id": 9}, {"id": 0}, {"id": 1}], "edited": [[[], []], [[0], null], [[1], [0]], [[2], [1]]]}]},
+        {"do": "pause", "last": {"rows": "b"}},
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "reach", "step": "a"},
+        {"do": "reach", "step": "b"},
+        {"do": "put", "in": "item", "at": "done", "value": true}
+      ],
+      "values": {"rows": [{"id": 9}, {"id": 0}, {"id": 1}]}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "known limit: the same where the workflow put the first one there, and doesn't again after the pause",
+      "acts": [
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "get", "key": "rows", "as": "rows"},
+        {"do": "insert", "in": "rows", "at": 0, "value": {"id": 0}},
+        {"do": "set", "key": "moved", "value": true},
+        {"do": "start", "step": "b"},
+        {"do": "get", "key": "rows", "as": "rows", "step": "b"},
+        {"do": "insert", "in": "rows", "at": 0, "value": {"id": 9}, "step": "b"},
+        {"do": "finish", "step": "b", "changes": [{"key": "rows", "value": [{"id": 9}, {"id": 0}, {"id": 1}], "edited": [[[], []], [[0], null], [[1], [0]], [[2], [1]]]}]},
+        {"do": "pause", "last": {"rows": "b"}},
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "reach", "step": "b"},
+        {"do": "put", "in": "item", "at": "done", "value": true}
+      ],
+      "values": {"rows": [{"id": 9}, {"id": 0}, {"id": 1}], "moved": true}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "known limit: the same where a step set another list, and the next one edited the item in it",
+      "acts": [
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "start", "step": "a"},
+        {"do": "get", "key": "rows", "as": "rows", "step": "a"},
+        {"do": "set", "key": "rows", "value": [{"id": 5}], "step": "a"},
+        {"do": "finish", "step": "a", "changes": [{"key": "rows", "value": [{"id": 5}]}]},
+        {"do": "start", "step": "b"},
+        {"do": "get", "key": "rows", "as": "rows", "step": "b"},
+        {"do": "get", "key": "rows", "path": [0], "as": "first", "step": "b"},
+        {"do": "put", "in": "first", "at": "seen", "value": true, "step": "b"},
+        {"do": "finish", "step": "b", "changes": [{"key": "rows", "value": [{"id": 5, "seen": true}], "edited": [[[], []], [[0], [0]]]}]},
+        {"do": "pause", "last": {"rows": "b"}},
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "reach", "step": "a"},
+        {"do": "reach", "step": "b"},
+        {"do": "put", "in": "item", "at": "done", "value": true}
+      ],
+      "values": {"rows": [{"id": 5, "seen": true}]}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "known limit: the same where the workflow put an item first, which the step then edited",
+      "acts": [
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "get", "key": "rows", "as": "rows"},
+        {"do": "insert", "in": "rows", "at": 0, "value": {"id": 0}},
+        {"do": "set", "key": "moved", "value": true},
+        {"do": "start", "step": "b"},
+        {"do": "get", "key": "rows", "as": "rows", "step": "b"},
+        {"do": "get", "key": "rows", "path": [0], "as": "first", "step": "b"},
+        {"do": "put", "in": "first", "at": "seen", "value": true, "step": "b"},
+        {"do": "finish", "step": "b", "changes": [{"key": "rows", "value": [{"id": 0, "seen": true}, {"id": 1}], "edited": [[[], []], [[0], [0]]]}]},
+        {"do": "pause", "last": {"rows": "b"}},
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "reach", "step": "b"},
+        {"do": "put", "in": "item", "at": "done", "value": true}
+      ],
+      "values": {"rows": [{"id": 0, "seen": true}, {"id": 1}], "moved": true}, "absent": [], "unreadable": []
     }
   ]
 }

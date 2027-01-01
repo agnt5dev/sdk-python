@@ -75,11 +75,84 @@ async def test_an_edit_through_a_held_dict_stays_after_an_answer(base, journal):
         report = {"items": []}
         ctx.state.set("log", report)
         await ctx.step("add", lambda: ctx.state.get("log")["items"].append("one"), key="add")
+        await ctx.wait_for_user("Go?")
+        report["approved"] = True
+        return ctx.state.get("log")
+
+    assert await after_answer(base, journal, handler) == {"items": ["one"], "approved": True}
+
+
+async def test_known_limit_an_edit_between_a_step_and_a_question_hides_the_steps_change(
+    base,  # noqa: F811
+    journal,  # noqa: F811
+):
+    """The saved state has both, and the workflow makes its edit again. So it gets what it has
+    without recorded changes."""
+
+    async def handler(ctx):
+        report = {"items": []}
+        ctx.state.set("log", report)
+        await ctx.step("add", lambda: ctx.state.get("log")["items"].append("one"), key="add")
         report["approved"] = True
         await ctx.wait_for_user("Go?")
         return ctx.state.get("log")
 
-    assert await after_answer(base, journal, handler) == {"items": ["one"], "approved": True}
+    left = {"items": [], "approved": True}
+    assert await after_answer(base, journal, handler) == left
+    assert await after_answer(without_recovery(base), journal, handler) == left
+
+
+async def test_known_limit_edits_in_a_list_that_two_steps_changed_are_missing_after_a_question(
+    base,  # noqa: F811
+    journal,  # noqa: F811
+):
+    """Only the second step puts the saved value back, and the list isn't as that step found it:
+    it lacks the first one's entry. So it could be another list."""
+
+    async def handler(ctx):
+        items = []
+        ctx.state.set("log", {"items": items})
+        await ctx.step("first", lambda: items.append("first"), key="first")
+        await ctx.step("second", lambda: items.append("second"), key="second")
+        await ctx.wait_for_user("Go?")
+        items.append("workflow")
+        return ctx.state.get("log")
+
+    left = {"items": ["first", "second"]}
+    assert await after_answer(base, journal, handler) == left
+    left = {"items": ["workflow"]}
+    assert await after_answer(without_recovery(base), journal, handler) == left
+
+
+async def test_an_object_that_a_step_replaced_gets_no_edits_of_the_new_one(base, journal):  # noqa: F811
+    async def handler(ctx):
+        first = {"id": 1}
+        ctx.state.set("order", first)
+        await ctx.step("replace", lambda: ctx.state.set("order", {"id": 2}), key="replace")
+        await ctx.step("pay", lambda: ctx.state.get("order").update(paid=True), key="pay")
+        await ctx.wait_for_user("Go?")
+        first["cancelled"] = True
+        return ctx.state.get("order")
+
+    assert await after_answer(base, journal, handler) == {"id": 2, "paid": True}
+
+
+async def test_known_limit_an_object_that_the_workflow_replaced_once_gets_them(base, journal):  # noqa: F811
+    """After the pause the run skips the code that replaced it, and nothing shows that it did."""
+
+    async def handler(ctx):
+        first = {"id": 1}
+        ctx.state.set("order", first)
+        if not ctx.state.get("replaced"):
+            ctx.state.set("order", {"id": 2})
+            ctx.state.set("replaced", True)
+        await ctx.step("pay", lambda: ctx.state.get("order").update(paid=True), key="pay")
+        await ctx.wait_for_user("Go?")
+        first["cancelled"] = True
+        return ctx.state.get("order")
+
+    left = {"id": 2, "paid": True, "cancelled": True}
+    assert await after_answer(base, journal, handler) == left
 
 
 async def test_a_step_beside_one_that_is_tried_again_keeps_what_it_added(base, journal):  # noqa: F811
@@ -185,8 +258,8 @@ async def test_setting_the_dict_a_key_already_holds_keeps_it_held(base, journal)
             ctx.state.set("log", log)
 
         await ctx.step("add", add, key="add")
-        report["approved"] = True
         await ctx.wait_for_user("Go?")
+        report["approved"] = True
         return ctx.state.get("log")
 
     assert await after_answer(base, journal, handler) == {"items": ["one"], "approved": True}
@@ -224,8 +297,8 @@ async def test_a_new_dict_that_keeps_a_held_list_keeps_it_held(base, journal):  
             ctx.state.set("log", {**log, "status": "ok"})
 
         await ctx.step("add", add, key="add")
-        items.append("two")
         await ctx.wait_for_user("Go?")
+        items.append("two")
         return ctx.state.get("log")
 
     wanted = {"items": ["one", "two"], "status": "ok"}
@@ -238,14 +311,13 @@ async def test_an_item_that_the_step_left_alone_stays_held(base, journal):  # no
         second = ctx.state.get("rows")[1]
         second["seen"] = True
         await ctx.step("mark", lambda: ctx.state.get("rows")[0].update(sent=True), key="mark")
-        second["approved"] = True
         await ctx.wait_for_user("Go?")
-        second["done"] = True
+        second["approved"] = True
         return ctx.state.get("rows")
 
     assert await after_answer(base, journal, handler) == [
         {"id": "a", "sent": True},
-        {"id": "b", "seen": True, "approved": True, "done": True},
+        {"id": "b", "seen": True, "approved": True},
     ]
 
 
@@ -687,11 +759,20 @@ async def test_an_object_set_again_after_a_sleep_stays_that_object(base, journal
     assert warned and not any("report" in text or "secret" in text for text in warned)
 
 
-async def test_a_large_text_that_replaced_an_object_comes_back_after_a_sleep(base, journal):  # noqa: F811
+async def test_known_limit_a_large_text_that_replaced_an_object_is_missing_after_a_sleep(
+    base,  # noqa: F811
+    journal,  # noqa: F811
+    caplog,
+):
+    """Its record doesn't say that it was a text, so it could be the object as a dict."""
+
     async def handler(ctx):
         ctx.state.set("report", Report())
         await ctx.step("write", lambda: ctx.state.set("report", "x" * 70_000), key="write")
         await ctx.sleep(1, name="wait")
-        return len(ctx.state.get("report"))
+        return type(ctx.state.get("report")).__name__
 
-    assert await after_a_sleep(base, journal, handler) == 70_000
+    assert await after_a_sleep(without_recovery(base), journal, handler) == "Report"
+    journal.clear()
+    assert await after_a_sleep(base, journal, handler) == "Report"
+    assert "is missing" in caplog.text

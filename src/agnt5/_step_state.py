@@ -3,11 +3,15 @@
 A finished step isn't run again when its run goes on, so its changes to
 ``ctx.state`` have to come back with its result. State comes back for steps that
 run one at a time: such a step records its last change to each key with its
-outcome, and a run that skips the step makes them again. Where it isn't clear
-that this is right, the key is left alone, as it was before there were records.
+outcome, and a run that skips the step makes them again.
 
 Each change has an ``at``: a clock that never goes back within a run. Of two
 recorded changes to one key the later one wins.
+
+After a pause the saved state wins over every change recorded before it. It has
+them all, and the run can skip the code that changed a key since. One case puts
+the saved value back: code that runs again set the key without having read it, and
+the step was the last to change that key before the pause. See ``_lacks_saved``.
 
 A step runs alone when no other step, question or sleep is open from its call
 until its caller gets the result. Another one that changed the state only records
@@ -26,18 +30,21 @@ Known limits:
 
 - An entry that workflow code adds to a list after a recorded edit of it keeps
   that edit there when the run gets to a marker.
-- What workflow code edits while the one step that uses the same value runs is
-  there twice on another worker: the step recorded it, and the code runs again.
-  After a pause one of the two changes can be missing. Only what that code
-  changes before the step's own code starts is noticed.
-- Workflow code that copies every level of a saved value, or a value with only
-  text and numbers in it, and sets that again after a pause can lose what was
-  changed later than the last recorded change. See ``_is_made_of_the_saved``.
+- What workflow code edits while the code of a step runs can be there twice on
+  another worker, whether that step uses the value or not: the step recorded the
+  edit, and the code runs again. Or the step's own change is missing, after a
+  pause or when a step around it is tried again. Only what that code changes
+  before the step's own code starts is noticed.
+- Code between two skipped steps reads the saved state after a pause, not what
+  the first step left.
+- Workflow code that sets a value, and edits it again after a step, without a
+  check whether it did so before the pause, loses the step's change.
 - Results of steps side by side that workflow code collects in the state are
   changes beside the steps that still run, so little of such a run is recorded.
 - A pause can save the state before the run gets to a step that an earlier worker
-  finished, if branches sleep with something else than ``ctx.sleep``. A large
-  value or an edit by that step counts as saved, and is missing.
+  finished, if branches sleep with something else than ``ctx.sleep``, or in a
+  step that is tried again and changes the same keys first. That step's changes
+  count as saved, and are missing.
 - What a finished step left running edits in an object it took before the step
   ended isn't seen.
 - A step that replaces a list with a copy, fails and is tried again can lose
@@ -45,10 +52,16 @@ Known limits:
 - What a step edits in an object that isn't JSON, such as a dataclass, is
   missing when the run set the object again. Without the step reading the object
   from the state, the edit isn't seen at all.
+- Code sets a list or dict, and keeps hold of one inside it. When it sets it
+  again after a pause, and more than one change before the pause was made in
+  there, what the code then edits in the inner one can be missing: what is held
+  isn't what the last step found. See ``_held_values.updated``. Only the value
+  itself is still the one that code holds.
+- If workflow code replaced that value, and doesn't again after the pause, an
+  edit of the old one goes into the new one.
 - When a step's changes together pass 64 KiB, its record can have a value without
-  where the parts of it were. After a pause, edits through an item that code held
-  can then be missing. If a worker was also lost before the pause, what the
-  workflow added after the step can be there twice.
+  where the parts of it were. Edits through an item that code held can then be
+  missing.
 """
 
 from __future__ import annotations
@@ -71,6 +84,7 @@ from ._held_values import (
     ONLY_THE_VALUE,
     Before,
     Kept,
+    NotAsFoundError,
     cant_compare,
     json_kind,
     json_name,
@@ -133,10 +147,8 @@ class _Change:
     follows: tuple[StepChanges, int] | None = None
     #: The value was only edited in place: code that holds it still does.
     edit: bool = False
-    #: For a recorded change, the containers it kept, if any. For one without its
-    #: value, a digest of what the step left.
+    #: For a recorded change, the containers it kept, if any.
     kept: Kept | None = None
-    digest: str | None = None
     recorded: bool = False
     #: False for a recorded change that lost to the one the key has.
     won: bool = True
@@ -165,15 +177,18 @@ class _Saved:
 
     def __init__(self, raw_state: str | None, raw_through: str | None) -> None:
         self._raw = raw_state
+        # Without a mark, an older SDK saved it, or a worker with this turned off.
+        # Nothing says then which changes it has, so it counts as having them all.
+        self.unmarked = bool(raw_state) and not raw_through
         self._values: dict[str, Any] | None = None
         through = _parse_through(raw_through)
-        self.newest: int = through.get("at", 0)
+        #: What was recorded by then is in the state, or was followed up there.
+        self.newest: float = math.inf if self.unmarked else through.get("at", 0)
+        #: For each key that a step changed last, the ``at`` its record has.
+        self.last: dict[Any, int] = through.get("last", {})
         self.lost: set[Any] = set(through.get("lost", ()))
         self.all_lost: bool = through.get("all_lost", False)
         self.not_lost: set[Any] = set(through.get("not_lost", ()))
-        # When the run last saved changes that no record has. A change recorded by
-        # then can be older than what the saved state has for its key.
-        self.not_recorded_at: int = through.get("not_recorded_at", 0)
 
     @property
     def values(self) -> dict[str, Any]:
@@ -183,8 +198,12 @@ class _Saved:
             values = self._values = json.loads(self._raw) if self._raw else {}
         return values
 
-    def lacks(self, key: Any) -> bool:
-        return key in self.lost or (self.all_lost and key not in self.not_lost)
+    def value(self, key: Any) -> Any:
+        """What it has for ``key``, as a copy, as the run may edit it."""
+        if key in self.values:
+            return json.loads(json.dumps(self.values[key]))
+        lost = key in self.lost or (self.all_lost and key not in self.not_lost)
+        return _UNKNOWN if lost else _DELETED
 
 
 def _parse_through(raw: str | None) -> dict[str, Any]:
@@ -197,13 +216,15 @@ def _parse_through(raw: str | None) -> dict[str, Any]:
             "lost": list,
             "all_lost": bool,
             "not_lost": list,
-            "not_recorded_at": int,
+            "last": dict,
         }
         if not isinstance(through, dict) or any(
             not isinstance(through[name], kind) for name, kind in kinds.items() if name in through
         ):
             raise ValueError("unexpected shape")
-        if any(type(through.get(name, 0)) is not int for name in ("at", "not_recorded_at")):
+        if any(
+            type(at) is not int for at in (through.get("at", 0), *through.get("last", {}).values())
+        ):
             raise ValueError("an 'at' is not a whole number")
         if any(
             not isinstance(key, str)
@@ -255,9 +276,8 @@ def _read_record(payload: bytes) -> _Record:
                 value = entry["value"]
             change = _Change(at(entry["at"]), value, 0, None, recorded=True)
             if value is not _DELETED:
-                change.digest = entry.get("sha256")
                 if "edited" in entry:
-                    change.kept = Kept.read(entry["edited"])
+                    change.kept = Kept.read(entry["edited"], entry.get("before"))
                     change.edit = change.kept.outermost
             changes.append((entry["key"], change))
         return _Record(every, changes)
@@ -283,15 +303,6 @@ def _as_json(value: Any) -> bytes | None:
         )
     except Exception:
         return None
-
-
-def _json_kind(value: Any) -> type | None:
-    return str if isinstance(value, str) else json_kind(value)
-
-
-def _digest(value: Any) -> str:
-    """Of a value that was read back from JSON."""
-    return hashlib.sha256(_as_json(value) or b"").hexdigest()
 
 
 def _before(value: Any) -> Before:
@@ -328,7 +339,7 @@ class StepStateLog:
         self._saved = _Saved(raw_state, raw_through)
         self._latest = _Latest()
         self._seq = 0
-        self._newest = self._saved.newest
+        self._newest = time.time_ns() // 1000 if self._saved.unmarked else int(self._saved.newest)
         # When each key was last set or deleted here, and by which step or
         # record. An edit in place isn't here: the key holds the same object.
         self._set_seq: dict[Any, int] = {}
@@ -337,10 +348,17 @@ class StepStateLog:
         self._edit_seq: dict[Any, int] = {}
         # When code outside steps got the outcomes of steps, see ``StepChanges.replay``.
         self._outcomes: list[tuple[float, int]] = []
-        # Keys that code which runs again set, deleted or cleared here.
-        self._set_again: set[Any] = set()
-        # Keys that lack what a finished step changed, see ``_put_saved``.
+        # Keys that code which runs again set, deleted or cleared here, each with
+        # whether it had read the key before, and the keys that were read.
+        self._set_again: dict[Any, bool] = {}
+        self._read: set[Any] = set()
+        # For each key that a step changed last, the ``at`` its record has.
+        self._last: dict[Any, int] = dict(self._saved.last)
+        # Keys that lack what a finished step changed, as they can't take it.
         self._behind: set[Any] = set()
+        # Keys that still have a value which a finished step had replaced before
+        # the pause. A later step's edit was in the new one.
+        self._outdated: set[Any] = set()
         # What this worker has already, as it made the change or brought it back:
         # each recorded change, by step, key and ``at``, with the key here, when
         # it had it, and whether the key got it.
@@ -366,7 +384,7 @@ class StepStateLog:
         self._own_then: dict[Any, Before] = {}
         # What was recorded by then isn't brought back: a later change is in no
         # record, and half of what the run had can be worse than nothing.
-        self._not_before = self._saved.not_recorded_at
+        self._not_before = 0
         # When code outside steps last cleared the state.
         self._cleared = 0
         self._warned = False
@@ -374,13 +392,8 @@ class StepStateLog:
         self._waits = 0
         # What work that a finished step left running was the last to read, to see later whether it edited that.
         self._late_reads: dict[Any, tuple[StepChanges, Any, bytes]] = {}
-        # Keys that still hold what the saved state gave them, never handed out.
-        self._unread: set[Any] = set(self._saved.values) if raw_state else set()
         # Once the state was handed out as a dict, a key can change unseen.
         self._handed_out = False
-        # How a saved list or dict was when it was first handed out. Code can make
-        # a new value of it.
-        self._handed_saved: dict[Any, Before] = {}
         self._lost: set[Any] = {key for key in self._saved.lost if key not in self._saved.values}
         self._all_lost = self._saved.all_lost
         # When the state was last cleared while every key was lost.
@@ -394,7 +407,7 @@ class StepStateLog:
         self._reading: set[StepChanges] = set()
         # Keys whose list or dict other code can hold, as the state handed it
         # out or was given it, and how each was when that was last looked at.
-        self._held: dict[Any, Before | None] = {}
+        self._held: dict[Any, Before] = {}
         # The steps that were called and didn't end, each with the held values
         # as they were when its code started, and those whose code runs now.
         self._called: dict[StepChanges, dict[Any, Before]] = {}
@@ -406,6 +419,7 @@ class StepStateLog:
     def read(self, key: Any) -> None:
         """Before ``key``'s value is handed out."""
         with self.lock:
+            self._read.add(key)
             if self._is_lost(key):
                 raise _LostStateValueError(
                     f"The value of ctx.state[{key!r}] is lost. A finished step set it, and it "
@@ -420,9 +434,6 @@ class StepStateLog:
             # records. An edit from here on is of the code that reads now.
             self._note_late_edit(key)
             self._late_reads.pop(key, None)
-            if key in self._unread and key not in self._set_seq and json_kind(value) is not None:
-                self._handed_saved[key] = _before(value)
-            self._unread.discard(key)
             self._hand_out(key, value)
             fingerprint: bytes | None = None
             left_by = self._left_running()
@@ -487,7 +498,9 @@ class StepStateLog:
         self._seq += 1
         keys = {*self._values, *self._lost, *self._set_seq}
         self._set_seq.update(dict.fromkeys(keys, self._seq))
-        self._set_again.update(keys)
+        for key in keys:
+            self._set_again.setdefault(key, self._was_read(key))
+        self._last.clear()
         self._held.clear()
         for held in self._compared():
             held.clear()
@@ -496,7 +509,6 @@ class StepStateLog:
         self._values.clear()
         for step in self._have_whole:
             step._whole = {}
-        self._unread.clear()
         self._lost.clear()
         self._not_lost.clear()
         self._all_lost = False
@@ -550,20 +562,22 @@ class StepStateLog:
         with self.lock:
             for key in list(self._late_reads):
                 self._note_late_edit(key)
-            if any(step._edited_beside() for step in self._running if step._beside):
-                self._not_recorded()
+            for key in list(self._held):
+                if json_kind(self._values.get(key)) is not None:
+                    self._as_now(key, self._values[key])
             through: dict[str, Any] = {}
             if self._newest:
                 through["at"] = self._newest
+            # An edit of the whole state as a dict would go unseen.
+            named = [] if self._handed_out else [key for key in self._last if isinstance(key, str)]
+            if named:
+                through["last"] = {key: self._last[key] for key in sorted(named)}
             if self._lost:
                 through["lost"] = sorted(map(str, self._lost))
             if self._all_lost:
                 through["all_lost"] = True
                 if self._not_lost:
                     through["not_lost"] = sorted(map(str, self._not_lost))
-            not_recorded_at = self._newest if self._has_gap else self._saved.not_recorded_at
-            if not_recorded_at:
-                through["not_recorded_at"] = not_recorded_at
             return through
 
     # The rest is for StepChanges.
@@ -576,9 +590,10 @@ class StepStateLog:
         if not self._warned:
             self._warned = True
             logger.warning(
-                "What step %s changed in ctx.state isn't recorded, as it didn't run alone. If the "
-                "worker is lost before the run next pauses, this change and later ones are "
-                "missing. State comes back for steps that run one at a time.",
+                "ctx.state changed while step %s ran beside other work, which can't be recorded. If "
+                "the worker is lost before the run next pauses, every change that steps made since "
+                "the last pause is missing. Return results from steps that run side by side, and "
+                "change ctx.state once all of them are done.",
                 step,
             )
 
@@ -608,7 +623,7 @@ class StepStateLog:
         both, as its edit can't be told from the rest.
         """
         self._newest = max(self._newest, at)
-        if at <= self._saved.not_recorded_at:
+        if at <= self._saved.newest:
             # The saved state has the change.
             return
         self._not_recorded()
@@ -701,23 +716,25 @@ class StepStateLog:
 
     def _given(self, key: Any, value: Any) -> None:
         """Code that runs again set or deleted ``key``."""
-        self._set_again.add(key)
+        self._set_again.setdefault(key, self._was_read(key))
         self._own.pop(key, None)
         self._left.pop(key, None)
         self._forget_held(key)
         if json_kind(value) is not None:
             self._hand_out(key, value)
 
+    def _was_read(self, key: Any) -> bool:
+        return self._handed_out or key in self._read
+
     def _hand_out(self, key: Any, value: Any) -> None:
         """Other code can hold ``value`` from here on."""
         if json_kind(value) is None:
             return
         missing = [held for held in self._compared() if key not in held]
-        before = self._as_now(key, value) if missing else None
-        if before is not None:
+        if missing or key not in self._held:
+            before = self._held[key] = self._as_now(key, value)
             for held in missing:
                 held[key] = before
-        self._held.setdefault(key, before)
 
     def _compared(self) -> list[dict[Any, Before]]:
         """All that is compared with the state once a step's code starts or ends."""
@@ -733,6 +750,7 @@ class StepStateLog:
             if known is not None and known.value is value:
                 self._seq += 1
                 self._edit_seq[key] = self._seq
+                self._last.pop(key, None)
             known = _before(value)
             if key in self._held:
                 self._held[key] = known
@@ -782,10 +800,12 @@ class StepStateLog:
 
     def _touch(self, key: Any, value: Any, *, edit: bool = False) -> None:
         self._seq += 1
+        self._last.pop(key, None)
         if not edit:
             self._set_seq[key] = self._seq
             self._edit_seq.pop(key, None)
             self._behind.discard(key)
+            self._outdated.discard(key)
         if self._handed_out:
             for whole in [step._whole for step in self._have_whole]:
                 if whole is None:
@@ -794,7 +814,6 @@ class StepStateLog:
                     whole[key] = self._values[key]
                 else:
                     whole.pop(key, None)
-        self._unread.discard(key)
         self._lost.discard(key)
         if self._all_lost:
             if value is _DELETED:
@@ -857,31 +876,36 @@ class StepStateLog:
         value.
         """
         held = self._values.get(key)
+        at = change.at
         if self._stays(key, change, change.step):
             change.value = held if key in self._values else _DELETED
+            if at <= self._saved.newest and not change.edit:
+                self._outdated.add(key)
             return False
-        self._keep_own(key)
-        try:
-            return self._apply_changed(key, change, held)
-        finally:
+        if at <= self._saved.newest:
+            # What other code left here goes, also when the run gets to a marker.
+            self._own.pop(key, None)
+            replaced = self._put_saved(key, change)
+        else:
+            self._keep_own(key)
+            replaced = self._apply_changed(key, change, held)
             own = self._own[key]
             if own is not None and own.value is held is not self._values.get(key):
                 self._own_then[key] = _before(held)
             self._left[key] = _before(self._values.get(key, _MISSING))
+        if key not in self._behind:
+            self._last[key] = at
+        return replaced
 
     def _apply_changed(self, key: Any, change: _Change, held: Any) -> bool:
-        if change.kept is not None and json_kind(held) is not None:
-            saved = change.at <= self._saved.newest and key not in self._set_seq
-            if saved or _same(held, change.value):
-                # What it holds has the change already: it is the saved value, or
-                # a copy that a step which ran again made of what it had. Where
-                # the parts were before the change says nothing about it.
-                change.value = held
-                return False
+        if change.kept is not None and json_kind(held) is not None and _same(held, change.value):
+            # What it holds has the change already: it is a copy that a step which
+            # ran again made of what it had. Where the parts were before the
+            # change says nothing about it.
+            change.value = held
+            return False
         if change.value is not _UNKNOWN:
             return self._hold(key, change, change.value, change.kept)
-        if change.at <= self._saved.newest:
-            return self._put_saved(key, change)
         if self._stays_an_object(key, change):
             return False
         # Also for one made on this worker, which only gets here once something
@@ -914,7 +938,11 @@ class StepStateLog:
             if key in before and before[key].value is held and before[key].unchanged()
         ]
         try:
-            value = updated(held, value, kept)
+            value = updated(held, value, kept, as_found=change.at > self._saved.newest)
+        except NotAsFoundError:
+            # An edit through a part of it is missing then. In another part it
+            # would be wrong.
+            return self._hold(key, change, value, ONLY_THE_VALUE if change.edit else None)
         except Exception as error:
             # A class of the workflow's own can refuse to be changed. The run
             # goes on with what it holds, as it does without recorded changes.
@@ -930,18 +958,18 @@ class StepStateLog:
         change.value = value
         if value is held:
             self._touch(key, held, edit=True)
-            now = _fingerprint(held) if unedited else None
-            if now is not None:
+            fingerprint = _fingerprint(held) if unedited else None
+            if fingerprint is not None:
                 for step in unedited:
-                    step._reads[key] = (held, now)
+                    step._reads[key] = (held, fingerprint)
         else:
             self._put(key, value)
             same_since = self._compared()
         if key in self._held:
             # Not an edit by other code.
-            self._held[key] = None
+            now = self._held[key] = _before(value)
             for before in same_since:
-                before[key] = self._as_now(key, value)
+                before[key] = now
         return True
 
     def _forget_held(self, key: Any) -> None:
@@ -951,57 +979,38 @@ class StepStateLog:
             held.pop(key, None)
 
     def _put_saved(self, key: Any, change: _Change) -> bool:
-        """Make ``key`` hold what the saved state has for it."""
-        if key not in self._saved.values:
-            # Without a value, but not lost: it was deleted before the pause.
-            change.value = _UNKNOWN if self._saved.lacks(key) else _DELETED
-            self._put(key, change.value)
-            return True
-        saved = self._saved.values[key]
-        held = self._values.get(key, _MISSING)
-        untouched = key in self._unread and not self._handed_out
-        if untouched or (held is not _MISSING and _same(held, saved)):
-            # Other code may hold it, and goes on to edit it.
-            change.value = held
-            return False
+        """Make ``key`` hold what the saved state has for it, which is what the
+        step left that recorded ``change``."""
         if self._stays_an_object(key, change):
             return False
-        kept = None
-        if change.digest is not None:
-            if change.digest == _digest(saved):
-                kept = change.kept
-            elif key in self._set_again and _json_kind(held) is _json_kind(saved):
-                # The saved value also has later edits, by code that runs again
-                # and has set the key here. It makes those edits again too, so
-                # with the saved value they would be there twice. A later step
-                # can bring this one's change back. A known limit: if none does,
-                # it is missing, as it is without recorded changes.
-                logger.warning(
-                    "What a finished step changed in a ctx.state value is missing: the value was "
-                    "too large to record with the step, and it changed again before the run "
-                    "paused. A later step may bring it back."
-                )
-                change.value = held
-                self._behind.add(key)
-                return False
-            elif change.edit:
-                # Nothing has set the key since the run went on, so it takes the
-                # saved value. Where the parts of that were isn't known.
-                kept = ONLY_THE_VALUE
-        # A copy for each use: the run may edit it.
-        replaced = self._hold(key, change, json.loads(json.dumps(saved)), kept)
-        if kept is None:
-            self._unread.add(key)
-        return replaced
+        change.value = self._saved.value(key)
+        if change.value is _UNKNOWN:
+            self._put(key, _UNKNOWN)
+            return True
+        kept = None if change.edit and key in self._outdated else change.kept
+        return self._hold(key, change, change.value, kept)
 
     def _stays(self, key: Any, change: _Change, step: StepChanges | None) -> bool:
         """Whether ``key`` keeps what it holds instead of a recorded change: it
         isn't clear that the change is newer."""
-        return (
-            change.at <= self._not_before
-            or self._is_made_of_the_saved(key, change.at)
-            or (step is not None and self._changed_since_asked(key, step))
-        )
+        if change.at <= self._saved.newest:
+            stays = not self._lacks_saved(key, change.at)
+        else:
+            stays = change.at <= self._not_before
+        return stays or (step is not None and self._changed_since_asked(key, step))
+
+    def _lacks_saved(self, key: Any, at: int) -> bool:
+        """Whether ``key`` lost its saved value, which the step left that made a
+        change ``at``.
+
+        The saved state is newer than what was recorded before. The run can have
+        skipped the code that changed it since, as with a loop that goes on from
+        a place in the state. So the change isn't made again. But code that runs
+        again can set a key to what it starts with, and the step that it then
+        skips was the last to change it. Code that read the key first can have
+        made the new value of the saved one.
+        """
+        return self._set_again.get(key) is False and self._saved.last.get(key) == at
 
     def _changed_since_asked(self, key: Any, step: StepChanges) -> bool:
         """Whether code outside steps changed ``key`` after the runtime was asked
@@ -1015,21 +1024,6 @@ class StepStateLog:
             self._as_now(key, value)
         return self._edit_seq.get(key, 0) > step._asked_at
 
-    def _is_made_of_the_saved(self, key: Any, at: int) -> bool:
-        """Whether ``key`` was set to a value made of the saved one, which has
-        what was changed by ``at``.
-
-        Workflow code often fills in defaults, as in ``{"items": [], **saved}``.
-        A recorded change would take out what the saved value had after it.
-        Known limit: this isn't seen when that code copied every level.
-        """
-        saved = self._handed_saved.get(key)
-        if saved is None or at > self._saved.newest or key not in self._set_seq:
-            return False
-        if key not in self._values:
-            return False
-        return saved.has_part_of(self._values[key])
-
     def _stays_an_object(self, key: Any, change: _Change) -> bool:
         """Whether ``key`` keeps an object of the workflow's own, such as a
         dataclass, instead of a step's change to it that isn't known.
@@ -1040,7 +1034,6 @@ class StepStateLog:
         held = self._values.get(key, _MISSING)
         if (
             change.value is not _UNKNOWN
-            or change.digest is not None
             or key not in self._set_again
             or held is _MISSING
             or _as_json(held) is not None
@@ -1297,6 +1290,8 @@ class StepChanges:
         with self._log.lock:
             for at in without_value:
                 self._log._made_here[at] = self._log._seq
+            if isinstance(self._written, _Written):
+                self._was_last()
         if isinstance(self._written, _NotRecorded):
             with self._log.lock:
                 self._log._markers_here.add((self._path, self._written.at))
@@ -1432,7 +1427,7 @@ class StepChanges:
         had = since or log._every_here.get((self._path, recorded_at), 0)
 
         # The keys that keep what they hold, worked out before any changes.
-        keys = {*log._values, *log._set_seq}
+        keys = {*log._values, *log._set_seq, *log._lost}
         stays = {*here, *(key for key in keys if log._stays(key, change, self))}
         if had:
             stays.update(key for key in {*log._set_seq, *log._values} if log._stands(key, had))
@@ -1484,23 +1479,19 @@ class StepChanges:
         log = self._log
         later = {*log._latest.by_key, *stays}
         replaced.update(dict.fromkeys({*log._values, *log._set_seq} - later, change))
+        if change.at <= log._saved.newest:
+            for key in {*log._values, *log._set_seq} - later:
+                log._apply(key, _Change(change.at, change.value, change.seq, self))
+            return
         held = log._values.keys() - later
         for key in held:
             log._keep_own(key)
-        if change.value is _UNKNOWN and change.at <= log._saved.newest:
-            for key in {*log._values, *log._saved.values, *log._lost} - later:
-                log._put_saved(key, _Change(change.at, _UNKNOWN, change.seq, self))
-            log._lost |= log._saved.lost - log._saved.values.keys() - later
-            log._all_lost = log._saved.all_lost
-            log._not_lost = (log._saved.not_lost - later) | self._known_absent(later)
-        else:
-            for key in held:
-                log._put(key, _DELETED)
-            log._lost &= later
-            log._all_lost = change.value is _UNKNOWN
-            log._not_lost = self._known_absent(later)
-        for key in held:
-            log._left[key] = _before(log._values.get(key, _MISSING))
+            log._put(key, _DELETED)
+            log._left[key] = _before(_MISSING)
+            log._last[key] = change.at
+        log._lost &= later
+        log._all_lost = change.value is _UNKNOWN
+        log._not_lost = self._known_absent(later)
 
     def _known_absent(self, keys: set[Any]) -> set[Any]:
         log = self._log
@@ -1607,11 +1598,26 @@ class StepChanges:
                 self._records_around = log._unrecorded
             for key, change in self._latest.by_key.items():
                 log._here[(self._path, json_name(key), change.at)] = (key, change.seq, change.won)
+                held = log._held.get(key)
+                if held is not None and held.value is change.value and not held.unchanged():
+                    # Its own edit, so that it isn't taken for one by other code.
+                    log._held[key] = _before(change.value)
+                    log._last.pop(key, None)
             if self._latest.every is not None:
                 every = self._latest.every
                 log._every_here[(self._path, every.at)] = every.seq
             # What another thread of it changes from here on isn't in the record.
             self._open = False
+
+    def _was_last(self) -> None:
+        """Note that the step was the last to change its keys, once its record
+        says how. What a failed try changed is in no record."""
+        log, every = self._log, self._latest.every
+        if every is not None:
+            log._last.update(
+                (key, every.at) for key, seq in log._set_seq.items() if seq == every.seq
+            )
+        log._last.update((key, change.at) for key, change in self._latest.by_key.items())
 
     def _let_go(self) -> None:
         """Keep no more of the state: each copy is kept up to date while it's here."""
@@ -1633,7 +1639,7 @@ class StepChanges:
         def note(key: Any, value: Any) -> None:
             log._touch(key, value, edit=True)
             log._note(steps, key, value, edit=True)
-            if log._held.get(key) is not None:
+            if key in log._held:
                 # Seen, so that it isn't taken for a later edit by other code.
                 log._held[key] = _before(value)
 
@@ -1733,9 +1739,9 @@ class _Entry:
     at: int
     head: bytes
     body: bytes = _TOO_LARGE
-    #: The value, to tell in a shorter form what it was.
     text: bytes | None = None
-    #: The containers it kept, if any, and whether its outermost one is among them.
+    #: The containers it kept with what they held before, if any, and whether its
+    #: outermost one is among them.
     kept: bytes | None = None
     edit: bool = False
     was_unknown: bool = False
@@ -1746,13 +1752,9 @@ class _Entry:
             if self.kept is not None:
                 # The value counts for more than where its parts were.
                 yield b'"value":%b%b}' % (self.text, b',"edited":%b' % _LEAST if self.edit else b"")
-            digest = b'"sha256":"%b"}' % _digest(json.loads(self.text)).encode()
-            if self.kept is not None:
-                yield b'"too_large":true,"edited":%b,%b' % (self.kept, digest)
+                yield b'"too_large":true,%b}' % self.kept
             if self.edit:
-                yield b'"too_large":true,"edited":%b,%b' % (_LEAST, digest)
-            else:
-                yield b'"too_large":true,%b' % digest
+                yield b'"too_large":true,"edited":%b}' % _LEAST
         yield _TOO_LARGE
 
 
@@ -1814,8 +1816,11 @@ class _Written:
             # Nested too deep, or code of the value's own raised.
             return
         if only_edit or kept.places:
-            entry.kept, entry.edit = _as_json(kept.entries()), kept.outermost
-            entry.body = b'"value":%b,"edited":%b}' % (entry.text, entry.kept)
+            entry.edit = kept.outermost
+            entry.kept = b'"edited":%b' % _as_json(kept.entries())
+            if kept.before is not None:
+                entry.kept += b',"before":"%b"' % kept.before.encode()
+            entry.body = b'"value":%b,%b}' % (entry.text, entry.kept)
 
     def fitted(self, room: int) -> tuple[bytes, list[int]]:
         """The record in ``room`` bytes, and the ``at`` of each change made

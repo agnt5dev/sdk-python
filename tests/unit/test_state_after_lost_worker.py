@@ -347,7 +347,7 @@ async def test_what_steps_side_by_side_set_is_gone_with_their_worker(base, journ
 
     runtime = Runtime()
     await lose_worker(runtime, base, handler)
-    [warning] = [r.getMessage() for r in caplog.records if "isn't recorded" in r.getMessage()]
+    [warning] = [r.getMessage() for r in caplog.records if "can't be recorded" in r.getMessage()]
     assert "first" in warning or "second" in warning
     assert "winner" not in warning, "a key is the user's data"
     # Nor the change before them, which would be half of what the run had.
@@ -491,6 +491,120 @@ async def test_a_change_outside_a_step_counts_after_an_answer_as_it_did(base, jo
 LARGE = "x" * 70_000
 
 
+async def total_by_page(ctx, pause):
+    """It goes on from a place that it keeps in the state."""
+    await ctx.step("init", lambda: ctx.state.set("total", 0))
+    for page in range(ctx.state.get("next") or 0, 3):
+
+        def count(page=page):
+            ctx.state.set("total", (ctx.state.get("total") or 0) + 10)
+            ctx.state.set("next", page + 1)
+
+        await ctx.step("count", count, key=f"count-{page}")
+        await pause(f"page-{page}")
+    return ctx.state.get("total")
+
+
+async def rows_by_page(ctx, pause):
+    await ctx.step("init", lambda: ctx.state.set("rows", []))
+    for page in range(ctx.state.get("next") or 0, 3):
+
+        def fetch(page=page):
+            ctx.state.get("rows").append(page)
+            ctx.state.set("next", page + 1)
+
+        await ctx.step("fetch", fetch, key=f"fetch-{page}")
+        await pause(f"page-{page}")
+    return ctx.state.get("rows")
+
+
+async def fee_added_once(ctx, pause):
+    await ctx.step("load", lambda: ctx.state.set("order", {"total": 100}))
+    if not ctx.state.get("fee_added"):
+        ctx.state.get("order")["total"] += 15
+        ctx.state.set("fee_added", True)
+    await pause("pay")
+    return ctx.state.get("order")["total"]
+
+
+async def told_once(ctx, pause):
+    await ctx.step("load", lambda: ctx.state.set("status", "loaded"))
+    if not ctx.state.get("told"):
+
+        def tell():
+            ctx.state.set("status", "told")
+            ctx.state.set("told", True)
+
+        await ctx.step("tell", tell)
+    await pause("told")
+    return ctx.state.get("status")
+
+
+async def decided_once(ctx, pause):
+    """A person says no to what a step proposed."""
+    ctx.state.set("decision", "pending")
+    await ctx.step("check", lambda: ctx.state.set("decision", "refund"))
+    if not ctx.state.get("reviewed"):
+        await pause("refund")
+        ctx.state.set("decision", "no")
+        ctx.state.set("reviewed", True)
+    await pause("close")
+    return ctx.state.get("decision") == "refund"
+
+
+async def paid(ctx, pause):
+    """Without the step's change, the workflow's own first value would stay."""
+    ctx.state.set("status", "started")
+    await ctx.step("pay", lambda: ctx.state.set("status", "paid"))
+    await pause("ship")
+    return ctx.state.get("status")
+
+
+@pytest.mark.parametrize("kind", ["sleep", "question"])
+@pytest.mark.parametrize("lost_at", [None, 0, 1, 2])
+@pytest.mark.parametrize(
+    ("program", "wanted"),
+    [
+        (total_by_page, 30),
+        (rows_by_page, [0, 1, 2]),
+        (fee_added_once, 115),
+        (told_once, "told"),
+        (decided_once, False),
+        (paid, "paid"),
+    ],
+)
+async def test_an_earlier_step_doesnt_undo_what_a_pause_saved(
+    base, journal, program, wanted, lost_at, kind
+):
+    """The run skips work that the saved state says is done. The steps before that don't make
+    their older changes again. A worker can be lost just before it pauses."""
+    reached = []
+
+    async def handler(ctx):
+        async def pause(name):
+            if name not in reached:
+                reached.append(name)
+                if lost_at == len(reached) - 1:
+                    raise Killed
+            await (ctx.sleep(1, name=name) if kind == "sleep" else ctx.wait_for_user(name))
+
+        return await program(ctx, pause)
+
+    runtime, metadata = Runtime(), base
+    for _ in range(8):
+        try:
+            response = await dispatch(runtime, metadata, handler)
+        except Killed:
+            continue
+        if response is None or response.event_type in ("run.completed", "run.failed"):
+            break
+        if kind == "sleep":
+            metadata = after_sleep(base, response, response.worker_suspension.timer_key)
+        else:
+            metadata = {**base, **response.metadata, "user_response": "yes"}
+    assert output(response, journal) == wanted
+
+
 def branch_that_pauses_first(ship_dies, change, start=None):
     """Branch B's step changes state and finishes; branch A pauses on the next
     worker before B gets to that step again.
@@ -541,7 +655,7 @@ async def run_branches(runtime, base, handler, order="a first"):
     # The pause knows nothing of B's change.
     [change] = [entry["at"] for item in runtime.completed_evidence("b") for entry in ats(item)]
     through = json.loads(paused.metadata["workflow_state_through"])
-    assert list(through) == ["at"] and through["at"] > change
+    assert through["at"] > change
     handler.order = order
     return paused, await resume(runtime, base, paused, handler)
 
@@ -588,20 +702,21 @@ async def test_a_large_value_the_pause_has_is_read_from_it(base, journal):
 
 @pytest.mark.parametrize("order", ["a first", "b first"])
 @pytest.mark.parametrize(
-    ("change", "left"),
+    "change",
     [
-        (lambda ctx: ctx.state.set("k", "from b"), "from b"),
-        (lambda ctx: ctx.state.delete("k"), None),
-        (lambda ctx: ctx.state.clear(), None),
+        lambda ctx: ctx.state.set("k", "from b"),
+        lambda ctx: ctx.state.delete("k"),
+        lambda ctx: ctx.state.clear(),
     ],
     ids=["set", "delete", "clear"],
 )
-async def test_a_change_the_pause_never_had_is_made(base, journal, change, left, order):
-    """B finished before A's step, so B's ``at`` is the earlier one."""
+async def test_known_limit_a_change_the_pause_never_had_is_missing(base, journal, change, order):
+    """B finished before A's step, so B's ``at`` is the earlier one. What was recorded before a
+    pause counts as saved. Without recorded changes it is missing too."""
     handler = branch_that_pauses_first(a_that_dies_once(), change, start="start")
     handler.read = lambda ctx: [ctx.state.get("k"), ctx.state.get("a")]
     _, (finished, _) = await run_branches(Runtime(), base, handler, order)
-    assert output(finished, journal) == [left, True]
+    assert output(finished, journal) == ["start", True]
 
 
 @pytest.mark.parametrize("order", ["a first", "b first"])
@@ -633,7 +748,7 @@ async def test_thousands_of_large_changes_still_pause(base, journal):
 
     runtime = Runtime()
     paused = await dispatch(runtime, base, handler)
-    assert list(json.loads(paused.metadata["workflow_state_through"])) == ["at"]
+    assert list(json.loads(paused.metadata["workflow_state_through"])) == ["at", "last"]
     finished, _ = await resume(runtime, base, paused, handler)
     assert output(finished, journal) == len(LARGE)
 
@@ -1066,7 +1181,7 @@ async def test_a_sleep_keeps_what_it_saved_and_what_changes_after_it(base, journ
     runtime = Runtime()
     slept = await dispatch(runtime, base, handler)
     saved = json.loads(slept.worker_suspension.continuation)
-    assert list(saved["workflow_state_through"]) == ["at"]
+    assert list(saved["workflow_state_through"]) == ["at", "last"]
     resumed = after_sleep(base, slept, "sleep:wait")
     await lose_worker(runtime, resumed, handler)
     assert output(await dispatch(runtime, resumed, handler), journal) == [len(LARGE), "paid"]

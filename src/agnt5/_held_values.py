@@ -12,6 +12,7 @@ later would put an edit on the wrong item.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from collections.abc import Iterable
@@ -78,11 +79,14 @@ class Kept:
     places: list[tuple[Path, Path | None]] = field(default_factory=list)
     #: Whether all that aren't in ``places`` are new.
     others_new: bool = False
+    #: A digest of what the ones in ``places`` held when the step first saw them,
+    #: see ``_digest``. None when it isn't known.
+    before: str | None = None
 
     @classmethod
-    def read(cls, entries: Any) -> Kept:
+    def read(cls, entries: Any, before: Any = None) -> Kept:
         """From a record. Raises ValueError or TypeError when it isn't one."""
-        kept = cls()
+        kept = cls(before=before)
         for entry in entries:
             if entry is None:
                 kept.others_new = True
@@ -184,22 +188,6 @@ class Before:
                 return False
         return True
 
-    def has_part_of(self, value: Any) -> bool:
-        """Whether a container in ``value``, or that itself, was there before."""
-        left, seen = [value], set()
-        while left:
-            found = left.pop()
-            if id(found) in self._was:
-                return True
-            if id(found) in seen:
-                continue
-            seen.add(id(found))
-            try:
-                left.extend(child for _, child in _children(found) if isinstance(child, _NESTS))
-            except Exception as error:
-                cant_compare(error)
-        return False
-
     def kept(self, value: Any, *, set_anew: bool = False) -> Kept:
         """Which containers of ``value`` were there before. ``set_anew`` says
         that ``value`` itself counts as new, whatever it is.
@@ -236,6 +224,7 @@ class Before:
             return False
 
         kept = Kept()
+        found: list[Any] = []
 
         def walk(path: Path, now: Any, in_new: bool) -> None:
             was = None if set_anew and not path else self._was.get(id(now))
@@ -246,6 +235,8 @@ class Before:
                 # The value itself always, which says that it isn't a new one.
                 if in_new or path != was[0] or not path or differs(now):
                     kept.places.append((path, was[0]))
+                    if was[0]:
+                        found.append(was[2])
                 in_new = False
             for step, child in _children(now):
                 if isinstance(child, _NESTS):
@@ -253,6 +244,7 @@ class Before:
                     walk((*path, step), child, was is None or in_new)
 
         walk((), value, False)
+        kept.before = _digest(found)
         return kept
 
 
@@ -316,16 +308,32 @@ def same(held: Any, recorded: Any) -> bool:
     return _same_leaf(held, recorded)
 
 
-def updated(held: Any, recorded: Any, kept: Kept) -> Any:
+class NotAsFoundError(Exception):
+    """What is held isn't what the step found, so the places that it recorded can
+    be those of other containers."""
+
+
+def updated(held: Any, recorded: Any, kept: Kept, *, as_found: bool = True) -> Any:
     """``recorded``, made of the containers in ``held`` that were kept.
 
     Returns ``held`` itself, changed in place, when that was. Where a container
     was kept but isn't in ``held``, there is a new one: an edit on the wrong
     item is worse than one that is lost.
 
-    Raises what a container raises that refuses the change. Then none of them
-    has changed.
+    Without ``as_found`` it isn't known that ``held`` is what the step found: the
+    run can have changed the value before it, and skip that code now. Then another
+    container can be at the place of one that was kept, and an edit by code that
+    holds it would go into the wrong item. So those in ``kept`` have to hold what
+    the step found in them, and those that it left alone what ``recorded`` has.
+    Otherwise this raises NotAsFoundError.
+
+    Raises what a container raises that refuses the change. When this raises, no
+    container has changed.
     """
+    places = [was for _, was in kept.places if was]
+    if places and not as_found:
+        if kept.before is None or _digest([_at(held, was) for was in places]) != kept.before:
+            raise NotAsFoundError
     # All looked up before any of them changes.
     targets: dict[Path, Any] = {}
     contents: dict[int, Any] = {}
@@ -357,6 +365,8 @@ def updated(held: Any, recorded: Any, kept: Kept) -> Any:
                     return beside
                 in_tuple = True
             elif kind(beside) is kind(value) and id(beside) not in contents:
+                if not as_found and not _left_alone(beside, value):
+                    raise NotAsFoundError
                 target = beside
         new = target is None
         there = dict(_children(beside))
@@ -399,6 +409,47 @@ def updated(held: Any, recorded: Any, kept: Kept) -> Any:
                 _put_back(target, inside)
         raise
     return result
+
+
+def _left_alone(held: Any, recorded: Any) -> bool:
+    """Whether both have the same content, apart from what is in the lists and
+    dicts inside them, which are looked at on their own."""
+    there, now = dict(_children(held)), dict(_children(recorded))
+    return there.keys() == now.keys() and all(
+        json_kind(there[key]) is json_kind(child)
+        if json_kind(child) is not None
+        else _same_leaf(there[key], child)
+        for key, child in now.items()
+    )
+
+
+def _content(value: Any) -> dict[Any, Any] | None:
+    """What a list or dict holds itself. Of a list or dict inside it only which of
+    the two it is: what that holds is looked at on its own. None for anything else."""
+    if json_kind(value) is None:
+        return None
+    return {
+        name: [child] if inside is None else inside.__name__
+        for name, child in _children(value)
+        for inside in (json_kind(child),)
+    }
+
+
+def _digest(found: list[Any]) -> str | None:
+    """Of what each of these containers holds. None for none of them, and when
+    one isn't known or isn't JSON."""
+    contents = [_content(each) for each in found]
+    if not contents or None in contents:
+        return None
+    try:
+        text = json.dumps(
+            [[isinstance(each, dict), content] for each, content in zip(found, contents)],
+            sort_keys=True,
+            allow_nan=False,
+        )
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return hashlib.blake2b(text.encode(), digest_size=8).hexdigest()
 
 
 def _has(target: Any, inside: Any) -> bool:
