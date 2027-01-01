@@ -826,6 +826,57 @@ async def test_after_tool_isnt_run_for_agents_behind_one_that_stopped_the_run(ho
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("first, then", [(1, None), (None, 1)])
+@pytest.mark.parametrize("kind", ["agents", "tools", "mixed"])
+async def test_both_tool_callbacks_keep_their_keys_when_the_limit_changes(
+    hosted, monkeypatch, kind, first, then
+):
+    """A limit of 1 is also how earlier versions ran the calls: each one's
+    ``after_tool`` came before the next one's ``before_tool``."""
+
+    async def answer(name):
+        pass
+
+    children, calls = helpers(monkeypatch, answer)
+
+    @tool(name="look")
+    async def look(ctx, x: str) -> str:
+        """Look something up."""
+        return x
+
+    looks = [(f"call-{x}", "look", {"x": x}) for x in "ab"]
+    calls = {"agents": calls, "tools": looks, "mixed": [looks[0], calls[0], looks[1], calls[1]]}[kind]
+    hosted.plan.reply = lambda n: reply_with(*calls) if n == 1 else GenerateResponse(text="done")
+
+    @tool(name="audit", recovery_policy="idempotent_retry")
+    async def audit(ctx, note: str) -> str:
+        """Write down what was called."""
+        return note
+
+    async def before(callback):
+        await audit.invoke(callback.context, note=f"before {callback.tool_call_id}")
+
+    async def after(callback, result):
+        await audit.invoke(callback.context, note=f"after {callback.tool_call_id}")
+
+    def agent(limit):
+        return hosted.build(
+            tools=[*children, look],
+            before_tool_callback=before,
+            after_tool_callback=after,
+            max_parallel_tools=limit,
+        )
+
+    hosted.transport.crash_before_begin = f"model:{MODEL}:1"
+    with pytest.raises(asyncio.CancelledError):
+        await hosted.attempt(agent(first), 0)
+    hosted.transport.expire_lease()
+
+    recovered = await hosted.attempt(agent(then), 1)
+    assert recovered.success, recovered.error_message
+
+
+@pytest.mark.asyncio
 async def test_before_tool_runs_in_call_order_before_the_calls_start(hosted):
     log = []
     record = overlap_recorder(log)

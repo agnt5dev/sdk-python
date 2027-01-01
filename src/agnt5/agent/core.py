@@ -2084,7 +2084,12 @@ class Agent:
                         # this response still run, so one wait names them all.
                         pending_approvals: Dict[int, tuple] = {}
                         for group in group_tool_calls(
-                            response_tool_calls, run_tools, context, self.max_parallel_tools
+                            response_tool_calls,
+                            run_tools,
+                            context,
+                            self.max_parallel_tools,
+                            both_callbacks=self.callbacks.before_tool is not None
+                            and self.callbacks.after_tool is not None,
                         ):
                             # A group's calls run together. Each is announced and
                             # prepared in the order the model made them.

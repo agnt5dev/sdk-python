@@ -305,6 +305,21 @@ def test_calls_that_must_keep_their_place_run_alone(build, expected):
     assert [[call["name"] for _, call in group] for group in groups] == expected
 
 
+@pytest.mark.parametrize("hosted, expected", [(True, [1, 1, 2]), (False, [4])])
+def test_only_agents_in_a_hosted_run_keep_apart_for_both_callbacks(hosted, expected):
+    """Around a tool, after_tool is part of the tool's record."""
+    agent = _child("caller", _child("a"), _child("b"), _plain("c"), _plain("d"))
+    calls = [{"id": name, "name": name, "arguments": "{}"} for name in agent.tools]
+    context = AgentContext(
+        run_id="run", agent_name="caller", trace_metadata={"durable_activation_v1": "true"}
+    )
+    if hosted:
+        context._worker = object()
+        context._activation_client = ActivationClient(object())
+    groups = group_tool_calls(calls, agent.tools, context, both_callbacks=True)
+    assert [len(group) for group in groups] == expected
+
+
 def test_an_agents_own_sandbox_serves_one_call_at_a_time():
     """The sandbox closes when a run of its agent ends."""
     agent = _child("caller", _child("a", sandbox=object()))

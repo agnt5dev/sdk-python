@@ -119,11 +119,11 @@ class ToolCallRun:
         return isinstance(self.result, dict) and bool(self.result.get("_handoff"))
 
 
-def _replays_by_position(context: Any) -> bool:
-    """Whether a replay matches this run's work by the order it happened in.
+def _can_be_replayed(context: Any) -> bool:
+    """Whether a later attempt can replay this run.
 
-    Without a record for each tool call, what a tool does is counted along
-    with the rest of the run, so calls that overlap could swap places.
+    A replay matches work that has no record of its own by the order it
+    happened in, so calls that overlap could swap places.
     """
 
     seen: Set[int] = set()
@@ -208,8 +208,8 @@ def _can_overlap(call: Dict[str, Any], tool: Any, context: Any, ids: Counter) ->
         metadata.get("durable_activation_v1") == "true"
         and getattr(context, "_activation_client", None) is not None
     )
-    if not recorded and _replays_by_position(context):
-        return False
+    if not recorded and _can_be_replayed(context):
+        return False  # What its tools do is matched by order.
     if tool.wrapped_agent is not None:
         # The child agent has its own record. One that brings the caller's own
         # sandbox works in the files the other calls use, then closes it.
@@ -227,6 +227,7 @@ def group_tool_calls(
     tools: Dict[str, Any],
     context: Any,
     limit: Optional[int] = None,
+    both_callbacks: bool = False,
 ) -> List[List[Tuple[int, Dict[str, Any]]]]:
     """Split a reply's calls into groups that run one after another.
 
@@ -234,11 +235,17 @@ def group_tool_calls(
     as one that asks a person or hands off, is a group of its own, so the
     calls before it have finished and those after it haven't started. With a
     ``limit`` of 1 every call is.
+
+    ``both_callbacks`` says the agent has a ``before_tool`` and an
+    ``after_tool``. Around a child agent both run outside its record, so a
+    replay matches their durable calls by order. Beside another call that order
+    would change with the limit, and from what earlier versions saved.
     """
 
     if limit == 1 or _paused_on_an_earlier_version(context):
         return [[(index, call)] for index, call in enumerate(calls)]
     ids = Counter(call["id"] for call in calls if call.get("id"))
+    agents_alone = both_callbacks and _can_be_replayed(context)
     groups: List[List[Tuple[int, Dict[str, Any]]]] = []
     # The sandboxes in use in the last group, or None if nothing may join it.
     in_use: Optional[Set[int]] = None
@@ -248,8 +255,8 @@ def group_tool_calls(
     for index, call in enumerate(calls):
         tool = tools.get(call["name"])
         sandboxes = _sandboxes(tool)
-        together = _can_overlap(call, tool, context, ids)
         runs_agent = tool is not None and tool.wrapped_agent is not None
+        together = _can_overlap(call, tool, context, ids) and not (runs_agent and agents_alone)
         if (
             together
             and in_use is not None
