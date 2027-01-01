@@ -2,6 +2,9 @@
 
 import asyncio
 import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -238,6 +241,95 @@ async def test_stopping_a_stream_stops_the_calls_still_running(start):
     await asyncio.wait_for(events.aclose(), 2)
 
     assert cancelled == ["slow"]
+
+
+async def _close_after_the_quick_tool(agent, started):
+    """Closes the agent's stream once its quick tool is done and a thread runs."""
+    events = agent.stream("go")
+    async with asyncio.timeout(5):
+        async for event in events:
+            if isinstance(event, ToolCallCompleted):
+                break
+        assert started.is_set()
+        await events.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nested", [False, True])
+async def test_closing_a_stream_waits_for_a_tool_in_a_thread(nested):
+    started = threading.Event()
+    finished = []
+
+    @tool(name="quick")
+    async def quick(ctx: Context) -> str:
+        """Return once the slow tool runs."""
+        while not started.is_set():
+            await asyncio.sleep(0.01)
+        return "quick"
+
+    @tool(name="slow")
+    def slow(ctx: Context) -> str:
+        """Take a while."""
+        started.set()
+        time.sleep(0.3)
+        finished.append("slow")
+        return "slow"
+
+    call = ("2", "slow", {})
+    beside = slow
+    if nested:
+        child = Agent(
+            name="child",
+            model=ScriptedModel(reply_with(("1", "slow", {}), ("2", "missing", {}))),
+            instructions="go",
+            tools=[slow],
+        )
+        call = ("2", "ask_child", {"message": "go"})
+        beside = child.to_tool()
+    model = ScriptedModel(reply_with(("1", "quick", {}), call))
+    agent = Agent(name="closed", model=model, instructions="go", tools=[quick, beside])
+
+    await _close_after_the_quick_tool(agent, started)
+
+    assert finished == ["slow"]
+
+
+@pytest.mark.asyncio
+async def test_closing_a_stream_drops_a_tool_still_waiting_for_a_thread():
+    """Closing waits for what runs, not for threads that others keep busy."""
+    loop = asyncio.get_running_loop()
+    pool = ThreadPoolExecutor(1)
+    loop.set_default_executor(pool)
+    release, started, ran = threading.Event(), threading.Event(), []
+
+    def occupy():
+        started.set()
+        release.wait(10)
+
+    busy = loop.run_in_executor(None, occupy)
+
+    @tool(name="quick")
+    async def quick(ctx: Context) -> str:
+        """Return at once."""
+        await asyncio.sleep(0.05)
+        return "quick"
+
+    @tool(name="queued")
+    def queued(ctx: Context) -> str:
+        """Never gets a thread in time."""
+        ran.append("queued")
+        return "queued"
+
+    model = ScriptedModel(reply_with(("1", "quick", {}), ("2", "queued", {})))
+    agent = Agent(name="closed", model=model, instructions="go", tools=[quick, queued])
+    try:
+        await _close_after_the_quick_tool(agent, started)
+    finally:
+        release.set()
+    await busy
+    await loop.run_in_executor(None, lambda: None)
+
+    assert ran == []
 
 
 @pytest.mark.asyncio

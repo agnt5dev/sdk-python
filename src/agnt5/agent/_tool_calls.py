@@ -18,6 +18,7 @@ from typing import (
     Tuple,
 )
 
+from .._threads import note_threads
 from ..exceptions import WaitingForUserInputException, _fails_the_run
 from ..tool import _find_workflow_context, tool_policy_decides
 
@@ -281,7 +282,8 @@ async def finished_calls(
 
     One call failing doesn't stop the others: a call cut short may have done
     its work, and a retry of the run couldn't tell. Those waiting for one of
-    the ``limit`` start too. Closing this stops them all.
+    the ``limit`` start too. Closing this stops them all, and waits for those in
+    a thread, which can't be stopped.
     """
 
     if len(runs) == 1:
@@ -299,8 +301,10 @@ async def finished_calls(
             asking.append(run)
 
     slots = asyncio.Semaphore(limit or len(runs))
+    threads: List["asyncio.Task[Any]"] = []
 
     async def finish(run: ToolCallRun) -> None:
+        note_threads(threads)
         waits = slots.locked()
         async with slots:
             if waits:
@@ -310,6 +314,7 @@ async def finished_calls(
     tasks = {asyncio.create_task(finish(run)): run for run in runs}
     # A handoff ends the run, so it comes after every other call.
     handoffs: List[ToolCallRun] = []
+    closed = False
     try:
         waiting = set(tasks)
         while waiting:
@@ -327,8 +332,14 @@ async def finished_calls(
                     yield run
         for run in sorted(handoffs, key=lambda run: run.index):
             yield run
+    except GeneratorExit:
+        closed = True
+        raise
     finally:
         left = [task for task in tasks if not task.done()]
         for task in left:
             task.cancel()
         await asyncio.gather(*left, return_exceptions=True)
+        if closed:
+            # Whoever closed this may count on nothing running any more.
+            await asyncio.gather(*threads, return_exceptions=True)
