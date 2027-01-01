@@ -51,6 +51,8 @@ class StepPlace:
     old_ordinal: int | None = None
     # Its number may have moved, so look for it before running it.
     may_have_moved: bool = False
+    # Only its name and number say which call it is.
+    unkeyed: bool = True
 
 
 def _short(identity: str) -> str:

@@ -535,6 +535,8 @@ async def run_durable_step(
     numbers = context._step_numbers
     numbers.raise_if_stopped()
     outer = place.outer if place is not None else None
+    if place is not None:
+        context._questions.came_to(f"step:{place.name}", None if place.unkeyed else step_key)
     metadata = context._trace_metadata or {}
     project_id = metadata.get("project_id", "") or metadata.get("tenant_id", "")
     worker_session_id = metadata.get("worker_session_id", "") or metadata.get("worker_id", "")
@@ -696,7 +698,7 @@ async def run_durable_step(
     def on_skipped(_attempt: int | None) -> None:
         # Its attempt says nothing: a step that is recorded with one write
         # leaves none when it pauses.
-        context._questions.skipped(step_key)
+        context._questions.skipped(step_key, work=identity if place and place.unkeyed else "")
 
     async def run_once(request: BeginActivationRequest) -> T:
         nonlocal earlier, failed

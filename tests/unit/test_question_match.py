@@ -8,12 +8,16 @@ Each answer here names its question, so a mix-up shows.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import datetime
+import enum
 import hashlib
 import json
 import random
 import sys
+import time
 
+import pydantic
 import pytest
 
 from agnt5 import Agent, tool
@@ -40,7 +44,19 @@ def to(question: str) -> str:
     return f"answer to {question}"
 
 
-class OneWrite(Journal):
+class Lost(BaseException):
+    """The worker is gone."""
+
+
+class Remote(Journal):
+    """A runtime that takes a moment to answer, so another branch gets its turn."""
+
+    async def begin(self, request):
+        await asyncio.sleep(0)
+        return await super().begin(request)
+
+
+class OneWrite(Remote):
     """A runtime that records a step of a first attempt with one write."""
 
     async def write(self, write):
@@ -79,6 +95,7 @@ class Worker(Run):
         )
         self.passes = 0
         self.answers = to
+        self.journal = Remote()
         if mode == "one write":
             self.journal = OneWrite()
             self.metadata |= {"activation_writes_v1": "true", "activations_recorded": "none"}
@@ -415,6 +432,8 @@ async def test_an_answer_is_for_no_other_amount_date_or_id(start, texts, input_t
     [
         "3:0{}",
         "14:05:0{}",
+        "2:0{}pm",
+        "2:0{} PM",
         "(14:0{})",
         "14:05:03.12345{}",
         "14:05:0{}.5+00:00",
@@ -920,6 +939,715 @@ async def test_confirmed_tools_in_branches_run_only_on_their_own_yes(mode):
     assert set(ran) <= {2}
 
 
+# What a step returned, in the text of a question
+
+
+class Model(pydantic.BaseModel):
+    id: int
+
+
+@dataclasses.dataclass
+class Data:
+    id: int
+
+
+class Kind(enum.Enum):
+    LATE = "late"
+
+
+TYPED = {
+    "model": lambda: Model(id=7),
+    "dataclass": lambda: Data(7),
+    "tuple": lambda: (1, 2),
+    "datetime": lambda: datetime.datetime(2027, 1, 1, 10, 0),
+    "date": lambda: datetime.date(2027, 1, 1),
+    "enum": lambda: Kind.LATE,
+    "set": lambda: {7},
+    "models": lambda: [Model(id=7), Model(id=8)],
+    "model in a dict": lambda: {"order": Model(id=7), "count": 1},
+    "all in one": lambda: {"at": datetime.date(2027, 1, 1), "of": [(Kind.LATE, Data(7)), {8}]},
+}
+
+
+def after_a_pause(start, value):
+    """The value, or what is left of it where a pause keeps only its text."""
+    if start is not WORKERS["not durable"]:
+        return value
+    return json.loads(json.dumps(WORKFLOW._sanitize_for_json(value)))
+
+
+@on_each
+@pytest.mark.parametrize("input_type", INPUTS)
+@pytest.mark.parametrize("returned", TYPED.values(), ids=TYPED)
+@pytest.mark.parametrize("show", [str, repr, lambda value: f"{value}, or {[value]}"])
+async def test_what_a_step_returned_prints_another_way_after_a_pause(
+    start, returned, show, input_type, quick
+):
+    """Also when the answer was used before."""
+    got = []
+
+    async def workflow(context, _run):
+        value = await context.step("load", returned)
+        got.append(await context.wait_for_user(f"Approve {show(value)}?", **INPUTS[input_type]))
+        await context.wait_for_user("B")
+        await context.wait_for_user("C")
+        return "done"
+
+    run = start(workflow)
+    assert await run.finish() == "done"
+    first, later = (f"Approve {show(v)}?" for v in (returned(), after_a_pause(start, returned())))
+    # Without durable steps it is asked once more when it reads another way.
+    assert run.asked == [*dict.fromkeys([first, later]), "B", "C"]
+    assert set(got) == {to(later)}
+
+
+@on_each
+@pytest.mark.parametrize("name", ["datetime", "tuple", "model"])
+async def test_what_is_in_a_value_that_a_step_returned(start, name, quick):
+    async def workflow(context, _run):
+        value = await context.step("load", lambda: {"item": [TYPED[name]()]})
+        return await context.wait_for_user(f"Approve {value['item'][0]}?", "approval")
+
+    if start is Hosted:
+        workflow_ = workflow
+
+        async def workflow(context, run):
+            context.wait_for_user = lambda text, kind, ask=context.wait_for_user: ask(
+                text, input_type=kind
+            )
+            return await workflow_(context, run)
+
+    run = start(workflow)
+    first, later = (f"Approve {v}?" for v in (TYPED[name](), after_a_pause(start, TYPED[name]())))
+    assert await run.finish() == to(later)
+    assert run.asked == [*dict.fromkeys([first, later])]
+
+
+@on_each
+async def test_two_values_that_print_the_same_until_a_pause_saves_them(start, quick):
+    """An approval for one would be found by the other's text."""
+
+    class Order(Model):
+        amount: int = pydantic.Field(repr=False)
+
+    used = []
+
+    async def workflow(context, run):
+        orders = [
+            await context.step(f"load {amount}", lambda: Order(id=7, amount=amount))
+            for amount in (10, 9000)
+        ]
+        # The first one isn't asked about any more when the run goes on.
+        order = orders[min(run.passes, 2) - 1]
+        text = f"Pay {order}?"
+        used.append((text, await context.wait_for_user(text)))
+        return "done"
+
+    run = start(workflow)
+    run.answers = lambda _question: f"answer {len(run.asked)}"
+    assert await run.finish() == "done"
+    assert len(run.asked) == 2 and [answer for _, answer in used] == ["answer 2"]
+
+
+DATA = [
+    ('{"id":"a:b"}', '{"id":"a,b"}'),
+    ("1,2", "1 2"),
+    ("1.5", "1,5"),
+    ("1.5", "15"),
+    ("1 2", "12"),
+    ("-5", "5"),
+    ("A1", "a1"),
+    ("[1, 2]", "[2, 1]"),
+    ("(1, 2)", "[1, 2]"),
+    ("id=7", "{'id': 7}"),
+    ("a .", "a."),
+    ("a", "'a'"),
+]
+
+
+@on_each
+@pytest.mark.parametrize("input_type", INPUTS)
+@pytest.mark.parametrize("one, other", DATA)
+async def test_every_character_is_part_of_the_question(start, one, other, input_type, quick):
+    used = []
+
+    async def workflow(context, run):
+        # The first one is skipped when the run goes on.
+        text = f"Close {one if run.passes == 1 else other}?"
+        used.append((text, await context.wait_for_user(text, **INPUTS[input_type])))
+        return "done"
+
+    run = start(workflow)
+    assert await run.finish() == "done"
+    assert run.asked == [f"Close {one}?", f"Close {other}?"]
+    assert used == [(f"Close {other}?", to(f"Close {other}?"))]
+
+
+@on_workers
+@pytest.mark.parametrize("one, other", DATA)
+async def test_every_character_is_part_of_a_confirmed_call(mode, one, other, quick):
+    ran = []
+
+    @tool(name="close", confirmation=True)
+    async def close(ctx, item: str) -> str:
+        """Close."""
+        ran.append(item)
+        return item
+
+    async def workflow(context, run):
+        return await close.invoke(context, item=one if run.passes == 1 else other)
+
+    run = Worker(workflow, mode)
+    run.answers = lambda _question: "approve"
+    await run.finish()
+    assert ran == [], "the person approved another call"
+
+
+@on_workers
+@pytest.mark.parametrize("one, other", DATA[:3])
+async def test_confirmed_calls_that_differ_in_a_mark_in_branches(mode, one, other, quick):
+    ran = []
+
+    async def workflow(context, run):
+        @tool(name="close", confirmation=True)
+        async def close(ctx, item: str) -> str:
+            """Close."""
+            ran.append(item)
+            return item
+
+        async def branch(item):
+            await asyncio.sleep(0 if (run.passes % 2 == 1) is (item == one) else 0.02)
+            return await close.invoke(context, item=item)
+
+        return await asyncio.gather(branch(one), branch(other))
+
+    run = Worker(workflow, mode)
+    run.answers = lambda question: "approve" if json.dumps(one) in question else "reject"
+    try:
+        await run.finish()
+    except ActivationError as error:
+        assert error.code is ActivationErrorCode.NON_DETERMINISTIC_REPLAY
+    assert set(ran) <= {one}
+
+
+@on_each
+async def test_an_option_that_differs_in_a_mark_is_another_one(start, quick):
+    used = []
+    offered = [[{"id": "a", "label": "1,2"}], [{"id": "a", "label": "1 2"}]]
+    run = start(chooses(offered, used))
+    run.answers = lambda _question: "a"
+    assert await run.finish() == "done"
+    assert run.asked == ["Which?"] * 2
+
+
+async def test_finding_what_steps_returned_is_quick():
+    async def workflow(context, _run):
+        for number in range(1000):
+            context._workflow_entity._completed_steps[f"load {number}"] = {
+                "orders": [Model(id=number), Model(id=number + 1)]
+            }
+        started = time.perf_counter()
+        await context.wait_for_user(f"Approve {Model(id=3)}?")
+        return time.perf_counter() - started
+
+    questions = []
+
+    async def timed_(context, run):
+        started = time.perf_counter()
+        try:
+            return await workflow(context, run)
+        finally:
+            questions.append(time.perf_counter() - started)
+
+    await Worker(timed_, "durable").attempt()
+    assert questions[0] < 1
+
+
+@pytest.mark.parametrize("mode", ["durable", "one write"])
+async def test_a_loop_over_what_steps_returned_asks_about_each_once(mode):
+    class Order(pydantic.BaseModel):
+        id: int
+
+    async def workflow(context, _run):
+        answers = []
+        for number in range(3):
+            order = await context.step(f"load {number}", lambda: Order(id=number))
+            answers.append(await context.wait_for_user(f"Approve {order}?", "approval"))
+        return answers
+
+    run = Worker(workflow, mode)
+    texts = [f"Approve id={number}?" for number in range(3)]
+    assert await run.finish() == [to(text) for text in texts]
+    assert run.asked == texts
+
+
+# Options
+
+
+def choice(*names, **more):
+    return [{"id": name, "label": name.upper(), **more} for name in names]
+
+
+def chooses(offered, used, input_type="select", last=False):
+    """Asks with the next of these lists of options each time the run goes on."""
+
+    async def workflow(context, run):
+        options = offered[min(run.passes, len(offered)) - 1]
+        given = {"input_type": input_type, "options": options}
+        used.append(await context.wait_for_user("Which?", **given))
+        if last:
+            await context.wait_for_user("Notes?")
+        return "done"
+
+    return workflow
+
+
+@on_each
+async def test_options_in_another_order_are_the_same_question(start, quick):
+    used = []
+    offered = [choice("a", "b", "c"), choice("c", "a", "b"), choice("b", "c", "a")]
+    run = start(chooses(offered, used, last=True))
+    run.answers = lambda question: "b" if question == "Which?" else "none"
+    assert await run.finish() == "done"
+    assert run.asked == ["Which?", "Notes?"] and set(used) == {"b"}
+
+
+@on_each
+async def test_options_in_another_order_in_branches(start):
+    async def workflow(context, run):
+        async def branch(late, *names):
+            await asyncio.sleep(0.02 if (run.passes > 1) is late else 0)
+            names = names[:: 1 if run.passes == 1 else -1]
+            return await context.wait_for_user(
+                "Which?", input_type="select", options=choice(*names)
+            )
+
+        return await asyncio.gather(branch(True, "a", "b"), branch(False, "c", "d"))
+
+    run = start(workflow)
+    given = iter(["a", "c"])
+    run.answers = lambda _question: next(given)
+    assert await run.finish() == ["a", "c"]
+
+
+@on_each
+@pytest.mark.parametrize(
+    "input_type, answer",
+    [("select", "b"), ("multiselect", '["b", "c"]'), ("approval", "b")],
+)
+async def test_an_answer_counts_while_its_option_is_offered(start, input_type, answer, quick):
+    used = []
+    run = start(chooses([choice("a", "b", "c"), choice("b", "c", "d")], used, input_type))
+    run.answers = lambda _question: answer
+    assert await run.finish() == "done"
+    assert run.asked == ["Which?"] and used == [answer]
+
+
+@on_each
+@pytest.mark.parametrize(
+    "later, input_type, answer",
+    [
+        (choice("a", "c"), "select", "b"),
+        (choice("a", "b", price=2), "select", "b"),
+        (choice("b"), "multiselect", '["a", "b"]'),
+        (choice("b"), "select", "__custom__:b"),
+        (choice("b"), "select", "__skipped__"),
+        (choice("b"), "multiselect", "[]"),
+    ],
+    ids=["gone", "changed", "one of two gone", "custom", "skipped", "none chosen"],
+)
+async def test_another_option_is_another_question(start, later, input_type, answer, quick):
+    used = []
+    offered = [choice("a", "b", price=1), later, [*later, *choice("z")]]
+    run = start(chooses(offered, used, input_type))
+    run.answers = lambda _question: answer if len(run.asked) == 1 else "__custom__:mine"
+    with pytest.raises(ActivationError, match="options"):
+        await run.finish()
+    assert run.asked == ["Which?"] * 2 and used == []
+
+
+async def test_a_loop_asks_each_of_its_choices_though_the_last_one_is_offered_again():
+    """The answer was used for the day before, and that day is skipped now."""
+    used = []
+
+    async def workflow(context, _run):
+        for day in range(context.state.get("day", 0), 3):
+            used.append(await context.wait_for_user("Which?", "select", choice("a", f"b{day}")))
+            context.state.set("day", day + 1)
+            await context.sleep(60, name=f"after {day}")
+        return "done"
+
+    run = sleeps(workflow)
+    given = iter(["a", "b1", "b2"])
+    run.answers = lambda _question: next(given)
+    assert await run.finish() == "done"
+    assert used == ["a", "b1", "b2"]
+
+
+# A model's words beside other work
+
+
+@on_workers
+async def test_a_model_that_finds_other_words_beside_a_step(mode):
+    got = []
+
+    async def workflow(context, run):
+        def says(number):
+            return [("ask_user", {"question": f"City, in words {'abcdef'[number]}?"})]
+
+        agent = words(run, says, got, [AskUserTool()])
+        await asyncio.gather(
+            agent.run("go", context=context),
+            context.step("load", lambda: asyncio.sleep(0.01, "ready")),
+        )
+        return "done"
+
+    run = Worker(workflow, mode)
+    assert await run.finish() == "done"
+    first = "City, in words b?"
+    assert run.asked == [first]
+    assert set(got) == {f'The user was asked "{first}" and answered "{to(first)}".'}
+
+
+# A call that a person confirmed
+
+
+@on_workers
+async def test_a_confirmed_call_with_its_arguments_in_another_order_runs(mode):
+    got, ran = [], []
+
+    @tool(name="pay", confirmation=True)
+    async def pay(ctx, order: dict, amount: int) -> str:
+        """Pay."""
+        ran.append((order, amount))
+        return "paid"
+
+    async def workflow(context, run):
+        def says(number):
+            order = {"id": 1, "to": "Ann"}
+            if number == 1:
+                return [("pay", {"order": order, "amount": 5})]
+            return [("pay", {"amount": 5, "order": dict(reversed(order.items()))})]
+
+        await words(run, says, got, [pay]).run("go", context=context)
+        return "done"
+
+    run = Worker(workflow, mode)
+    run.answers = lambda _question: "approve"
+    assert await run.finish() == "done"
+    assert len(run.asked) == 1 and ran == [({"id": 1, "to": "Ann"}, 5)]
+
+
+# Steps of one name that ask
+
+
+def refunds(times, used, *, before=None, key=False, names=False, after=None, late=None):
+    """A branch for each order: what comes before, and then a step that asks.
+
+    ``late`` is how long the first one waits before that in the first two passes.
+    """
+
+    async def workflow(context, run):
+        async def one(order, seconds):
+            def step(name, body):
+                keyed = {"key": str(order)} if key else {}
+                return context.step(f"{name} {order}" if names else name, body, **keyed)
+
+            if before is not None:
+                await before(context, run, order)
+            if seconds is not None:
+                seconds = seconds[min(run.passes, len(seconds)) - 1]
+                await step("load", lambda: asyncio.sleep(seconds, order))
+            if late and order == 1 and run.passes < 3:
+                await asyncio.sleep(late)
+            question = f"Refund {order}?"
+            answer = await step("approve", lambda: context.wait_for_user(question))
+            used.append((question, answer))
+            if after is not None:
+                await after(context, run, order)
+            return answer
+
+        await asyncio.gather(*(one(*item) for item in enumerate(times, 1)))
+        return "done"
+
+    return workflow
+
+
+async def ends_or_stops(run) -> str:
+    """Runs to the end, or to the error about steps of one name."""
+    try:
+        return await run.finish()
+    except ActivationError as stopped:
+        assert stopped.code is ActivationErrorCode.NON_DETERMINISTIC_REPLAY
+        assert "a key" in str(stopped) and "different names" in str(stopped)
+        assert "Refund" not in str(stopped)
+        return "stopped"
+
+
+SLOW, FAST = [0.06, 0.03], [0.005]
+
+
+@on_each
+async def test_the_result_of_a_step_that_asked_is_for_no_other_branch(start):
+    used = []
+    run = start(refunds([SLOW, FAST], used))
+    end = await ends_or_stops(run)
+    assert all(answer == to(question) for question, answer in used)
+    if start in (WORKERS["not durable"], WORKERS["serverless"]):
+        assert end == "stopped"
+
+
+@on_each
+async def test_the_result_of_a_step_when_no_other_of_its_name_asked_yet(start):
+    used = []
+
+    async def more(context, _run, order):
+        await asyncio.sleep(0.03)
+        await context.wait_for_user(f"More {order}?")
+
+    run = start(refunds([[0.01], [0.001]], used, after=more, late=0.5))
+    assert await ends_or_stops(run) == "stopped"
+    assert all(answer == to(question) for question, answer in used)
+    assert run.asked[0] == "Refund 2?" and "Refund 1?" not in run.asked
+
+
+async def _steps_together(context, _run, order):
+    seconds = {1: 0.03, 2: 0.001}[order]
+    await asyncio.gather(
+        *(context.step(name, lambda: asyncio.sleep(seconds, 1)) for name in ("read", "look"))
+    )
+
+
+async def _another_step(context, _run, order):
+    await context.step(f"read {order}", lambda: asyncio.sleep({1: 0.03, 2: 0.001}[order], 1))
+
+
+async def _an_answer(context, run, order):
+    await asyncio.sleep(0.03 if order == 1 and run.passes < 3 else 0)
+    await context.wait_for_user(f"City {order}?")
+
+
+async def _a_nap(context, _run, order):
+    if order == 1:
+        await context.sleep(0.03, name="nap")
+
+
+async def _a_tool(context, _run, order):
+    @tool(name="look up")
+    async def look_up(ctx, order: int) -> int:
+        """Look it up."""
+        await asyncio.sleep({1: 0.03, 2: 0.001}[order])
+        return order
+
+    await look_up.invoke(context, order=order)
+
+
+async def _an_agent(context, _run, order):
+    class Slow(Turns):
+        async def generate(self, request):
+            await asyncio.sleep({1: 0.03, 2: 0.001}[order])
+            return await super().generate(request)
+
+    agent = Agent(name=f"desk {order}", model=Slow(), instructions="Ask.", tools=[AskUserTool()])
+    await agent.run("go", context=context)
+
+
+@on_workers
+@pytest.mark.parametrize(
+    "before", [_steps_together, _another_step, _an_answer, _a_nap, _a_tool, _an_agent]
+)
+async def test_every_call_of_a_branch_tells_its_steps_apart(mode, before, kept_results):  # noqa: F811
+    used = []
+    if before is _a_nap and mode != "not durable":
+        pytest.skip("a durable pause ends the pass")
+
+    async def workflow(context, run):
+        result = await refunds([None, None], used, before=before)(context, run)
+        await context.wait_for_user("Last?")
+        return result
+
+    await ends_or_stops(Worker(workflow, mode))
+    assert all(answer == to(question) for question, answer in used)
+    assert len({question for question, _ in used}) >= 1
+
+
+@pytest.mark.parametrize("mode", ["durable", "one write"])
+async def test_the_result_of_a_step_that_ended_before_the_worker_was_lost(mode):
+    used = []
+
+    async def lose(_context, run, _order):
+        if run.passes == 2:
+            raise Lost
+
+    run = Worker(refunds([[0.01], [0.001]], used, after=lose, late=0.5), mode)
+    await run.attempt()
+    run.answer(to(run.asked[-1]))
+    with pytest.raises(Lost):
+        await run.attempt()
+    run.metadata["lease_attempt"] = "1"
+    await ends_or_stops(run)
+    assert all(answer == to(question) for question, answer in used)
+
+
+async def _ask_in_any_words(context, run, order):
+    got = []
+    said = [("ask_user", {"question": f"City {order}, in words {'abcdefgh'[run.passes]}?"})]
+    agent = words(run, lambda _pass: said, got, [AskUserTool()])
+    agent.name = f"desk {order}"
+    await agent.run("go", context=context)
+
+
+async def _ask_with_options(context, run, order):
+    names = ["a", "b", f"c{order}"]
+    options = choice(*names[:: (-1) ** run.passes])
+    await context.wait_for_user("Which?", input_type="select", options=options)
+
+
+async def _load_side_by_side(context, run, order):
+    first = run.passes % 2 == 1
+    await asyncio.gather(
+        context.step("read", lambda: asyncio.sleep(0.005 if first else 0, 1)),
+        context.step("look", lambda: asyncio.sleep(0 if first else 0.005, 2)),
+    )
+
+
+async def _load_beside(context, _run, _order):
+    """Something that goes on while the order is approved."""
+    asyncio.ensure_future(context.step("note", lambda: asyncio.sleep(0.02)))
+    await context.step("look", lambda: asyncio.sleep(0.001))
+
+
+@on_each
+@pytest.mark.parametrize(
+    "how",
+    [
+        {"times": [None, None, None]},
+        {"times": [FAST, SLOW]},
+        {"times": [FAST, SLOW], "before": _load_side_by_side},
+        {"times": [None, SLOW], "before": _load_side_by_side},
+        {"times": [FAST, SLOW], "before": _ask_with_options},
+        {"times": [None, SLOW], "before": _load_beside},
+        {"times": [SLOW, FAST], "names": True},
+        {"times": [SLOW, FAST], "key": True},
+    ],
+    ids=[
+        "only steps",
+        "in order",
+        "inner branches",
+        "only inner branches",
+        "options",
+        "beside",
+        "names",
+        "keys",
+    ],
+)
+async def test_steps_of_one_name_that_come_in_order_keep_their_results(start, how):
+    if how.get("key") and start is Hosted:
+        pytest.skip("a serverless step has no key")
+    used = []
+    run = start(refunds(how["times"], used, **{k: v for k, v in how.items() if k != "times"}))
+    run.answers = lambda question: "a" if question == "Which?" else to(question)
+    assert await run.finish() == "done"
+    assert all(answer == to(question) for question, answer in used)
+
+
+@pytest.mark.parametrize("lost", [False, True], ids=["", "worker lost"])
+@pytest.mark.parametrize("alone", [False, True], ids=["", "in a task of its own"])
+@on_workers
+async def test_a_step_that_asked_after_one_that_is_skipped_now(mode, alone, lost):
+    """Nothing ran beside it, so its result is its own whatever came before."""
+
+    async def one_after_another(context, run):
+        if not context.state.get("notified"):
+            await context.step("notify", lambda: "sent")
+            context.state.set("notified", True)
+        answers = [await context.step("approve", lambda: context.wait_for_user("Refund?"))]
+        if lost and run.passes == 2:
+            raise Lost
+        answers.append(await context.wait_for_user("B"))
+        if mode != "not durable":
+            await context.sleep(60, name="nap")
+        return [*answers, await context.wait_for_user("C")]
+
+    async def workflow(context, run):
+        running = one_after_another(context, run)
+        return await (asyncio.create_task(running) if alone else running)
+
+    run = Worker(workflow, mode) if mode == "not durable" else sleeps(workflow, mode)
+    for _ in range(8):
+        try:
+            result = await run.attempt()
+        except Lost:
+            run.metadata["lease_attempt"] = "1"
+            continue
+        if result is not None:
+            break
+        if not run.sleeping:
+            run.answer(to(run.asked[-1]))
+    assert result == [to("Refund?"), to("B"), to("C")]
+    # A durable step without a key is numbered with the one that is skipped now, so
+    # it runs again under its new number.
+    assert list(dict.fromkeys(run.asked)) == ["Refund?", "B", "C"]
+
+
+@pytest.mark.parametrize("steps", [["approve"] * 3, ["approve", "approve 2", "approve 3"]])
+@on_each
+async def test_a_plain_gather_of_steps_that_ask(start, steps):
+    async def workflow(context, _run):
+        asks = [lambda text=f"Refund {n}?": context.wait_for_user(text) for n in range(3)]
+        return await asyncio.gather(*map(context.step, steps, asks))
+
+    run = start(workflow)
+    texts = [f"Refund {number}?" for number in range(3)]
+    assert await run.finish() == [to(text) for text in texts]
+    assert sorted(run.asked) == texts
+
+
+@on_workers
+async def test_a_step_after_an_agent_that_found_other_words(mode, kept_results):  # noqa: F811
+    used = []
+    run = Worker(refunds([FAST, SLOW], used, before=_ask_in_any_words), mode)
+    assert await ends_or_stops(run) == "done"
+    assert all(answer == to(question) for question, answer in used)
+    assert sum("City" in text for text in run.asked) == 2
+
+
+@on_each
+async def test_a_step_in_branches_after_a_question_with_a_time(start):
+    used = []
+    inner = refunds([FAST, SLOW], used)
+
+    async def workflow(context, run):
+        await context.wait_for_user(timed(run))
+        return await inner(context, run)
+
+    run = start(workflow)
+    assert await run.finish() == "done"
+    assert all(answer == to(question) for question, answer in used)
+
+
+@on_workers
+async def test_a_step_that_0_21_0_finished_goes_on_by_its_number(mode):
+    """Nothing saved says which branch it was of."""
+
+    async def workflow(context, run):
+        async def one(order):
+            await context.step("load", lambda: asyncio.sleep(0.01 * order, order))
+            return await context.step("approve", lambda: context.wait_for_user(f"Refund {order}?"))
+
+        first = await asyncio.gather(one(1), one(2))
+        return [*first, await context.wait_for_user("B")]
+
+    run = Worker(workflow, mode)
+    while len(run.asked) < 3:
+        as_0_21_0_saves_it(run)
+        await run.attempt()
+        run.answer(to(run.asked[-1]))
+    as_0_21_0_saves_it(run)
+    result = await run.finish()
+    assert sorted(result) == sorted(map(to, set(run.asked)))
+
+
 # What a pause saved by another version holds.
 
 
@@ -927,7 +1655,18 @@ def as_0_21_0_saves_it(run: Worker) -> None:
     """Take out of the pause what 0.21.0 doesn't save."""
     events = json.loads(run.pause.get("step_events", "[]"))
     for event in events:
-        for name in ("timeless", "matched", "in_branch"):
+        for name in (
+            "timeless",
+            "matched",
+            "in_branch",
+            "unordered",
+            "words",
+            "printed",
+            "options",
+            "before",
+            "read",
+            "beside",
+        ):
             event.pop(name, None)
     run.pause["step_events"] = json.dumps(events)
 
@@ -1005,10 +1744,6 @@ async def test_the_pause_saves_no_text_and_no_answer_with_the_question(mode):
 
 
 # A worker that is lost
-
-
-class Lost(BaseException):
-    pass
 
 
 @on_workers

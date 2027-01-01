@@ -30,7 +30,15 @@ from typing import (
 
 from ._capture import SpanPayloadPolicy
 from ._ids import generate_cid
-from ._questions import SETTLE_SECONDS, TURN_SECONDS, Questions, inside
+from ._questions import (
+    SETTLE_SECONDS,
+    TURN_SECONDS,
+    Questions,
+    as_json,
+    inside,
+    name_inside,
+    noted_by_its_caller,
+)
 from ._run_clock import NOW_KIND, NOW_NAME, instant
 from ._schema_utils import extract_function_metadata, extract_function_schemas
 from ._serialization import serialize_to_str
@@ -210,6 +218,7 @@ class WorkflowContext(Context):
             trace_metadata,
             self._step_numbers,
             durable=activation_client is not None,
+            saved=as_json if activation_client is not None else None,
         )
         self._sequence_number: int = 0  # Global sequence for checkpoints
         self._checkpoint_client = checkpoint_client
@@ -293,7 +302,12 @@ class WorkflowContext(Context):
         if outer is None:
             return self._place_own_step(name, key, ordinal)
         return StepPlace(
-            name, stable_step_key(name, ordinal, key), ordinal, outer, outer.activation_id
+            name,
+            stable_step_key(name, ordinal, key),
+            ordinal,
+            outer,
+            outer.activation_id,
+            unkeyed=key is None,
         )
 
     def _place_step(self, name: str, key: Optional[str] = None) -> StepPlace:
@@ -314,7 +328,9 @@ class WorkflowContext(Context):
         if key is not None:
             # A key was never a number, so it stays what it was: one step in
             # the whole run.
-            return StepPlace(name, stable_step_key(name, ordinal, key), ordinal, outer)
+            return StepPlace(
+                name, stable_step_key(name, ordinal, key), ordinal, outer, unkeyed=False
+            )
         return StepPlace(
             name,
             inner_step_key(name, outer.identity, ordinal),
@@ -333,7 +349,7 @@ class WorkflowContext(Context):
         if step_key in numbers.reused:
             # The result under this key is an inner step's.
             numbers.stop(name)
-        return StepPlace(name, step_key, ordinal, may_have_moved=key is None)
+        return StepPlace(name, step_key, ordinal, may_have_moved=key is None, unkeyed=key is None)
 
     def _unnamed_sleep(self) -> str:
         """Name a pause without a name by its place."""
@@ -652,6 +668,7 @@ class WorkflowContext(Context):
 
     # === Orchestration ===
 
+    @noted_by_its_caller
     async def step(
         self,
         name_or_handler: Union[str, Callable, Awaitable[T]],
@@ -875,10 +892,13 @@ class WorkflowContext(Context):
         )
 
         unkeyed = f"function:{handler_name}" if activation_key is None else ""
+        self._questions.came_to(f"step:{handler_name}", activation_key)
 
         # Check if step already completed (for replay)
         if self._workflow_entity.has_completed_step(saved_name):
-            self._questions.skipped(saved_name, unkeyed=unkeyed)
+            self._questions.skipped(
+                saved_name, unkeyed=unkeyed, work=name_inside(*work) if unkeyed else ""
+            )
             result = self._workflow_entity.get_completed_step(saved_name)
             self._logger.info(f"🔄 Replaying cached step: {step_name}")
             # Emit a step.completed event with cache_hit metadata so tests can
@@ -1234,6 +1254,8 @@ class WorkflowContext(Context):
         step_event_id = str(uuid.uuid4())
         step_correlation_id = generate_cid()
         unkeyed = "" if call.number == "key" else f"step:{name}"
+        work = name_inside("step", call.label) if unkeyed else ""
+        self._questions.came_to(f"step:{name}", None if unkeyed else call.name)
 
         # Check platform-side memoization first
         if self._checkpoint_client:
@@ -1255,7 +1277,7 @@ class WorkflowContext(Context):
                     # Deserialize cached output
                     cached_value = json.loads(result.cached_output.decode("utf-8"))
                     self._logger.info(f"🔄 Replaying memoized step from platform: {name}")
-                    self._questions.skipped(self._saved_steps.key_of(call), unkeyed=unkeyed)
+                    self._questions.skipped(self._saved_steps.key_of(call), unkeyed=unkeyed, work=work)
                     # Also record locally for consistency
                     self._saved_steps.save(call, cached_value)
                     return cached_value
@@ -1272,7 +1294,7 @@ class WorkflowContext(Context):
             self._questions.skipped()
             raise
         if saved:
-            self._questions.skipped(self._saved_steps.key_of(call), unkeyed=unkeyed)
+            self._questions.skipped(self._saved_steps.key_of(call), unkeyed=unkeyed, work=work)
             self._logger.info(f"🔄 Replaying checkpoint from local cache: {name}")
             return result
 
@@ -1470,6 +1492,8 @@ class WorkflowContext(Context):
         numbered = self._unnamed_sleep()
         sleep_name = name or numbered
         step_key = f"sleep:{sleep_name}"
+        # The number of one without a name counts the steps of all branches.
+        self._questions.came_to(f"sleep:{name or ''}", None if name else "")
 
         if (self._trace_metadata or {}).get("durable_suspension_v1") == "true":
             if self._activation_client is None:

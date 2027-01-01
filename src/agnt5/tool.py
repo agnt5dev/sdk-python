@@ -507,6 +507,7 @@ class Tool:
         return code is not None and (_names_wait_for_user(code) or code in _asked)
 
     async def invoke(self, ctx: Context, **kwargs) -> Any:
+        _questions.came_to_call(ctx, f"tool:{self.name}")
         if self.confirmation and not tool_policy_decides(self, ctx):
             return await self._run_confirmed(
                 ctx, kwargs, lambda: self._invoke(ctx, kwargs, stable_key=None)
@@ -638,8 +639,10 @@ class Tool:
         )
 
         question = f"Allow `{self.name}` to run?"
+        compared = question
         if arguments:
             question += "\n\nArguments:\n" + json.dumps(arguments, indent=2, default=str)
+            compared += json.dumps(arguments, default=str, sort_keys=True)
         # Without durable model replay, an agent resumed after the pause asks the
         # model again and may propose another tool or other arguments, so record
         # what the person is asked to approve. The step is keyed by the
@@ -680,11 +683,15 @@ class Tool:
             # place, so nobody is asked about it.
             workflow_ctx._questions.pass_over()
             return f"The call to '{self.name}' differs from the one the user was asked to approve, so it did not run."
-        decision = await workflow_ctx.wait_for_user(
-            question,
-            input_type="approval",
-            options=[{"id": "approve", "label": "Approve"}, {"id": "reject", "label": "Reject"}],
-        )
+        with _questions.compared_by(compared):
+            decision = await workflow_ctx.wait_for_user(
+                question,
+                input_type="approval",
+                options=[
+                    {"id": "approve", "label": "Approve"},
+                    {"id": "reject", "label": "Reject"},
+                ],
+            )
         # Older Studio versions answer approval pauses with "approved".
         if not (
             isinstance(decision, str) and decision.strip().lower() in ("approve", "approved")
