@@ -23,6 +23,7 @@ from agnt5.activation import (
     ActivationDecision,
     ActivationDecisionKind,
     ActivationKind,
+    ActivationRecoveryPolicy,
     activation_id,
 )
 from agnt5.context import Context
@@ -44,8 +45,11 @@ class Runtime:
     """Keeps completed activations across dispatches, as the runtime does.
 
     A timer that suspended the run stays suspended after it fires, so a later
-    begin for it waits rather than replays.
+    begin for it waits rather than replays. Work that a pause left unfinished
+    runs again only if its recovery policy says that is safe.
     """
+
+    RUNS_AGAIN = (ActivationRecoveryPolicy.IDEMPOTENT_RETRY, ActivationRecoveryPolicy.DURABLE_STEPS)
 
     def __init__(self):
         self.completed = {}
@@ -67,6 +71,8 @@ class Runtime:
             kind, output, fence = ActivationDecisionKind.REPLAY, self.completed[key], b""
         elif key in self.suspended:
             kind, output, fence = ActivationDecisionKind.WAIT, None, b""
+        elif key in self.executed and request.recovery_policy not in self.RUNS_AGAIN:
+            kind, output, fence = ActivationDecisionKind.UNKNOWN_OUTCOME, None, b""
         else:
             self.executed.append(key)
             kind, output, fence = ActivationDecisionKind.EXECUTE, None, b"fence"
@@ -495,13 +501,8 @@ async def dispatch_tool(runtime, metadata, probe):
     return await _Executor(runtime)._execute_tool(probe, request.input_data, request)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("pull", [True, False])
-@pytest.mark.parametrize("durable", [True, False])
-@pytest.mark.parametrize("empty", [True, False])
-async def test_a_tool_run_directly_keeps_its_state(empty, durable, pull):
-    # The runtime runs a tool again after a pause partway only with this policy.
-    @tool(confirmation=True, recovery_policy="idempotent_retry")
+def pay_out_tool(policy, empty=False):
+    @tool(confirmation=True, **({"recovery_policy": policy} if policy else {}))
     async def pay_out(ctx: Context) -> str:
         """Pay the money out."""
         await ctx.step("look up", lambda: ctx.state.set("account", "acc-1"))
@@ -511,8 +512,34 @@ async def test_a_tool_run_directly_keeps_its_state(empty, durable, pull):
         await ctx.wait_for_user("Third look?")
         return f"paid to {ctx.state.get('account')}"
 
+    return pay_out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pull", [True, False])
+@pytest.mark.parametrize("durable", [True, False])
+@pytest.mark.parametrize("empty", [True, False])
+@pytest.mark.parametrize("policy", ["idempotent_retry", "durable_steps"])
+async def test_a_tool_run_directly_keeps_its_state(policy, empty, durable, pull):
     result, pauses = await run_to_end(
-        pay_out, pull=pull, durable=durable, send=dispatch_tool, reply="approve"
+        pay_out_tool(policy, empty), pull=pull, durable=durable, send=dispatch_tool, reply="approve"
     )
     assert len(pauses) == 3
     assert result == ("paid to None" if empty else "paid to acc-1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pull", [True, False])
+@pytest.mark.parametrize("policy", [None, "unknown_outcome", "compensate", "fail"])
+async def test_a_tool_with_another_policy_fails_after_a_pause_partway(policy, pull):
+    with pytest.raises(AssertionError, match="UNKNOWN_OUTCOME"):
+        await run_to_end(pay_out_tool(policy), pull=pull, send=dispatch_tool, reply="approve")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pull", [True, False])
+async def test_without_durable_steps_a_tool_goes_on_with_any_policy(pull):
+    result, _ = await run_to_end(
+        pay_out_tool(None), pull=pull, durable=False, send=dispatch_tool, reply="approve"
+    )
+    assert result == "paid to acc-1"

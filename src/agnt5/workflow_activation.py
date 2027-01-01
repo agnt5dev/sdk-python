@@ -18,6 +18,7 @@ from .activation import (
     ACTIVATION_WRITES_V1,
     ACTIVATIONS_RECORDED,
     ACTIVATIONS_RECORDED_NONE,
+    ActivationClient,
     ActivationDecision,
     ActivationDecisionKind,
     ActivationDefinition,
@@ -105,6 +106,33 @@ async def _wait_while_steps_in_flight(context: WorkflowContext, delay_ms: int) -
             held = True
             continue
         return max(0, math.ceil((deadline - time.monotonic()) * 1000))
+
+
+# How many attempts of a step ended because the run paused, by the step's id. It
+# is saved with the steps, where the versions before ignore it.
+_PAUSED = "__agnt5__/paused@"
+
+
+def _pauses(context: WorkflowContext, step_id: str) -> int:
+    return int(context._workflow_entity.get_completed_step(_PAUSED + step_id) or 0)
+
+
+async def note_pause(context: WorkflowContext, client: ActivationClient) -> None:
+    """Save that the run pauses here, so it uses up no try of a step.
+
+    A resumed run starts the steps around the pause again, each as its next
+    attempt. An attempt that ended with its worker isn't noted, and still counts
+    as a try.
+    """
+    for step_id in await client.attempts_ended_by_pause(context.run_id):
+        context._workflow_entity._save_step_event(
+            {
+                "step_name": _PAUSED + step_id,
+                "handler_name": "pause",
+                "input": None,
+                "result": str(_pauses(context, step_id) + 1),
+            }
+        )
 
 
 def _record_timer(
@@ -259,6 +287,7 @@ async def run_durable_sleep(
             _record_timer(context, timer_key, input_value, recorded_by_runtime=True)
             return
 
+    await note_pause(context, client)
     entity = context._workflow_entity
     if context._resume_state_by_reference:
         # The resumed run replays recorded steps and timers from the runtime,
@@ -725,6 +754,7 @@ async def run_durable_step(
             before_execute=before_execute,
             on_failure_replayed=on_failure_replayed,
             on_skipped=on_skipped,
+            pauses=_pauses(context, request.activation_id),
         )
         return result
 

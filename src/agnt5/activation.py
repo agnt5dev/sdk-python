@@ -106,6 +106,10 @@ class _ActivationFrame:
         self.kind = kind
         self.origin = origin
         self.step = step
+        # The id of a step that can be tried again, and the start of one that
+        # is recorded with a write after it ran.
+        self.retried = ""
+        self.written: _WrittenStep | None = None
         self.closed = False
         self._token: Any = None
 
@@ -288,6 +292,18 @@ class BeginActivationRequest:
     requires_confirmation: bool = False
     # Set on MODEL begins, so a run with a cost cap can reserve the call.
     model_bounds: ModelCallBounds | None = None
+
+    @property
+    def activation_id(self) -> str:
+        """The id the runtime gives this activation."""
+
+        return activation_id(
+            self.project_id,
+            self.run_id,
+            self.parent_activation_id,
+            self.kind,
+            self.stable_key,
+        )
 
 
 @dataclass(frozen=True)
@@ -1118,6 +1134,13 @@ class _RunSpec:
     failure_usage: Callable[[Exception], ActivationUsage | None] | None
     failure_is_result: bool
     failure_is_raised_again: bool
+    pauses: int
+
+    def try_number(self, attempt: int) -> int:
+        """Which try of the work an attempt is. One that ended because the run
+        paused goes on in the next."""
+
+        return max(1, attempt - self.pauses)
 
 
 @dataclass(frozen=True)
@@ -1223,8 +1246,15 @@ class _WrittenStep:
             self.goes_classic = True
             self.step_writes.stop()
 
+    @property
+    def recorded(self) -> bool:
+        """Whether the runtime is known to have the step's start."""
+
+        return self.started is not None or self.admitted is not None
+
     async def record_start_now(self) -> None:
-        """Record the step as started before a child begins under it.
+        """Record the step as started before a child begins under it, or a
+        question inside it pauses the run.
 
         The runtime starts a child only under an active parent, so the late
         begin goes now and is waited for. If it didn't record the start
@@ -1328,10 +1358,10 @@ class ActivationClient:
         return frame
 
     @contextmanager
-    def track(self, run_id: str) -> Iterator[None]:
+    def track(self, run_id: str) -> Iterator[_ActivationFrame]:
         frame = self.open_frame(run_id)
         try:
-            yield
+            yield frame
         finally:
             frame.close()
 
@@ -1361,13 +1391,64 @@ class ActivationClient:
         in another branch: neither settles until a wait returns.
         """
 
-        blocked = {
+        return self.in_flight(run_id) - len(self._blocked(run_id))
+
+    def _around(self, run_id: str) -> list[_ActivationFrame]:
+        """The open frames of this run that the caller runs inside."""
+
+        return [
             frame
             for frame in _enclosing_activations.get()
             if frame.client is self and frame.run_id == run_id and not frame.closed
-        }
-        blocked.update(frame for frame in self._pausing.get(run_id, ()) if not frame.closed)
-        return self.in_flight(run_id) - len(blocked)
+        ]
+
+    def _blocked(self, run_id: str) -> set[_ActivationFrame]:
+        pausing = (frame for frame in self._pausing.get(run_id, ()) if not frame.closed)
+        return {*self._around(run_id), *pausing}
+
+    async def record_starts(self, run_id: str) -> None:
+        """Record the start of every step around a question, before it is asked.
+
+        The runtime has to know that the question is inside a step, or it could
+        give the run to a worker that mixes up its answers. So when a start
+        can't be recorded this raises an error that ends the attempt: no step
+        records it as its outcome, and no agent gives it to its model.
+        """
+
+        for frame in self._around(run_id):
+            if frame.written is None:
+                continue
+            try:
+                await frame.written.record_start_now()
+            except ActivationError:
+                raise
+            except Exception as error:
+                raise ActivationError(
+                    ActivationErrorCode.UNKNOWN_OUTCOME,
+                    f"a step couldn't be recorded, so its question wasn't asked: {error}",
+                ) from error
+            if not frame.written.recorded:
+                raise ActivationError(
+                    ActivationErrorCode.UNKNOWN_OUTCOME,
+                    "the runtime didn't start a step, so its question wasn't asked",
+                    activation_id=frame.written.activation_id,
+                    attempt=frame.written.attempt,
+                )
+
+    async def attempts_ended_by_pause(self, run_id: str) -> list[str]:
+        """The steps with tries whose attempt ends when the run pauses now.
+
+        A step without a recorded start isn't one of them: it runs as the same
+        attempt again.
+        """
+
+        ended = []
+        for frame in self._blocked(run_id):
+            if frame.written is not None:
+                await frame.written.stop(wait=True)
+            if frame.retried and (frame.written is None or frame.written.recorded):
+                ended.append(frame.retried)
+        return sorted(ended)
 
     async def drain(self, run_id: str) -> None:
         """Wait until nothing that can still finish is in flight.
@@ -1643,6 +1724,7 @@ class ActivationClient:
         before_execute: Callable[[ActivationDecision], Awaitable[Earlier | None]] | None = None,
         on_failure_replayed: Callable[[], None] | None = None,
         on_skipped: Callable[[int | None], None] | None = None,
+        pauses: int = 0,
     ) -> tuple[T, ActivationDecision | ActivationCompletionReceipt]:
         """Execute or replay one activation, returning only after durable acceptance.
 
@@ -1676,6 +1758,9 @@ class ActivationClient:
 
         ``on_skipped`` is called when the work isn't run because it ended
         before, with the attempt it ended as, or None when that isn't known.
+
+        ``pauses`` is how many earlier attempts ended because the run paused.
+        They aren't among the ``max_attempts``.
         """
 
         if max_attempts is not None and max_attempts < 1:
@@ -1699,8 +1784,11 @@ class ActivationClient:
             failure_usage=failure_usage,
             failure_is_result=failure_is_result,
             failure_is_raised_again=failure_is_raised_again,
+            pauses=pauses,
         )
-        with self.track(request.run_id):
+        with self.track(request.run_id) as frame:
+            if max_attempts is not None and max_attempts > 1:
+                frame.retried = request.activation_id
             # A body that already ran under a write the runtime didn't take,
             # recorded with the classic calls instead of running again, and
             # the attempt it ran as.
@@ -1713,7 +1801,7 @@ class ActivationClient:
             while True:
                 if ran is None and pending is None and self._writes_apply(step_writes, request):
                     assert step_writes is not None
-                    written = await self._run_written(request, spec, step_writes)
+                    written = await self._run_written(request, spec, step_writes, frame)
                     if isinstance(written, _Finished):
                         return written.result, written.receipt
                     if isinstance(written, _Retry):
@@ -1807,7 +1895,7 @@ class ActivationClient:
                         and receipt.status.upper() == "RETRY_READY"
                     ):
                         if retry_delay is not None:
-                            await retry_delay(decision.attempt)
+                            await retry_delay(spec.try_number(decision.attempt))
                         continue
                     raise user_error
 
@@ -1922,7 +2010,7 @@ class ActivationClient:
                     _RunFailedEarlierError,
                 ),
             )
-            and (spec.max_attempts is None or attempt < spec.max_attempts)
+            and (spec.max_attempts is None or spec.try_number(attempt) < spec.max_attempts)
         )
         recorded = failure_error_data(user_error)
         if spec.failure_is_raised_again:
@@ -2005,6 +2093,7 @@ class ActivationClient:
         request: BeginActivationRequest,
         spec: _RunSpec,
         step_writes: StepWrites,
+        frame: _ActivationFrame,
     ) -> _Finished | _Retry | _Fallback | None:
         """Run an ordinary step first and record it with one write.
 
@@ -2051,6 +2140,7 @@ class ActivationClient:
             started_at_ms = int(time.time() * 1000)
             step = _WrittenStep(self, request, expected_id, attempt, started_at_ms, step_writes)
             token = _written_step.set(step)
+            frame.written = step
             try:
                 outcome = await self._execute(request, spec.execute)
             except BaseException:
@@ -2058,6 +2148,7 @@ class ActivationClient:
                 raise
             finally:
                 _written_step.reset(token)
+                frame.written = None
             await step.stop(wait=True)
 
             if step.admitted is not None:
@@ -2141,7 +2232,7 @@ class ActivationClient:
                         # The next attempt writes attempt + 1.
                         step_writes.record_retry(expected_id, attempt)
                         if spec.retry_delay is not None:
-                            await spec.retry_delay(attempt)
+                            await spec.retry_delay(spec.try_number(attempt))
                         return _Retry()
                     raise outcome.error
                 completed = ActivationCompletionReceipt(
