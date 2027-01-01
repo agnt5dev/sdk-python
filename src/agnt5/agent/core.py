@@ -1287,36 +1287,41 @@ class Agent:
         ).hexdigest()[:16]
         return ctx.allocate_activation_key("child", f"{self.name}:{input_hash}")
 
-    async def _reserve_children(self, context: Context, runs: List[ToolCallRun]) -> None:
-        """Settle, in call order, what the child agents among ``runs`` would
-        settle for themselves in whichever order they started."""
+    def _reserve_child(self, context: Context, run: ToolCallRun) -> None:
+        """Settle the key that the child agent of ``run``, if it has one, would
+        otherwise take for itself when it starts.
 
-        children = [
-            run
-            for run in runs
-            if run.start is not None and run.tool is not None and run.tool.wrapped_agent is not None
-        ]
-        if not children:
+        It is taken right after the call's ``before_tool``, which can run the
+        same child, and before the next call's. That is the order in which they
+        take their keys when the calls run one at a time.
+        """
+
+        child = run.tool.wrapped_agent
+        arguments = run.arguments
+        # A child the call can't start takes no key, as when it runs alone.
+        if child is None or not isinstance(arguments, dict) or set(arguments) != {"message"}:
             return
-        history = None
-        if len(children) > 1 and isinstance(context, AgentContext):
-            try:
-                history = await context.get_conversation_history()
-            except Exception:
-                # Each child reads it again, and its error is that call's result.
-                self.logger.debug("Child agents will read their own history", exc_info=True)
-        for run in children:
-            child = run.tool.wrapped_agent
-            arguments = run.arguments
-            # A child the call can't start takes no key, as when it runs alone.
-            if not isinstance(arguments, dict) or set(arguments) != {"message"}:
-                continue
-            try:
-                child._admit_as_child(context)
-                key = child._allocate_child_key(context, arguments["message"], None)
-            except Exception:
-                continue
-            run.reservation = ChildReservation(child, key, history)
+        try:
+            child._admit_as_child(context)
+            key = child._allocate_child_key(context, arguments["message"], None)
+        except Exception:
+            return
+        run.reservation = ChildReservation(child, key)
+
+    async def _share_history(self, context: Context, runs: List[ToolCallRun]) -> None:
+        """Give the child agents among ``runs`` the same history to start from."""
+
+        reserved = [run.reservation for run in runs if run.reservation is not None]
+        if len(reserved) < 2 or not isinstance(context, AgentContext):
+            return
+        try:
+            history = await context.get_conversation_history()
+        except Exception:
+            # Each child reads it again, and its error is that call's result.
+            self.logger.debug("Child agents will read their own history", exc_info=True)
+            return
+        for reservation in reserved:
+            reservation.history = history
 
     def _admit_as_child(self, ctx: Context) -> None:
         """Refuse this agent as a child agent of ``ctx``'s run before it runs.
@@ -2164,6 +2169,9 @@ class Agent:
                                     call_run.arguments = (
                                         callback_context.arguments if runs_tool else None
                                     )
+                                    # For a call on its own too: calls numbered in
+                                    # different places look like a step's second try.
+                                    self._reserve_child(context, call_run)
                                 except Exception as error:
                                     call_run.error = error
                                     if _fails_the_run(error):
@@ -2175,9 +2183,7 @@ class Agent:
                                     call_run.error = error
                                     runs = [call_run]
                                     break
-                            # For a call on its own too: calls numbered in
-                            # different places look like a step's second try.
-                            await self._reserve_children(context, runs)
+                            await self._share_history(context, runs)
 
                             # Calls that stop the run, by index. The others
                             # finish first: their work is done or under way,

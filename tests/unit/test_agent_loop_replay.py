@@ -880,6 +880,47 @@ async def test_both_tool_callbacks_keep_their_keys_when_the_limit_changes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("first, then", [(1, None), (None, 1)])
+@pytest.mark.parametrize("kind", ["agent", "tool"])
+async def test_a_before_tool_that_runs_what_the_model_called_keeps_its_keys(
+    hosted, monkeypatch, kind, first, then
+):
+    """Run one at a time, which is also how earlier versions did it, each call
+    came before the next one's ``before_tool``."""
+
+    async def answer(name):
+        pass
+
+    children, _ = helpers(monkeypatch, answer)
+
+    @tool(name="look", recovery_policy="idempotent_retry")
+    async def look(ctx, message: str) -> str:
+        """Look something up."""
+        return message
+
+    called = children[0].to_tool() if kind == "agent" else look
+    calls = [(f"call-{x}", called.name, {"message": x}) for x in "ab"]
+    hosted.plan.reply = lambda n: reply_with(*calls) if n == 1 else GenerateResponse(text="done")
+
+    async def before(callback):
+        message = f"may I {callback.arguments['message']}?"
+        await called.invoke(callback.context, message=message)
+
+    def agent(limit):
+        return hosted.build(
+            tools=[called], before_tool_callback=before, max_parallel_tools=limit
+        )
+
+    hosted.transport.crash_before_begin = f"model:{MODEL}:1"
+    with pytest.raises(asyncio.CancelledError):
+        await hosted.attempt(agent(first), 0)
+    hosted.transport.expire_lease()
+
+    recovered = await hosted.attempt(agent(then), 1)
+    assert recovered.success, recovered.error_message
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("ends", ["pause", "approval", "failure"])
 async def test_no_call_starts_once_before_tool_ended_the_attempt(hosted, ends):
     """A call beside it can wait for the next attempt, and so do the calls
