@@ -39,9 +39,9 @@ dependencies = [
 
 [[package]]
 name = "agnt5-sdk-core"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "baa31af7ec5cc94628d857c21e07f286e99e6ced5218f8e3114fd7c44ccd1a65"
+checksum = "fb04d70cb2f6612c484a7eb68c769a9179b3f732040c1f16abaf32891dd21da8"
 dependencies = [
  "agnt5-eval-scorers",
  "anyhow",
@@ -104,7 +104,7 @@ dependencies = [
 
 [[package]]
 name = "agnt5-sdk-python"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "agnt5-sdk-core",
  "anyhow",
