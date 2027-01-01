@@ -7,16 +7,6 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
-## [0.21.1] - 2027-01-01
-
-### Added
-
-- Steps and tools can be made to fail or time out from `agnt5 faults` in a dev session, without changing your code.
-
-### Removed
-
-- Tools no longer read simulated failures from the run's metadata. The setting was an unfinished, undocumented part of evals that nothing in AGNT5 ever wrote.
-
 ### Fixed
 
 - **A question no longer gets the answer to another question that is asked in parallel, or that is skipped now.** A question was known by its place only. When a run goes on after an answer, its finished steps return at once, so parallel branches can reach their questions in another order. With a step and then a question in each of two branches, one question was asked twice, the other never, and both branches got the same person's answer. The same happened when a question was skipped after its answer, for example by a flag in `ctx.state`: the next question took its place and its answer, and nobody was asked. A question is now known by its text, input type and options, in the step, tool call or workflow it is asked in. A question with no answer of its own is asked. This holds for `ctx.wait_for_user`, `AskUserTool`, `RequestApprovalTool` and tools with `confirmation=True`, and for serverless workflows. Runs without parallel branches whose questions keep their text go on exactly as before. Inside a step with `retries`, the rule from 0.21.0 still applies: in the first try after a pause, a question whose text has changed gets the answer to the latest question asked in its place.
@@ -28,7 +18,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   - When a model asks through `AskUserTool` or `RequestApprovalTool` and words its question differently after the answer, the person isn't asked again. The model is told what was asked and what the answer was. An agent that runs again in the same place with the same input, as in a loop, can be told so about the earlier run's question. This can happen where model calls aren't recorded, such as with your own `LanguageModel` class. In parallel branches it works when one answer fits the same agent, input and place.
   - When a model changes the arguments of a tool with `confirmation=True` after the answer, the call is refused without asking, as it was before. Their order doesn't matter. The model now gets "differs from the one the user was asked to approve" instead of "the user approved". Two such tools called in parallel branches can have one call refused this way without anyone being asked. Without durable steps, a call is also refused when your code gives it an object whose text is only its address, such as `<Order object at 0x7f...>`, because another object can have the same address later. An object whose text hides a difference, such as one that always prints "Order", counts as equal, as before. On a runtime with durable steps, the call of a durable tool with such an argument fails, as before.
   - Two more cases are left. Questions with the same text, input type and options can get each other's answer when they are asked in two parallel branches, or when the first one is skipped after its answer. And when a question with the time of day in it has been answered twice and is then skipped, a question in its place that differs only in the time gets the second answer. Name in the text what it is about, and leave out the time.
-  - **Runs in progress when you upgrade:** a run that 0.21.0 paused follows the new rule. If 0.21.0 had already used an answer for the wrong question, that isn't undone. A step that asked and finished on 0.21.0 is found by its number, as before. A serverless run that 0.21.0 paused after two or more answers can still mix those up. A run that 0.20.1 or earlier paused goes on as it does on 0.21.0, as its pause doesn't say what was asked. **If you roll back:** runs paused on this version go on with 0.21.0 and 0.20.1, with the problem described here.
+  - **Runs in progress when you upgrade:** a run that 0.21.0 or 0.21.1 paused follows the new rule. If that version had already used an answer for the wrong question, that isn't undone. A step that asked and finished there is found by its number, as before. A serverless run that they paused after two or more answers can still mix those up. A run that 0.20.1 or earlier paused goes on as it does on 0.21.0, as its pause doesn't say what was asked. **If you roll back:** runs paused on this version go on with 0.21.1, 0.21.0 and 0.20.1, with the problem described here.
+
+## [0.21.1] - 2027-01-01
+
+### Added
+
+- Steps and tools can be made to fail or time out from `agnt5 faults` in a dev session, without changing your code.
+
+### Removed
+
+- Tools no longer read simulated failures from the run's metadata. The setting was an unfinished, undocumented part of evals that nothing in AGNT5 ever wrote.
 
 ## [0.21.0] - 2027-01-01
 
