@@ -143,7 +143,6 @@ def _completed_event(
         duration_ms=duration_ms,
     )
 
-
 try:
     from .._core import LanguageModel as RustLanguageModel
     from .._core import LanguageModelConfig as RustLanguageModelConfig
@@ -227,7 +226,9 @@ def _model_activation_input(request: GenerateRequest) -> Dict[str, Any]:
             ),
             "built_in_tools": [tool.value for tool in request.config.built_in_tools],
             "reasoning_effort": (
-                request.config.reasoning_effort.value if request.config.reasoning_effort else None
+                request.config.reasoning_effort.value
+                if request.config.reasoning_effort
+                else None
             ),
             "modalities": [value.value for value in request.config.modalities or []],
             "store": request.config.store,
@@ -302,7 +303,9 @@ def _usage_tokens(usage: Any, name: str) -> int:
         return 0
 
 
-def _failed_call_usage(*reported: Any, provider: str, model: str) -> Optional[ActivationUsage]:
+def _failed_call_usage(
+    *reported: Any, provider: str, model: str
+) -> Optional[ActivationUsage]:
     """What a failed model call billed, from the first usage the provider
     reported for it, or None when it reported none.
 
@@ -385,7 +388,9 @@ class LMClient(LanguageModel):
         default_model: Optional[str] = None,
     ):
         if not _RUST_AVAILABLE:
-            raise ImportError("Rust extension not available. Rebuild with: maturin develop")
+            raise ImportError(
+                "Rust extension not available. Rebuild with: maturin develop"
+            )
 
         self._provider = provider
         self._default_model = default_model
@@ -518,9 +523,7 @@ class LMClient(LanguageModel):
             end_time_ns = time.time_ns()
             latency_ms = (end_time_ns - start_time_ns) // 1_000_000
             if emit_lifecycle:
-                await self._emit_failed(
-                    current_ctx, model, e, latency_ms, end_time_ns, correlation_id
-                )
+                await self._emit_failed(current_ctx, model, e, latency_ms, end_time_ns, correlation_id)
             raise
 
     async def _generate_durable(self, request: GenerateRequest, context: Any) -> GenerateResponse:
@@ -702,7 +705,9 @@ class LMClient(LanguageModel):
         start_time_ns = time.time_ns()
         # Under a MODEL activation EXECUTE the activation is the lm.* record:
         # deltas carry its id and the runtime journals the lifecycle itself.
-        stream_activation = current_activation() if _model_stream_activation_execute.get() else None
+        stream_activation = (
+            current_activation() if _model_stream_activation_execute.get() else None
+        )
         emit_lifecycle = bool(current_ctx) and stream_activation is None
         correlation_id = (
             stream_activation.activation_id if stream_activation is not None else generate_cid()
@@ -784,9 +789,7 @@ class LMClient(LanguageModel):
             if emit_lifecycle:
                 end_time_ns = time.time_ns()
                 latency_ms = (end_time_ns - start_time_ns) // 1_000_000
-                await self._emit_failed(
-                    current_ctx, model, e, latency_ms, end_time_ns, correlation_id
-                )
+                await self._emit_failed(current_ctx, model, e, latency_ms, end_time_ns, correlation_id)
 
             yield LMFailed(
                 name=model,

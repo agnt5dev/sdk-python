@@ -1102,6 +1102,7 @@ class Agent:
         agent_tool = ToolRegistry.get(f"ask_{agent.name}")
         # The worker follows this to the accounts a nested agent declares.
         agent_tool.wrapped_agent = agent
+        agent_tool._runs_child = True
         return agent_tool
 
     def _create_handoff_tool(self, handoff: Handoff) -> Tool:
@@ -1160,7 +1161,9 @@ class Agent:
                 "citations": result.get("citations") or [],
             }
 
-        return ToolRegistry.get(handoff.tool_name)
+        handoff_tool = ToolRegistry.get(handoff.tool_name)
+        handoff_tool._runs_child = True
+        return handoff_tool
 
     async def _run_delegated_child(
         self,

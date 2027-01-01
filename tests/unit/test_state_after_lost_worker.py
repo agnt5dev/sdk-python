@@ -1385,3 +1385,151 @@ async def test_a_step_the_runtime_had_recorded_keeps_that_records_changes(base, 
 
     fresh = {**base, "activation_writes_v1": "true", "activations_recorded": "none"}
     assert output(await dispatch(Decided(), fresh, handler), journal) == ["first", "first"]
+
+
+@pytest.fixture
+def checkpoints(monkeypatch):
+    """The runtime's store of tool results that were kept without an activation."""
+    kept = {}
+
+    class Checkpoints:
+        async def connect(self):
+            pass
+
+        async def get_memoized_step(self, _project_id, _run_id, step_key):
+            return kept.get(step_key)
+
+        async def step_completed(self, *, step_key, output_payload, **_):
+            kept[step_key] = output_payload
+
+    monkeypatch.setattr("agnt5.checkpoint.CheckpointClient", Checkpoints)
+    monkeypatch.setattr("agnt5.memoization._BACKEND_DISABLED", False)
+    return kept
+
+
+def asks_child(ctx, change, *, handed_off):
+    """An agent that gives its work to a child agent, whose tool runs ``change``."""
+
+    @tool
+    async def work(tool_ctx):
+        """Do the work."""
+        await change()
+        return "worked"
+
+    def call(name, arguments):
+        return GenerateResponse(
+            text="", tool_calls=[{"id": f"call-{name}", "name": name, "arguments": arguments}]
+        )
+
+    def agent(name, replies, **options):
+        return Agent(
+            name=name,
+            model=Scripted(*replies),
+            instructions="Work.",
+            after_model_callback=lambda _ctx, _request, _response: None,
+            **options,
+        )
+
+    child = agent("child", [call("work", "{}"), GenerateResponse(text="done")], tools=[work])
+    asks = call("transfer_to_child" if handed_off else "ask_child", '{"message": "go"}')
+    given = {"handoffs": [child]} if handed_off else {"tools": [child]}
+    return agent("boss", [asks, GenerateResponse(text="fine")], **given).run("go", context=ctx)
+
+
+@pytest.mark.parametrize("handed_off", [False, True])
+async def test_what_a_child_agent_changes_comes_back(base, journal, checkpoints, handed_off):
+    """Its result is kept twice, and only the child's own record has its changes."""
+    ship = dies_once()
+    ran = []
+
+    async def handler(ctx):
+        async def change():
+            ran.append("work")
+            ctx.state.set("order", "shipped")
+
+        ctx.state.set("order", "new")
+        await ctx.step("pay", lambda: ctx.state.set("order", "paid"))
+        await asks_child(ctx, change, handed_off=handed_off)
+        await ctx.step("ship", ship)
+        return ctx.state.get("order")
+
+    runtime = Runtime()
+    await lose_worker(runtime, base, handler)
+    assert output(await dispatch(runtime, base, handler), journal) == "shipped"
+    assert ran == ["work"]
+
+
+@pytest.mark.parametrize("handed_off", [False, True])
+async def test_without_recovery_a_child_agents_kept_result_is_used(
+    base, journal, checkpoints, handed_off
+):
+    ship = dies_once()
+    base = {name: value for name, value in base.items() if name != "activation_replay_evidence_v1"}
+
+    async def handler(ctx):
+        async def change():
+            ctx.state.set("order", "shipped")
+
+        await asks_child(ctx, change, handed_off=handed_off)
+        await ctx.step("ship", ship)
+        return ctx.state.get("order")
+
+    runtime = Runtime()
+    await lose_worker(runtime, base, handler)
+    assert checkpoints
+    runtime.completed = {key: kept for key, kept in runtime.completed.items() if "child" not in key}
+    assert output(await dispatch(runtime, base, handler), journal) is None
+    assert not [key for key in runtime.executed if runtime.executed.count(key) > 1 and "child:" in key]
+
+
+@pytest.mark.parametrize("beside", ["model", "child", "tool"])
+async def test_a_step_beside_another_recorded_call_isnt_recorded(
+    base, journal, monkeypatch, checkpoints, beside
+):
+    """A model call, a tool and a child agent count as steps that run too."""
+    ship = dies_once()
+    streaming_provider(monkeypatch, "hello")
+    finish = asyncio.Event()
+
+    async def wait():
+        await finish.wait()
+
+    async def handler(ctx):
+        async def edit():
+            await asyncio.sleep(0.01)
+            ctx.state.get("rows").append("edited")
+
+        async def step_then_finish():
+            await ctx.step("edit", edit)
+            finish.set()
+
+        def other():
+            if beside == "child":
+                return asks_child(ctx, wait, handed_off=False)
+            if beside == "model":
+                agent = Agent(
+                    name="writer",
+                    model="openai/gpt-4o-mini",
+                    instructions="Write.",
+                    after_model_callback=lambda _ctx, _request, _response: wait(),
+                )
+                return agent.run("go", context=ctx)
+
+            @tool
+            async def work(tool_ctx):
+                """Do the work."""
+                await wait()
+
+            return work.invoke(ctx)
+
+        ctx.state.set("rows", ["first"])
+        await asyncio.gather(step_then_finish(), other())
+        before = list(ctx.state.get("rows"))
+        await ctx.step("ship", ship)
+        return [before, ctx.state.get("rows")]
+
+    runtime = Runtime()
+    await lose_worker(runtime, base, handler)
+    [item] = runtime.completed_evidence("edit:0")
+    assert json.loads(item.payload)["not_recorded"] is True
+    assert output(await dispatch(runtime, base, handler), journal) == [["first"], ["first"]]

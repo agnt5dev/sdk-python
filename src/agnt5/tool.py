@@ -35,6 +35,7 @@ from ._capture import span_payload_policy
 from ._connected_accounts import _strings, run_plain_handler, running_tool
 from ._context_param import context_parameter_name
 from ._serialization import deserialize, serialize
+from ._step_state import changes_of_step
 from ._telemetry import setup_module_logger
 from .activation import (
     ActivationKind,
@@ -482,6 +483,8 @@ class Tool:
         self.accounts = _strings(accounts, f"Tool '{name}' accounts")
         #: The agent this tool runs, when Agent.to_tool made it.
         self.wrapped_agent: Optional[Any] = None
+        # Set on a tool that runs a child agent, which has a record of its own.
+        self._runs_child = False
 
         # Extract or use provided schema
         if auto_schema:
@@ -707,11 +710,23 @@ class Tool:
         record and callers must not emit their own lifecycle events.
         """
 
+        return self.durable and self._has_activations(ctx)
+
+    @staticmethod
+    def _has_activations(ctx: Any) -> bool:
         metadata = getattr(ctx, "_trace_metadata", None) or {}
         return (
-            self.durable
-            and metadata.get("durable_activation_v1") == "true"
+            metadata.get("durable_activation_v1") == "true"
             and getattr(ctx, "_activation_client", None) is not None
+        )
+
+    def _child_brings_state(self, ctx: Any) -> bool:
+        """Whether the child agent's own record is the one to read: it has what
+        the child changed in ``ctx.state``, and the kept result here doesn't."""
+        return (
+            self._runs_child
+            and self._has_activations(ctx)
+            and changes_of_step(ctx.run_id) is not None
         )
 
     async def _invoke(
@@ -794,7 +809,12 @@ class Tool:
         content_hash = None
         memo = None
 
-        if allow_memo and not self.waits_for_user and hasattr(ctx, "_memo") and ctx._memo:
+        if (
+            allow_memo
+            and not self.waits_for_user
+            and getattr(ctx, "_memo", None)
+            and not self._child_brings_state(ctx)
+        ):
             memo = ctx._memo
             step_key, content_hash = memo.tool_call_key(self.name, kwargs)
 

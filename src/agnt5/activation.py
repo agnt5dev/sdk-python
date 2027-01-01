@@ -2456,7 +2456,8 @@ def refuse_unrecorded_steps(metadata: Mapping[str, str] | None) -> None:
     if cause:
         raise ActivationError(
             ActivationErrorCode.DURABILITY_UNAVAILABLE,
-            "this worker can't record steps or pauses, so a restart would run them again: " + cause,
+            "this worker can't record steps or pauses, so a restart would run them again: "
+            + cause,
         )
 
 
