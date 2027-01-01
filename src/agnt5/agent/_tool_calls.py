@@ -204,8 +204,6 @@ def _can_overlap(call: Dict[str, Any], tool: Any, context: Any, ids: Counter) ->
     if tool.waits_for_user or tool._runs_in_order:
         return False
     metadata = getattr(context, "_trace_metadata", None) or {}
-    if metadata.get("agnt5.eval.tool_faults") or metadata.get("agnt5_eval_tool_faults"):
-        return False  # An eval places its faults by counting calls.
     recorded = (
         metadata.get("durable_activation_v1") == "true"
         and getattr(context, "_activation_client", None) is not None
