@@ -2193,6 +2193,7 @@ class ExecutorMixin:
                 run_id=request.invocation_id,
                 session_id=session_id,
                 user_id=user_id,
+                attempt=getattr(request, "attempt", 0),
                 runtime_context=request.runtime_context,
                 is_streaming=is_streaming,
                 worker=self._rust_worker,
