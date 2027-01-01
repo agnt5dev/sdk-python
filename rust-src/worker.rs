@@ -335,7 +335,21 @@ impl From<PyWorkerConfig> for WorkerConfig {
         // resume_state_by_reference_v1. The runtime offers it only behind its
         // own flag, and without the offer a pause carries every result.
         wc.resume_state_by_reference_v1 = true;
+        // ActivationClient.run fails a step's or tool's attempt in place of
+        // running its code when the runtime answers INJECTED_FAULT.
+        wc.injected_faults_v1 = true;
         wc
+    }
+}
+
+#[cfg(test)]
+mod worker_config_tests {
+    use super::*;
+
+    #[test]
+    fn the_binding_says_it_can_fail_a_call_in_place_of_running_it() {
+        let config = PyWorkerConfig::new("svc".into(), "1".into(), "worker".into(), None);
+        assert!(WorkerConfig::from(config).injected_faults_v1);
     }
 }
 
