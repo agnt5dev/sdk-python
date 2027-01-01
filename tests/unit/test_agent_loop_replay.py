@@ -7,6 +7,7 @@ a real runtime would return for work the first attempt left behind.
 
 import asyncio
 import base64
+import contextlib
 import copy
 import json
 from types import SimpleNamespace
@@ -38,7 +39,9 @@ from agnt5.exceptions import (
     ConnectedAccountRevokedError,
     CredentialBrokerError,
     ToolPolicyError,
+    WaitingForUserInputException,
     _account_failure,
+    _ApprovalPending,
     _failure_code,
 )
 from agnt5.lm import GenerateRequest, GenerateResponse, LMClient, Message, TokenUsage
@@ -874,6 +877,82 @@ async def test_both_tool_callbacks_keep_their_keys_when_the_limit_changes(
 
     recovered = await hosted.attempt(agent(then), 1)
     assert recovered.success, recovered.error_message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ends", ["pause", "approval", "failure"])
+async def test_no_call_starts_once_before_tool_ended_the_attempt(hosted, ends):
+    """A call beside it can wait for the next attempt, and so do the calls
+    after it, which may count on it being done."""
+    started = []
+    ending = True
+
+    async def act(ctx, x: str) -> str:
+        """Do one thing."""
+        started.append(x)
+        return x
+
+    look = tool(name="look")(act)
+    last = tool(name="last", durable=False)(act)
+
+    async def before(callback):
+        if ending and callback.arguments["x"] == "b":
+            raise {
+                "pause": WaitingForUserInputException("Go on?", "text", None, {}),
+                "approval": _ApprovalPending(("request-1",)),
+                "failure": ActivationError(ActivationErrorCode.DURABILITY_UNAVAILABLE, "no answer"),
+            }[ends]
+
+    calls = [(f"call-{x}", "last" if x == "d" else "look", {"x": x}) for x in "abcd"]
+    hosted.plan.reply = lambda n: reply_with(*calls) if n == 1 else GenerateResponse(text="done")
+    agent = hosted.build(tools=[look, last], before_tool_callback=before)
+    with contextlib.suppress(WaitingForUserInputException):
+        assert not (await hosted.attempt(agent, 0)).success
+    assert started == []
+
+    ending = False
+    recovered = await hosted.attempt(agent, 1)
+    assert recovered.success, recovered.error_message
+    assert sorted(started) == ["a", "b", "c", "d"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["tools", "agents"])
+async def test_a_pause_in_after_tool_waits_for_the_calls_without_a_slot(hosted, monkeypatch, kind):
+    ran = []
+
+    async def answer(self, message, context=None, history=None, prompt_context=None):
+        ran.append(message)
+        return type("Result", (), {"output": message, "tool_calls": [], "citations": []})()
+
+    @tool(name="look")
+    async def look(ctx, message: str) -> str:
+        """Look something up."""
+        ran.append(message)
+        return message
+
+    helper = Agent(name="helper", model=MODEL, instructions="Help")
+    monkeypatch.setattr(Agent, "run", answer)
+
+    async def after(callback, result):
+        if callback.arguments["message"] == "a":
+            raise WaitingForUserInputException("Go on?", "text", None, {})
+
+    name = "look" if kind == "tools" else "ask_helper"
+    hosted.plan.reply = lambda n: reply_with(
+        *((f"call-{x}", name, {"message": x}) for x in "abcd")
+    )
+    agent = hosted.build(tools=[look, helper], after_tool_callback=after, max_parallel_tools=2)
+    with pytest.raises(WaitingForUserInputException):
+        await hosted.attempt(agent, 0)
+
+    assert sorted(ran) == ["a", "b", "c", "d"]
+    recorded = [
+        done["key"]
+        for done in hosted.transport.completions
+        if done["key"].startswith(("child:", "tool:"))
+    ]
+    assert len(recorded) >= 3, "what the other calls did is kept"
 
 
 @pytest.mark.asyncio

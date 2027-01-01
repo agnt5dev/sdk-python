@@ -205,8 +205,8 @@ _TOKEN_LIMIT_FINISH_REASONS = frozenset({"length", "max_tokens", "max_output_tok
 
 #: What the model reads for each call of a reply cut off at the token limit.
 _NOT_RUN_AFTER_PAUSE_RESULT = (
-    "Error: this call did not run. The run paused for a person's answer at an "
-    "earlier call in the same reply, before reaching it. Make the call again if "
+    "Error: this call did not run. The run paused for a person's answer at "
+    "another call in the same reply, before reaching it. Make the call again if "
     "you still need it."
 )
 
@@ -2164,13 +2164,13 @@ class Agent:
                                 except Exception as error:
                                     call_run.error = error
                                     if _fails_the_run(error):
+                                        # before_tool ended this attempt, so no
+                                        # call beside it starts any more.
+                                        runs = [call_run]
                                         break
-                                except _ApprovalPending as error:
+                                except (_ApprovalPending, WaitingForUserInputException) as error:
                                     call_run.error = error
-                                except WaitingForUserInputException as error:
-                                    # The calls after a pause wait for it, so
-                                    # only those before it run now.
-                                    call_run.error = error
+                                    runs = [call_run]
                                     break
                             # For a call on its own too: calls numbered in
                             # different places look like a step's second try.
@@ -2395,7 +2395,13 @@ class Agent:
                                         "model_config": self._model_config_snapshot(),
                                     },
                                 ) from e
-                            if pending_approvals and any(run.hands_off for run in runs):
+                            # Nothing after a handoff runs, nor after a call
+                            # whose before_tool waits for an approval.
+                            if pending_approvals and any(
+                                run.hands_off
+                                or (run.start is None and run.index in pending_approvals)
+                                for run in runs
+                            ):
                                 break
 
                         if pending_approvals:
@@ -3043,7 +3049,7 @@ class Agent:
                     tool_call_id=tr["tool_call_id"],
                     content=(tr["result"] if tr["error"] is None else f"Error: {tr['error']}") or "",
                 ))
-            # Calls after the paused one never ran. A provider refuses a call
+            # Some calls of the reply never ran. A provider refuses a call
             # with no result, so each gets one that says so.
             answered = {tr["tool_call_id"] for tr in tool_results}
             reply = next(
